@@ -1353,33 +1353,304 @@ def extract_text_from_pdf(file_path: Path, max_chars: int = 160000, trim_referen
         return f"[Could not extract text from PDF '{file_path.name}': {e}]"
 
 
+# ---------------------------------------------------------------------------
+# Non-PDF documents (Word, Excel, text). Supplementary materials often come as
+# .doc/.docx/.xls/.xlsx: they are converted to structured text (tables kept as
+# "cell | cell" rows) and sent to every provider as text.
+# ---------------------------------------------------------------------------
+
+NATIVE_UPLOAD_EXTENSIONS = {'.pdf', '.png', '.jpg', '.jpeg'}
+DOC_TEXT_CACHE_VERSION = "v2"
+_W_NS = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+
+
+def _docx_xml_to_text(xml_bytes: bytes) -> str:
+    """Word XML -> text with paragraphs on their own lines and tables as 'a | b | c' rows."""
+    root = ET.fromstring(xml_bytes)
+    body = root.find(f"{_W_NS}body")
+    if body is None:
+        return ""
+
+    def para_text(p: Any) -> str:
+        parts: List[str] = []
+        for node in p.iter():
+            if node.tag == f"{_W_NS}t" and node.text:
+                parts.append(node.text)
+            elif node.tag == f"{_W_NS}tab":
+                parts.append("\t")
+            elif node.tag in (f"{_W_NS}br", f"{_W_NS}cr"):
+                parts.append(" ")
+        return "".join(parts).strip()
+
+    lines: List[str] = []
+
+    def walk(container: Any) -> None:
+        for child in container:
+            if child.tag == f"{_W_NS}p":
+                t = para_text(child)
+                if t:
+                    lines.append(t)
+            elif child.tag == f"{_W_NS}tbl":
+                lines.append("[Table]")
+                for tr in child.findall(f"{_W_NS}tr"):
+                    cells = []
+                    for tc in tr.findall(f"{_W_NS}tc"):
+                        cell_parts = [para_text(p) for p in tc.iter(f"{_W_NS}p")]
+                        cells.append(" ".join(c for c in cell_parts if c))
+                    if any(cells):
+                        lines.append(" | ".join(cells))
+                lines.append("[End of table]")
+            elif child.tag == f"{_W_NS}sdt":
+                content = child.find(f"{_W_NS}sdtContent")
+                if content is not None:
+                    walk(content)
+
+    walk(body)
+    return "\n".join(lines)
+
+
+def _read_cfb_streams(data: bytes, wanted: Tuple[str, ...]) -> Dict[str, bytes]:
+    """Minimal reader for OLE2 compound files (legacy .doc/.xls containers)."""
+    import struct
+    if data[:8] != bytes.fromhex("d0cf11e0a1b11ae1"):
+        raise ValueError("not an OLE2 compound file")
+    sec_size = 1 << struct.unpack_from("<H", data, 0x1E)[0]
+    mini_size = 1 << struct.unpack_from("<H", data, 0x20)[0]
+    first_dir = struct.unpack_from("<I", data, 0x30)[0]
+    mini_cutoff = struct.unpack_from("<I", data, 0x38)[0]
+    first_minifat = struct.unpack_from("<I", data, 0x3C)[0]
+    first_difat = struct.unpack_from("<I", data, 0x44)[0]
+    n_difat = struct.unpack_from("<I", data, 0x48)[0]
+    ENDCHAIN = 0xFFFFFFFE
+
+    def sector(n: int) -> bytes:
+        off = (n + 1) * sec_size
+        return data[off:off + sec_size]
+
+    fat_sectors = [s for s in struct.unpack_from("<109I", data, 0x4C) if s < 0xFFFFFFFA]
+    d, seen = first_difat, 0
+    while d < 0xFFFFFFFA and seen < n_difat:
+        vals = struct.unpack_from(f"<{sec_size // 4}I", sector(d))
+        fat_sectors += [s for s in vals[:-1] if s < 0xFFFFFFFA]
+        d, seen = vals[-1], seen + 1
+    fat: List[int] = []
+    for s in fat_sectors:
+        fat.extend(struct.unpack_from(f"<{sec_size // 4}I", sector(s)))
+
+    def chain(start: int, table: List[int]) -> List[int]:
+        out, cur = [], start
+        while cur < len(table) and cur != ENDCHAIN and len(out) <= len(table):
+            out.append(cur)
+            cur = table[cur]
+        return out
+
+    def read_big(start: int) -> bytes:
+        return b"".join(sector(s) for s in chain(start, fat))
+
+    dir_data = read_big(first_dir)
+    entries = []
+    for i in range(0, len(dir_data) - 127, 128):
+        e = dir_data[i:i + 128]
+        name_len = struct.unpack_from("<H", e, 64)[0]
+        name = e[:max(0, name_len - 2)].decode("utf-16-le", errors="ignore")
+        etype = e[66]
+        start = struct.unpack_from("<I", e, 116)[0]
+        size = struct.unpack_from("<Q", e, 120)[0] & 0xFFFFFFFF
+        entries.append((name, etype, start, size))
+    root = next((e for e in entries if e[1] == 5), None)
+    mini_stream = read_big(root[2]) if root else b""
+    minifat: List[int] = []
+    if first_minifat < 0xFFFFFFFA:
+        mf = read_big(first_minifat)
+        minifat = list(struct.unpack_from(f"<{len(mf) // 4}I", mf))
+
+    out: Dict[str, bytes] = {}
+    for name, etype, start, size in entries:
+        if etype != 2 or name not in wanted:
+            continue
+        if size < mini_cutoff:
+            raw = b"".join(mini_stream[s * mini_size:(s + 1) * mini_size] for s in chain(start, minifat))
+        else:
+            raw = read_big(start)
+        out[name] = raw[:size]
+    return out
+
+
+def _legacy_doc_to_text(file_path: Path) -> str:
+    """Text of a Word 97-2003 .doc file (piece table), tables kept as 'a | b' rows."""
+    import struct
+    streams = _read_cfb_streams(file_path.read_bytes(), ("WordDocument", "0Table", "1Table"))
+    wd = streams.get("WordDocument", b"")
+    if len(wd) < 0x200 or struct.unpack_from("<H", wd, 0)[0] != 0xA5EC:
+        raise ValueError("not a Word 97-2003 document")
+    flags = struct.unpack_from("<H", wd, 0x0A)[0]
+    if flags & 0x0100:
+        raise ValueError("the document is password-protected")
+    table = streams.get("1Table" if flags & 0x0200 else "0Table", b"")
+    csw = struct.unpack_from("<H", wd, 32)[0]
+    pos = 34 + csw * 2
+    cslw = struct.unpack_from("<H", wd, pos)[0]
+    pos += 2 + cslw * 4 + 2
+    fc_clx, lcb_clx = struct.unpack_from("<II", wd, pos + 33 * 8)
+    clx = table[fc_clx:fc_clx + lcb_clx]
+
+    i = 0
+    while i < len(clx) and clx[i] == 0x01:  # skip Prc blocks
+        i += 3 + struct.unpack_from("<h", clx, i + 1)[0]
+    if i >= len(clx) or clx[i] != 0x02:
+        raise ValueError("piece table not found")
+    lcb = struct.unpack_from("<I", clx, i + 1)[0]
+    plc = clx[i + 5:i + 5 + lcb]
+    n = (lcb - 4) // 12
+    cps = struct.unpack_from(f"<{n + 1}I", plc, 0)
+    pieces: List[str] = []
+    for k in range(n):
+        fc = struct.unpack_from("<I", plc, (n + 1) * 4 + k * 8 + 2)[0]
+        count = cps[k + 1] - cps[k]
+        if fc & 0x40000000:
+            off = (fc & ~0x40000000) // 2
+            pieces.append(wd[off:off + count].decode("cp1252", errors="replace"))
+        else:
+            pieces.append(wd[fc:fc + 2 * count].decode("utf-16-le", errors="replace"))
+    text = "".join(pieces)
+
+    # Field codes: drop the instruction (\x13 ... \x14), keep the displayed result.
+    text = re.sub(r"\x13[^\x13\x14\x15]*\x14", "", text)
+    text = re.sub(r"\x13[^\x13\x14\x15]*\x15", "", text)
+    text = text.replace("\x15", "")
+    text = text.replace("\x07\r\x07", "\x07\x07")
+    text = text.replace("\x07\x07", "\n").replace("\x07", " | ")
+    text = text.replace("\r", "\n").replace("\x0b", "\n").replace("\x0c", "\n")
+    text = text.replace("\x1e", "-").replace("\x1f", "").replace("\xa0", " ")
+    text = re.sub(r"[\x00-\x08\x0e-\x1f]", "", text)
+    text = re.sub(r"[ \t]+\n", "\n", text)
+    return re.sub(r"\n{3,}", "\n\n", text).strip()
+
+
+def _find_libreoffice() -> Optional[str]:
+    for name in ("soffice", "libreoffice"):
+        found = shutil.which(name)
+        if found:
+            return found
+    for base in (os.environ.get("ProgramFiles", ""), os.environ.get("ProgramFiles(x86)", "")):
+        if base:
+            cand = Path(base) / "LibreOffice" / "program" / "soffice.exe"
+            if cand.exists():
+                return str(cand)
+    if sys.platform == "darwin":
+        cand = Path("/Applications/LibreOffice.app/Contents/MacOS/soffice")
+        if cand.exists():
+            return str(cand)
+    return None
+
+
+def _convert_with_libreoffice(file_path: Path, target_ext: str, workdir: Path) -> Optional[Path]:
+    """Converts .doc -> .docx or .xls -> .xlsx with a headless LibreOffice, if installed."""
+    soffice = _find_libreoffice()
+    if not soffice:
+        return None
+    import subprocess
+    src = workdir / ("input" + file_path.suffix.lower())
+    shutil.copy2(file_path, src)
+    profile = (workdir / "lo_profile").resolve().as_uri()
+    try:
+        subprocess.run(
+            [soffice, f"-env:UserInstallation={profile}", "--headless", "--norestore",
+             "--convert-to", target_ext.lstrip("."), "--outdir", str(workdir), str(src)],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=180, check=False,
+        )
+    except Exception:
+        return None
+    out = workdir / ("input" + target_ext)
+    return out if out.exists() and out.stat().st_size > 0 else None
+
+
+def _xlsx_to_text(file_path: Path) -> str:
+    wb = openpyxl.load_workbook(file_path, data_only=True, read_only=True)
+    try:
+        lines = []
+        for ws in wb.worksheets:
+            lines.append(f"--- Sheet: {ws.title} ---")
+            for row in ws.iter_rows(values_only=True):
+                vals = [str(c) if c is not None else "" for c in row]
+                if any(v.strip() for v in vals):
+                    lines.append(" | ".join(vals).rstrip(" |"))
+        return "\n".join(lines)
+    finally:
+        wb.close()
+
+
+def _document_to_text_uncached(file_path: Path) -> str:
+    ext = file_path.suffix.lower()
+    if ext == ".docx":
+        return _docx_xml_to_text(_read_docx_xml_safely(file_path))
+    if ext in (".xlsx", ".xlsm"):
+        return _xlsx_to_text(file_path)
+    if ext in (".txt", ".csv"):
+        return file_path.read_text(encoding="utf-8", errors="replace")
+    if ext == ".doc":
+        problems: List[str] = []
+        try:
+            text = _legacy_doc_to_text(file_path)
+            if len(text.strip()) >= 20:
+                return text
+            problems.append("built-in reader found no text")
+        except Exception as e:
+            problems.append(f"built-in reader: {e}")
+        with tempfile.TemporaryDirectory() as tmp:
+            converted = _convert_with_libreoffice(file_path, ".docx", Path(tmp))
+            if converted:
+                return _docx_xml_to_text(_read_docx_xml_safely(converted))
+        for tool in ("antiword", "catdoc"):
+            exe = shutil.which(tool)
+            if exe:
+                import subprocess
+                res = subprocess.run([exe, str(file_path)], capture_output=True, timeout=120)
+                if res.returncode == 0 and res.stdout.strip():
+                    return res.stdout.decode("utf-8", errors="replace")
+        raise ValueError("; ".join(problems) + ". Open it in Word/LibreOffice and save it as .docx")
+    if ext == ".xls":
+        with tempfile.TemporaryDirectory() as tmp:
+            converted = _convert_with_libreoffice(file_path, ".xlsx", Path(tmp))
+            if converted:
+                return _xlsx_to_text(converted)
+        raise ValueError("legacy .xls needs LibreOffice installed, or save it as .xlsx")
+    raise ValueError("no text reader for this file type")
+
+
 def extract_text_from_non_pdf(file_path: Path, max_chars: int = 120000) -> str:
+    """Readable text of any supported non-PDF document (cached by file hash in the PDF text cache)."""
     ext = file_path.suffix.lower()
     if ext == ".pdf":
         return extract_text_from_pdf(file_path, max_chars=max_chars)
+    if ext in (".png", ".jpg", ".jpeg", ".tif", ".tiff"):
+        return f"[Image file '{file_path.name}' cannot be sent as text]"
+    cache_file: Optional[Path] = None
     try:
-        if ext == ".docx":
-            tree = ET.fromstring(_read_docx_xml_safely(file_path))
-            ns = {"w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main"}
-            return " ".join(t.text for t in tree.findall(".//w:t", ns) if t.text)[:max_chars]
-        elif ext == ".xlsx":
-            wb = openpyxl.load_workbook(file_path, data_only=True, read_only=True)
-            try:
-                lines = []
-                for ws in wb.worksheets:
-                    lines.append(f"--- Sheet: {ws.title} ---")
-                    for row in ws.iter_rows(values_only=True):
-                        vals = [str(c) if c is not None else "" for c in row]
-                        if any(vals):
-                            lines.append(" | ".join(vals))
-                return "\n".join(lines)[:max_chars]
-            finally:
-                wb.close()
-        elif ext in (".txt", ".csv"):
-            return file_path.read_text(encoding="utf-8", errors="ignore")[:max_chars]
+        cache_file = PDF_CACHE_DIR / f"{_compute_file_sha256(file_path)}_{ext.lstrip('.')}_{DOC_TEXT_CACHE_VERSION}.txt"
+        if cache_file.exists() and cache_file.stat().st_size > 0:
+            return cache_file.read_text(encoding="utf-8", errors="replace")[:max_chars]
+    except Exception:
+        cache_file = None
+    try:
+        text = _document_to_text_uncached(file_path)
     except Exception as e:
-        return f"[Could not extract text from {file_path.name}: {e}]"
-    return f"[Binary attachment '{file_path.name}' not supported as inline text]"
+        return f"[Could not extract text from '{file_path.name}': {e}]"
+    if cache_file is not None and text.strip():
+        try:
+            PDF_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+            tmp_c = cache_file.with_suffix(".txt.tmp")
+            tmp_c.write_text(text, encoding="utf-8")
+            os.replace(tmp_c, cache_file)
+        except OSError:
+            pass
+    if len(text) > max_chars:
+        return text[:max_chars] + f"\n[... truncated: '{file_path.name}' is longer than {max_chars:,} characters]"
+    return text
+
+
+def document_as_text_part(file_path: Path) -> str:
+    return f"[Attached document converted to text: {file_path.name}]\n{extract_text_from_non_pdf(file_path)}"
 
 
 def build_batch_instruction(batch: List[Tuple[Path, List[Path]]], system_prompt: str, include_system_prompt: bool = True) -> str:
@@ -1447,28 +1718,41 @@ def _get_gemini_prompt_cache_name(client: Any, model: str, system_prompt: str) -
 def process_batch_with_gemini(client: Any, model: str, batch: List[Tuple[Path, List[Path]]], system_prompt: str, rate_limiter: RateLimiter, max_retries: int = 4) -> Optional[Dict[str, Any]]:
     global LAST_API_ERROR
     uploaded_files = []
+    content_parts: List[Any] = []
     try:
         for pkg_idx, (main_path, supplement_paths) in enumerate(batch, 1):
             clean_main = sanitize_filename_for_upload(main_path.name)
-            _log_step(f"Step 1/3 · Uploading ({pkg_idx}/{len(batch)})", f"{clean_main}")
-            try:
-                uploaded_files.append(upload_file_safely(client, main_path))
-            except Exception as e:
-                cat, detail = describe_api_error(e)
-                LAST_API_ERROR = f"Upload failed ({cat}): {detail}"
-                _log_err(f"Could not upload '{clean_main}' — {cat}", detail)
-                return None
+            if main_path.suffix.lower() in NATIVE_UPLOAD_EXTENSIONS:
+                _log_step(f"Step 1/3 · Uploading ({pkg_idx}/{len(batch)})", f"{clean_main}")
+                try:
+                    up = upload_file_safely(client, main_path)
+                    uploaded_files.append(up)
+                    content_parts.append(up)
+                except Exception as e:
+                    cat, detail = describe_api_error(e)
+                    LAST_API_ERROR = f"Upload failed ({cat}): {detail}"
+                    _log_err(f"Could not upload '{clean_main}' — {cat}", detail)
+                    return None
+            else:
+                _log_step(f"Step 1/3 · Reading ({pkg_idx}/{len(batch)})", f"{clean_main} (converted to text)")
+                content_parts.append(document_as_text_part(main_path))
             for s_path in supplement_paths:
                 clean_supp = sanitize_filename_for_upload(s_path.name)
+                if s_path.suffix.lower() not in NATIVE_UPLOAD_EXTENSIONS:
+                    _log_step("Step 1/3 · Supplement", f"{clean_supp} (converted to text)")
+                    content_parts.append(document_as_text_part(s_path))
+                    continue
                 _log_step("Step 1/3 · Supplement", f"{clean_supp}")
                 try:
-                    uploaded_files.append(upload_file_safely(client, s_path))
+                    up = upload_file_safely(client, s_path)
+                    uploaded_files.append(up)
+                    content_parts.append(up)
                 except Exception as e:
                     cat, detail = describe_api_error(e)
                     _log_warn(f"Skipped supplement '{clean_supp}' ({cat})", f"{detail} Continuing with main article...")
 
         batch_instruction = build_batch_instruction(batch, system_prompt, include_system_prompt=False)
-        call_contents = list(uploaded_files) + [batch_instruction]
+        call_contents = content_parts + [batch_instruction]
         est_tokens = estimate_batch_tokens(batch, system_prompt + "\n" + batch_instruction)
         cache_name = _get_gemini_prompt_cache_name(client, model, system_prompt)
 
@@ -1478,7 +1762,7 @@ def process_batch_with_gemini(client: Any, model: str, batch: List[Tuple[Path, L
             rate_limiter.wait_for_slot(estimated_tokens=est_tokens)
             _log_step(
                 "Step 2/3 · AI Reading",
-                f"{_accent(model)} analyzing {len(uploaded_files)} file(s) {_dim(f'(Attempt {attempt + 1}/{max_retries})')}"
+                f"{_accent(model)} analyzing {sum(1 + len(sp) for _m, sp in batch)} file(s) {_dim(f'(Attempt {attempt + 1}/{max_retries})')}"
             )
             try:
                 rate_limiter.record_request(estimated_tokens=est_tokens)
@@ -1592,7 +1876,7 @@ def process_batch_with_claude(api_key: str, model: str, batch: List[Tuple[Path, 
                 content_blocks.append({"type": "text", "text": f"[Attached Image: {fpath.name}]"})
                 content_blocks.append({"type": "image", "source": {"type": "base64", "media_type": mime, "data": b64}})
             else:
-                content_blocks.append({"type": "text", "text": f"[File: {fpath.name}]\n{extract_text_from_non_pdf(fpath)}"})
+                content_blocks.append({"type": "text", "text": document_as_text_part(fpath)})
     content_blocks.append({"type": "text", "text": batch_instruction})
     est_tokens = estimate_batch_tokens(batch, system_prompt + "\n" + batch_instruction)
 
@@ -1688,7 +1972,7 @@ def process_batch_with_openai(api_key: str, model: str, batch: List[Tuple[Path, 
                     blocks.append({"type": "text", "text": f"[Attached Image: {fpath.name}]"})
                     blocks.append({"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}})
                 else:
-                    blocks.append({"type": "text", "text": f"[File: {fpath.name}]\n{extract_text_from_non_pdf(fpath)}"})
+                    blocks.append({"type": "text", "text": document_as_text_part(fpath)})
         blocks.append({"type": "text", "text": full_instruction})
         return blocks
 
@@ -2348,7 +2632,7 @@ def record_failed_file(failed_path: str, filename: str, reason: str) -> None:
     data[filename] = {"timestamp": ts, "reason": clean_reason, "attempts": attempts}
     save_failed_log(failed_path, data)
     try:
-        dev_log = Path("_internal/logs/aldet_error.log")
+        dev_log = Path(os.environ.get("ALDET_ERROR_LOG") or "_internal/logs/aldet_error.log")
         dev_log.parent.mkdir(parents=True, exist_ok=True)
         fd = os.open(str(dev_log), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
         with os.fdopen(fd, "a", encoding="utf-8") as lf:

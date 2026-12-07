@@ -2,7 +2,7 @@
 """
 ALDET — Academic Literature Data Extractor
 ==========================================
-Double-click ALDET.desktop (Linux) or _internal/bin/START_ALDET.bat (Windows),
+Double-click ALDET.desktop (Linux) or ALDET.exe (Windows),
 or run:
     python3 _internal/src/gui_app.py      # Graphical interface
     python3 _internal/src/launcher.py     # Terminal interface
@@ -23,6 +23,7 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+import projects
 import prompt_builder
 import ui
 from ui import GoBack, BACK_TOKENS, MenuOption, select_menu
@@ -66,16 +67,25 @@ def _validate_http_url(url: str) -> bool:
 SRC_DIR = Path(__file__).resolve().parent
 INTERNAL_DIR = SRC_DIR.parent
 BASE_DIR = INTERNAL_DIR.parent
+PROJECTS_DIR = projects.PROJECTS_DIR
+
+# App-wide files (shared by every project)
+GLOBAL_STATE_DIR = INTERNAL_DIR / "state"
+GLOBAL_SETTINGS_FILE = GLOBAL_STATE_DIR / "extractor_settings.json"  # defaults for new projects
+DEFAULT_STATE_FILE = GLOBAL_STATE_DIR / "extraction_state.json"      # auxiliary API usage counter
+GENERATOR_SCRIPT = SRC_DIR / "generate_extractor.py"
+ENV_FILE = BASE_DIR / ".env"
+
+# Active-project folders. They start at the legacy root layout and are re-pointed by
+# set_active_project() / init_projects(); always read them as launcher.X at call time.
+PROJECT_DIR = BASE_DIR
 ARTICLES_DIR = BASE_DIR / "Articles"
 PROMPTS_DIR = BASE_DIR / "Prompts"
 RESULTS_DIR = BASE_DIR / "Results"
-STATE_DIR = INTERNAL_DIR / "state"
+STATE_DIR = GLOBAL_STATE_DIR
 GENERATED_SCRIPTS_DIR = INTERNAL_DIR / "generated_scripts"
-
-GENERATOR_SCRIPT = SRC_DIR / "generate_extractor.py"
-SETTINGS_FILE = STATE_DIR / "extractor_settings.json"
-DEFAULT_STATE_FILE = STATE_DIR / "extraction_state.json"
-ENV_FILE = BASE_DIR / ".env"
+PROJECT_LOGS_DIR = INTERNAL_DIR / "logs"
+SETTINGS_FILE = GLOBAL_SETTINGS_FILE
 
 SUPPORTED_ARTICLE_EXTENSIONS = {
     ".pdf", ".docx", ".doc", ".xlsx", ".xls", ".csv", ".txt",
@@ -84,9 +94,40 @@ SUPPORTED_ARTICLE_EXTENSIONS = {
 
 
 def ensure_workspace_dirs() -> None:
-    """Ensures all standard ALDET workspace folders exist even on a fresh clone."""
-    for _d in (ARTICLES_DIR, PROMPTS_DIR, RESULTS_DIR, STATE_DIR, GENERATED_SCRIPTS_DIR):
+    """Ensures the active project's folders (and the app-wide state folder) exist."""
+    for _d in (ARTICLES_DIR, PROMPTS_DIR, RESULTS_DIR, STATE_DIR, GENERATED_SCRIPTS_DIR, PROJECT_LOGS_DIR, GLOBAL_STATE_DIR):
         _d.mkdir(parents=True, exist_ok=True)
+
+
+def set_active_project(project_dir: Path) -> None:
+    """Points every workspace path (Articles, Prompts, Results, state, scripts, logs) at a project."""
+    global PROJECT_DIR, ARTICLES_DIR, PROMPTS_DIR, RESULTS_DIR, STATE_DIR
+    global GENERATED_SCRIPTS_DIR, PROJECT_LOGS_DIR, SETTINGS_FILE
+    paths = projects.project_paths(Path(project_dir))
+    PROJECT_DIR = paths["root"]
+    ARTICLES_DIR = paths["articles"]
+    PROMPTS_DIR = paths["prompts"]
+    RESULTS_DIR = paths["results"]
+    STATE_DIR = paths["state"]
+    GENERATED_SCRIPTS_DIR = paths["scripts"]
+    PROJECT_LOGS_DIR = paths["logs"]
+    SETTINGS_FILE = STATE_DIR / "extractor_settings.json"
+    ensure_workspace_dirs()
+    projects.set_last_project(PROJECT_DIR)
+    projects.touch_project(PROJECT_DIR)
+
+
+def init_projects() -> Path:
+    """Startup: migrates a pre-projects workspace if needed and opens the last-used project."""
+    project_dir = projects.ensure_active_project()
+    set_active_project(project_dir)
+    return project_dir
+
+
+def active_project_name() -> str:
+    if PROJECT_DIR == BASE_DIR:
+        return ""
+    return str(projects.load_meta(PROJECT_DIR).get("name", PROJECT_DIR.name))
 
 
 def _list_input_article_files(input_path: Path) -> List[Path]:
@@ -102,7 +143,7 @@ def _list_input_article_files(input_path: Path) -> List[Path]:
     ]
 
 
-ensure_workspace_dirs()
+GLOBAL_STATE_DIR.mkdir(parents=True, exist_ok=True)
 
 _brand = ui.brand
 _bold = ui.bold
@@ -387,11 +428,13 @@ def load_settings() -> Dict[str, Any]:
         "tpm": 180000,
         "rpd": 450,
     }
-    if SETTINGS_FILE.exists():
-        try:
-            default_settings.update(json.loads(SETTINGS_FILE.read_text(encoding="utf-8")))
-        except Exception:
-            pass
+    for candidate in (SETTINGS_FILE, GLOBAL_SETTINGS_FILE):
+        if candidate.exists():
+            try:
+                default_settings.update(json.loads(candidate.read_text(encoding="utf-8")))
+                break
+            except Exception:
+                continue
     if default_settings.get("provider") not in PROVIDERS:
         default_settings["provider"] = "gemini"
         default_settings["model"] = PROVIDERS["gemini"]["models"][0][0]
@@ -399,21 +442,24 @@ def load_settings() -> Dict[str, Any]:
 
 
 def save_settings(settings: Dict[str, Any]) -> None:
-    SETTINGS_FILE.parent.mkdir(parents=True, exist_ok=True)
-    tmp_s = SETTINGS_FILE.with_suffix(".json.tmp")
+    """Saves the active project's AI settings; they also become the defaults for new projects."""
     payload = json.dumps(settings, indent=2, ensure_ascii=False)
-    fd = os.open(str(tmp_s), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            f.write(payload)
-    except Exception:
-        tmp_s.unlink(missing_ok=True)
-        raise
-    os.replace(tmp_s, SETTINGS_FILE)
-    try:
-        os.chmod(SETTINGS_FILE, 0o600)
-    except OSError:
-        pass
+    targets = [SETTINGS_FILE] + ([GLOBAL_SETTINGS_FILE] if GLOBAL_SETTINGS_FILE != SETTINGS_FILE else [])
+    for target in targets:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp_s = target.with_suffix(".json.tmp")
+        fd = os.open(str(tmp_s), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(payload)
+        except Exception:
+            tmp_s.unlink(missing_ok=True)
+            raise
+        os.replace(tmp_s, target)
+        try:
+            os.chmod(target, 0o600)
+        except OSError:
+            pass
 
 
 def configure_provider_model_and_plan(current: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
@@ -650,7 +696,8 @@ def get_next_best_api_window_local(now_local: Optional[datetime.datetime] = None
     return cur + datetime.timedelta(minutes=5)
 
 
-def get_resume_count(state_path: Path = DEFAULT_STATE_FILE) -> int:
+def get_resume_count(state_path: Optional[Path] = None) -> int:
+    state_path = state_path or DEFAULT_STATE_FILE
     if not state_path.exists():
         return 0
     try:
@@ -671,7 +718,7 @@ def get_failed_count(failed_path: Path) -> int:
 def record_auxiliary_api_usage(tokens_est: int = 4) -> None:
     """Tracks lightweight auxiliary API calls (such as connection pings) in today's usage counter."""
     today_str = datetime.date.today().isoformat()
-    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    GLOBAL_STATE_DIR.mkdir(parents=True, exist_ok=True)
     data: Dict[str, Any] = {"date": today_str, "requests_today": 0, "tokens_today": 0, "processed_files": {}}
     if DEFAULT_STATE_FILE.exists():
         try:
@@ -688,14 +735,19 @@ def record_auxiliary_api_usage(tokens_est: int = 4) -> None:
 
 
 def get_today_api_usage_summary(settings: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-    """Aggregates today's API requests and tokens consumed across ALDET state files."""
+    """Aggregates today's API requests and tokens across ALDET state files of ALL projects
+    (provider quotas belong to the API key, not to a project)."""
     cfg = settings or load_settings()
     rpd_limit = max(1, int(cfg.get("rpd", 450) or 450))
     today_str = datetime.date.today().isoformat()
     req_today = 0
     tok_today = 0
-    if STATE_DIR.exists():
-        for st_file in list(STATE_DIR.glob("state_*.json")) + ([DEFAULT_STATE_FILE] if DEFAULT_STATE_FILE.exists() else []):
+    state_files: List[Path] = [DEFAULT_STATE_FILE] if DEFAULT_STATE_FILE.exists() else []
+    for st_dir in [GLOBAL_STATE_DIR] + projects.all_state_dirs():
+        if st_dir.exists():
+            state_files.extend(st_dir.glob("state_*.json"))
+    if state_files:
+        for st_file in state_files:
             try:
                 data = json.loads(st_file.read_text(encoding="utf-8"))
                 if data.get("date") == today_str:
@@ -771,7 +823,7 @@ def test_api_connection(settings: Dict[str, Any]) -> bool:
 
 def find_existing_prompts() -> List[Tuple[Path, str, str]]:
     raw_found: List[Path] = []
-    for search_dir in (PROMPTS_DIR, BASE_DIR):
+    for search_dir in (PROMPTS_DIR, PROJECT_DIR):
         if not search_dir.exists():
             continue
         for ext in ("*.docx", "*.txt"):
@@ -1326,7 +1378,8 @@ def run_extraction_script(script_path: Path, prompt_path: Path, settings: Dict[s
 
     ui.clear_screen()
     try:
-        res = subprocess.run(cmd)
+        env = dict(os.environ, ALDET_ERROR_LOG=str(INTERNAL_DIR / "logs" / "aldet_error.log"))
+        res = subprocess.run(cmd, cwd=str(PROJECT_DIR), env=env)
         if res.returncode not in (0, 130):
             ui.print_notice("err", f"Extraction stopped unexpectedly (exit code {res.returncode}). Review the error details above.")
     except KeyboardInterrupt:
@@ -1340,7 +1393,7 @@ def flow_create_new_prompt() -> None:
     if not docx_path.is_absolute() and docx_path.parent == Path("."):
         docx_path = PROMPTS_DIR / docx_path
     elif not docx_path.is_absolute():
-        docx_path = BASE_DIR / docx_path
+        docx_path = PROJECT_DIR / docx_path
 
     saved_docx, saved_txt, saved_json = prompt_builder.save_prompt_artifacts(cfg, docx_path)
     ui.clear_screen()
@@ -1393,7 +1446,7 @@ def flow_edit_existing_prompt() -> None:
     if not target_docx.is_absolute() and target_docx.parent == Path("."):
         target_docx = PROMPTS_DIR / target_docx
     elif not target_docx.is_absolute():
-        target_docx = BASE_DIR / target_docx
+        target_docx = PROJECT_DIR / target_docx
 
     saved_docx, _, _ = prompt_builder.save_prompt_artifacts(updated_cfg, target_docx)
     print(f"\n[Updated] Saved updated prompt to '{saved_docx.relative_to(BASE_DIR)}'.")
@@ -1819,6 +1872,8 @@ def _render_dashboard_header(settings: Dict[str, Any]) -> None:
         badge=APP_RELEASE_LABEL,
     )
     print()
+    if active_project_name():
+        print(f"    {_dim('Project     ')} {_bold(active_project_name())}   {_dim(f'(Projects/{PROJECT_DIR.name}/ — switch projects in the graphical app)')}")
     print(f"    {_dim('AI Engine   ')} {_bold(pinfo['name'])} {_dim('→')} {_brand(settings['model'])}   {_dim(f'(Fallback: {fb_status})')}")
     print(f"    {_dim('Plan & Caps ')} {settings.get('plan_label', settings['plan'])}  {_dim('·')}  {settings['rpm']} RPM · {settings['tpm']:,} TPM · {settings['rpd']} RPD")
     print(f"    {_dim('API Key     ')} {key_badge}")
@@ -1840,6 +1895,7 @@ def _render_dashboard_header(settings: Dict[str, Any]) -> None:
 
 def main() -> None:
     os.chdir(BASE_DIR)
+    init_projects()
     ensure_workspace_dirs()
     load_env_file()
 

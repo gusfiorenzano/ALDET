@@ -11,7 +11,8 @@ This folder is managed automatically by ALDET (Academic Literature Data Extracto
   - requirements.txt    Lightweight Python package dependencies (PySide6-Essentials)
 
 You do NOT need to open or modify anything inside _internal/.
-In the main ALDET folder, simply open ALDET (ALDET.desktop) and use the three data folders:
+In the main ALDET folder, simply open ALDET (ALDET.exe / ALDET.desktop). Your studies live in
+Projects/<Project Name>/, each with its own three data folders:
   Articles/  -> Place your PDFs and supplementary files here
   Prompts/   -> Your extraction prompts and starter guide
   Results/   -> Finished Excel (.xlsx) and CSV (.csv) outputs

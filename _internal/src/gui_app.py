@@ -14,6 +14,7 @@ Cross-platform commercial desktop suite (Fusion style) with:
 """
 
 import datetime
+from html import escape as html_escape
 import io
 import json
 import os
@@ -30,7 +31,7 @@ SRC_DIR = Path(__file__).resolve().parent
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
-from PySide6.QtCore import QDateTime, QProcess, QProcessEnvironment, Qt, QThread, QTimer, QUrl, Signal
+from PySide6.QtCore import QDateTime, QProcess, QProcessEnvironment, QRect, Qt, QThread, QTimer, QUrl, Signal
 from PySide6.QtGui import (
     QCloseEvent,
     QColor,
@@ -39,6 +40,7 @@ from PySide6.QtGui import (
     QGuiApplication,
     QIcon,
     QKeySequence,
+    QLinearGradient,
     QPainter,
     QPalette,
     QPen,
@@ -46,6 +48,7 @@ from PySide6.QtGui import (
     QShortcut,
     QTextCursor,
 )
+from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
@@ -71,6 +74,7 @@ from PySide6.QtWidgets import (
     QScrollArea,
     QSizePolicy,
     QSpinBox,
+    QSplashScreen,
     QSplitter,
     QStackedWidget,
     QTableWidget,
@@ -83,6 +87,7 @@ from PySide6.QtWidgets import (
 
 import diagnostics
 import launcher
+import single_instance
 import prompt_builder
 
 ASSETS_DIR = launcher.INTERNAL_DIR / "assets"
@@ -535,6 +540,7 @@ PAGE_EXTRACTION = 5
 PAGE_AUDIT = 6
 PAGE_HOURS = 7
 PAGE_MANAGE = 8
+PAGE_PROJECTS = 9
 
 WORKFLOW_ORDER = [
     (PAGE_OVERVIEW, "Overview"),
@@ -554,6 +560,7 @@ class MainWindow(QMainWindow):
         launcher.ensure_workspace_dirs()
         diagnostics.ensure_logs_dir()
         launcher.load_env_file()
+        launcher.init_projects()
 
         self.setWindowTitle(f"ALDET {launcher.APP_VERSION_FULL} — Academic Literature Data Extractor")
         self.resize(1180, 760)
@@ -636,6 +643,18 @@ class MainWindow(QMainWindow):
             "border-radius: 5px; padding: 2px 8px; font-size: 11px; font-weight: 700;"
         )
         tb_h.addWidget(self.lbl_top_version)
+
+        self.btn_top_project = QPushButton("Project")
+        self.btn_top_project.setCursor(Qt.PointingHandCursor)
+        self.btn_top_project.setFixedHeight(30)
+        self.btn_top_project.setStyleSheet(
+            "QPushButton { background-color: #0F2A35; color: #E0F2FE; border: 1px solid #0E7490; "
+            "border-radius: 6px; padding: 2px 12px; font-weight: 700; }"
+            "QPushButton:hover { background-color: #134E5E; border-color: #22D3EE; }"
+        )
+        self.btn_top_project.clicked.connect(lambda: self.switch_page(PAGE_PROJECTS))
+        tb_h.addSpacing(6)
+        tb_h.addWidget(self.btn_top_project)
         tb_h.addStretch(1)
 
         self.lbl_top_ai = QLabel("")
@@ -674,6 +693,7 @@ class MainWindow(QMainWindow):
             sb.addWidget(btn)
             self.nav_buttons[page_idx] = btn
 
+        _add_nav_btn("Projects", PAGE_PROJECTS)
         _add_nav_btn("Overview & Start Guide", PAGE_OVERVIEW)
         _add_nav_section("GUIDED WORKFLOW")
         _add_nav_btn("01 · System & Requirements", PAGE_REQUIREMENTS)
@@ -720,6 +740,7 @@ class MainWindow(QMainWindow):
         self.stack.addWidget(self._build_audit_page())          # 6
         self.stack.addWidget(self._build_hours_page())          # 7
         self.stack.addWidget(self._build_manage_page())         # 8
+        self.stack.addWidget(self._build_projects_page())       # 9
 
         # Consistent Bottom Footer Bar (ALWAYS in the same position)
         footer = QFrame()
@@ -747,6 +768,7 @@ class MainWindow(QMainWindow):
         body_h.addLayout(right_v, 1)
         outer_v.addLayout(body_h, 1)
 
+        self._refresh_project_identity()
         self.switch_page(PAGE_OVERVIEW)
 
     def toggle_sidebar(self) -> None:
@@ -858,6 +880,8 @@ class MainWindow(QMainWindow):
             self.refresh_hours_page()
         elif idx == PAGE_MANAGE:
             self.refresh_manage_page()
+        elif idx == PAGE_PROJECTS:
+            self.refresh_projects_page()
 
     def closeEvent(self, event: QCloseEvent) -> None:
         """Warns the user if extraction is still running and offers to save progress cleanly."""
@@ -897,6 +921,455 @@ class MainWindow(QMainWindow):
         event.accept()
 
     # ==========================================================================
+    # PROJECTS: ONE FOLDER PER STUDY (ARTICLES, PROMPTS, RESULTS & HISTORY)
+    # ==========================================================================
+
+    def _build_projects_page(self) -> QWidget:
+        container = QWidget()
+        lay = QVBoxLayout(container)
+        lay.setContentsMargins(24, 18, 24, 18)
+        lay.setSpacing(14)
+
+        title = QLabel("Projects")
+        title.setObjectName("PageTitle")
+        lay.addWidget(title)
+        sub = QLabel(
+            "Each project keeps its own articles, prompts, results and extraction history in its own folder. "
+            "Switch projects at any time — nothing is lost, and you can reopen an old study whenever you need it."
+        )
+        sub.setObjectName("PageSubtitle")
+        sub.setWordWrap(True)
+        lay.addWidget(sub)
+
+        cur_card = _make_card("AccentCard")
+        cl = QVBoxLayout(cur_card)
+        cl.setContentsMargins(18, 14, 18, 14)
+        cl.setSpacing(8)
+        cur_sec = QLabel("CURRENT PROJECT")
+        cur_sec.setObjectName("SectionLabel")
+        cl.addWidget(cur_sec)
+        self.lbl_proj_current = QLabel("")
+        self.lbl_proj_current.setTextFormat(Qt.RichText)
+        self.lbl_proj_current.setWordWrap(True)
+        cl.addWidget(self.lbl_proj_current)
+        cur_btns = QHBoxLayout()
+        btn_cur_edit = QPushButton("Rename / Edit Details...")
+        btn_cur_edit.clicked.connect(lambda: self.action_edit_project(launcher.PROJECT_DIR))
+        btn_cur_folder = QPushButton("Open Project Folder")
+        btn_cur_folder.clicked.connect(lambda: _open_local_path(launcher.PROJECT_DIR))
+        btn_cur_go = QPushButton("Continue Working →")
+        btn_cur_go.setObjectName("PrimaryBtn")
+        btn_cur_go.clicked.connect(lambda: self.switch_page(PAGE_OVERVIEW))
+        cur_btns.addWidget(btn_cur_edit)
+        cur_btns.addWidget(btn_cur_folder)
+        cur_btns.addStretch(1)
+        cur_btns.addWidget(btn_cur_go)
+        cl.addLayout(cur_btns)
+        lay.addWidget(cur_card)
+
+        all_sec = QLabel("ALL PROJECTS")
+        all_sec.setObjectName("SectionLabel")
+        lay.addWidget(all_sec)
+
+        tools = QHBoxLayout()
+        btn_new = QPushButton("+ New Project...")
+        btn_new.setObjectName("PrimaryBtn")
+        btn_new.clicked.connect(self.action_new_project)
+        self.btn_proj_open = QPushButton("Open Selected")
+        self.btn_proj_open.setObjectName("SuccessBtn")
+        self.btn_proj_open.clicked.connect(self.action_open_selected_project)
+        self.btn_proj_dup = QPushButton("Duplicate...")
+        self.btn_proj_dup.setToolTip("Start a new study from this project's prompts and AI settings (results and history are not copied).")
+        self.btn_proj_dup.clicked.connect(self.action_duplicate_project)
+        self.btn_proj_edit = QPushButton("Rename / Edit...")
+        self.btn_proj_edit.clicked.connect(lambda: self.action_edit_project(self._selected_project_dir()))
+        self.btn_proj_archive = QPushButton("Archive")
+        self.btn_proj_archive.setToolTip("Hide a finished project from the list. Its files are kept and it can be restored at any time.")
+        self.btn_proj_archive.clicked.connect(self.action_toggle_archive_project)
+        self.chk_proj_archived = QCheckBox("Show archived")
+        self.chk_proj_archived.toggled.connect(lambda _c: self.refresh_projects_page())
+        tools.addWidget(btn_new)
+        tools.addWidget(self.btn_proj_open)
+        tools.addWidget(self.btn_proj_dup)
+        tools.addWidget(self.btn_proj_edit)
+        tools.addWidget(self.btn_proj_archive)
+        tools.addStretch(1)
+        tools.addWidget(self.chk_proj_archived)
+        lay.addLayout(tools)
+
+        self.tbl_projects = QTableWidget(0, 7)
+        self.tbl_projects.setAlternatingRowColors(True)
+        self.tbl_projects.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.tbl_projects.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.tbl_projects.setSelectionMode(QAbstractItemView.SingleSelection)
+        self.tbl_projects.verticalHeader().setVisible(False)
+        self.tbl_projects.setHorizontalHeaderLabels(
+            ["Project", "Articles", "Prompts", "Workbooks", "Articles Processed", "Last Activity", "Created"]
+        )
+        hh = self.tbl_projects.horizontalHeader()
+        hh.setSectionResizeMode(0, QHeaderView.Stretch)
+        for col in range(1, 7):
+            hh.setSectionResizeMode(col, QHeaderView.ResizeToContents)
+        self.tbl_projects.setMinimumHeight(260)
+        self.tbl_projects.itemSelectionChanged.connect(self._on_project_selection_changed)
+        self.tbl_projects.cellDoubleClicked.connect(lambda _r, _c: self.action_open_selected_project())
+        lay.addWidget(self.tbl_projects, 1)
+
+        hint = QLabel(
+            "Tip: double-click a project to open it. Projects are stored in the <code>Projects/</code> folder — "
+            "back up or share a study by copying its folder. Your API keys are shared by all projects."
+        )
+        hint.setObjectName("Muted")
+        hint.setTextFormat(Qt.RichText)
+        hint.setWordWrap(True)
+        lay.addWidget(hint)
+        return _wrap_vertical_scroll(container)
+
+    @staticmethod
+    def _fmt_project_date(value: Any) -> str:
+        if isinstance(value, datetime.datetime):
+            return value.strftime("%d/%m/%Y %H:%M")
+        if isinstance(value, str) and value:
+            try:
+                return datetime.datetime.fromisoformat(value).strftime("%d/%m/%Y")
+            except ValueError:
+                return value[:10]
+        return "—"
+
+    def refresh_projects_page(self) -> None:
+        cur = launcher.PROJECT_DIR
+        meta = launcher.projects.load_meta(cur)
+        stats = launcher.projects.project_stats(cur)
+        desc = html_escape(meta.get("description") or "No description yet.")
+        self.lbl_proj_current.setText(
+            f"<span style='font-size:18px;font-weight:700;color:#F8FAFC;'>{html_escape(meta.get('name', cur.name))}</span><br>"
+            f"<span style='color:#94A3B8;'>{desc}</span><br><br>"
+            f"<b>{stats['articles']}</b> article(s) &nbsp;·&nbsp; <b>{stats['prompts']}</b> prompt(s) &nbsp;·&nbsp; "
+            f"<b>{stats['results']}</b> workbook(s) &nbsp;·&nbsp; <b>{stats['processed']}</b> article(s) processed"
+            f"<br><span style='color:#64748B;'>Folder: Projects/{html_escape(cur.name)}/ &nbsp;·&nbsp; "
+            f"Created {self._fmt_project_date(meta.get('created'))}</span>"
+        )
+
+        items = launcher.projects.list_projects(include_archived=self.chk_proj_archived.isChecked())
+        self.tbl_projects.setRowCount(0)
+        select_row = 0
+        for row, m in enumerate(items):
+            pdir: Path = m["path"]
+            st = launcher.projects.project_stats(pdir)
+            is_current = pdir.resolve() == cur.resolve()
+            label = m.get("name", pdir.name)
+            if is_current:
+                label = f"● {label}   (open)"
+                select_row = row
+            if m.get("archived"):
+                label = f"{label}   [archived]"
+            cells = [
+                label,
+                str(st["articles"]),
+                str(st["prompts"]),
+                str(st["results"]),
+                str(st["processed"]),
+                self._fmt_project_date(st["last_activity"]),
+                self._fmt_project_date(m.get("created")),
+            ]
+            self.tbl_projects.insertRow(row)
+            for col, txt in enumerate(cells):
+                it = QTableWidgetItem(txt)
+                if col == 0:
+                    it.setData(Qt.UserRole, str(pdir))
+                    tip = m.get("description") or ""
+                    if m.get("duplicated_from"):
+                        tip = (tip + "\n\n" if tip else "") + f"Duplicated from: {m['duplicated_from']}"
+                    it.setToolTip(tip or f"Projects/{pdir.name}/")
+                    if is_current:
+                        f = it.font()
+                        f.setBold(True)
+                        it.setFont(f)
+                        it.setForeground(QColor("#22D3EE"))
+                if m.get("archived"):
+                    it.setForeground(QColor("#64748B"))
+                self.tbl_projects.setItem(row, col, it)
+        if items:
+            self.tbl_projects.selectRow(select_row)
+        self._on_project_selection_changed()
+
+    def _selected_project_dir(self) -> Optional[Path]:
+        rows = self.tbl_projects.selectionModel().selectedRows() if self.tbl_projects.selectionModel() else []
+        if not rows:
+            return None
+        it = self.tbl_projects.item(rows[0].row(), 0)
+        return Path(it.data(Qt.UserRole)) if it else None
+
+    def _on_project_selection_changed(self) -> None:
+        sel = self._selected_project_dir()
+        has = sel is not None
+        is_current = has and sel.resolve() == launcher.PROJECT_DIR.resolve()
+        self.btn_proj_open.setEnabled(has and not is_current)
+        self.btn_proj_dup.setEnabled(has)
+        self.btn_proj_edit.setEnabled(has)
+        self.btn_proj_archive.setEnabled(has and not is_current)
+        archived = has and bool(launcher.projects.load_meta(sel).get("archived"))
+        self.btn_proj_archive.setText("Restore" if archived else "Archive")
+
+    def _project_details_dialog(
+        self, title: str, intro: str, name: str = "", description: str = "",
+        ok_text: str = "Save", exclude: Optional[Path] = None, show_copy_articles: bool = False,
+    ) -> Optional[Tuple[str, str, bool]]:
+        dlg = QDialog(self)
+        dlg.setWindowTitle(title)
+        dlg.setMinimumWidth(480)
+        v = QVBoxLayout(dlg)
+        v.setContentsMargins(20, 18, 20, 16)
+        v.setSpacing(10)
+        if intro:
+            lbl = QLabel(intro)
+            lbl.setWordWrap(True)
+            lbl.setTextFormat(Qt.RichText)
+            v.addWidget(lbl)
+        form = QFormLayout()
+        inp_name = QLineEdit(name)
+        inp_name.setPlaceholderText("e.g. Lignin – Pickering Emulsions")
+        inp_name.setMaxLength(80)
+        inp_desc = QPlainTextEdit(description)
+        inp_desc.setPlaceholderText("Optional: research question, review scope, collaborators...")
+        inp_desc.setFixedHeight(80)
+        form.addRow("Project name:", inp_name)
+        form.addRow("Description:", inp_desc)
+        v.addLayout(form)
+        chk_articles = QCheckBox("Also copy the article and supplementary files")
+        if show_copy_articles:
+            v.addWidget(chk_articles)
+        err = QLabel("")
+        err.setStyleSheet("color:#F87171;")
+        v.addWidget(err)
+        btns = QHBoxLayout()
+        btns.addStretch(1)
+        b_cancel = QPushButton("Cancel")
+        b_ok = QPushButton(ok_text)
+        b_ok.setObjectName("PrimaryBtn")
+        b_ok.setDefault(True)
+        btns.addWidget(b_cancel)
+        btns.addWidget(b_ok)
+        v.addLayout(btns)
+        b_cancel.clicked.connect(dlg.reject)
+
+        def _accept() -> None:
+            clean = launcher.projects.clean_project_name(inp_name.text())
+            if not clean:
+                err.setText("Please type a project name.")
+                return
+            if launcher.projects.name_in_use(clean, exclude=exclude):
+                err.setText("Another project already has this name.")
+                return
+            dlg.accept()
+
+        b_ok.clicked.connect(_accept)
+        inp_name.selectAll()
+        inp_name.setFocus()
+        if dlg.exec() != QDialog.Accepted:
+            return None
+        return (
+            launcher.projects.clean_project_name(inp_name.text()),
+            inp_desc.toPlainText().strip(),
+            chk_articles.isChecked(),
+        )
+
+    def _can_switch_project(self) -> bool:
+        if self.proc and self.proc.state() != QProcess.NotRunning:
+            QMessageBox.warning(
+                self,
+                "Extraction Running",
+                f"An extraction is running in the project '{launcher.active_project_name()}'.\n\n"
+                "Pause it (Step 05) or wait for it to finish before switching projects. Its progress is saved automatically.",
+            )
+            return False
+        if self.pip_proc and self.pip_proc.state() != QProcess.NotRunning:
+            QMessageBox.warning(self, "Installation Running", "Please wait for the package installation to finish.")
+            return False
+        if self._editor_dirty and self.editor_current_docx is not None:
+            ans = QMessageBox.question(
+                self,
+                "Unsaved Prompt Changes",
+                f"'{self.editor_current_docx.name}' has unsaved changes in the Prompt Text Editor.\n\n"
+                "Switch projects and discard those changes?",
+                QMessageBox.Yes | QMessageBox.No,
+                QMessageBox.No,
+            )
+            if ans != QMessageBox.Yes:
+                return False
+        return True
+
+    def _reset_project_ui_state(self) -> None:
+        """Forgets what belonged to the previous project (editor file, designer draft, extraction log)."""
+        self.wizard_cfg = prompt_builder.get_default_config()
+        self.wizard_filename = "prompt_data_extraction_custom.docx"
+        self.wizard_step = 0
+        self.editor_current_docx = None
+        self.txt_prompt_editor.blockSignals(True)
+        self.txt_prompt_editor.clear()
+        self.txt_prompt_editor.blockSignals(False)
+        self._editor_dirty = False
+        self.ext_log.clear()
+        self._ext_log_file_path = None
+        self.btn_open_ext_log_file.setEnabled(False)
+        self.lbl_ext_log_path.setText("")
+        self.lbl_ext_action.setText("Ready to start extraction.")
+        self.ext_progress.setValue(0)
+        try:
+            self._load_cfg_into_wizard_widgets()
+        except Exception:
+            pass
+
+    def _refresh_project_identity(self) -> None:
+        name = launcher.active_project_name() or "No project"
+        self.setWindowTitle(f"ALDET {launcher.APP_VERSION_FULL} — Academic Literature Data Extractor — {name}")
+        shown = name if len(name) <= 38 else name[:36] + "…"
+        self.btn_top_project.setText(f"Project: {shown}  ▾")
+        self.btn_top_project.setToolTip(f"Current project: {name}\nClick to switch, create or manage projects.")
+
+    def activate_project(self, project_dir: Path) -> None:
+        if project_dir.resolve() == launcher.PROJECT_DIR.resolve():
+            self.switch_page(PAGE_OVERVIEW)
+            return
+        if not self._can_switch_project():
+            return
+        try:
+            launcher.set_active_project(project_dir)
+        except Exception as e:
+            show_structured_error(self, "Open Project", e, exc=e, open_logs_cb=self.open_developer_logs_tab)
+            return
+        self._reset_project_ui_state()
+        self._refresh_project_identity()
+        self.switch_page(PAGE_OVERVIEW)
+
+    def action_open_selected_project(self) -> None:
+        sel = self._selected_project_dir()
+        if sel is None:
+            return
+        if launcher.projects.load_meta(sel).get("archived"):
+            launcher.projects.set_archived(sel, False)
+        self.activate_project(sel)
+
+    def action_new_project(self) -> None:
+        res = self._project_details_dialog(
+            "New Project",
+            "A new project starts with empty <b>Articles</b>, <b>Prompts</b> (with the starter guide) and "
+            "<b>Results</b> folders. Your current AI provider, model and API key are reused.",
+            ok_text="Create Project",
+        )
+        if not res:
+            return
+        if not self._can_switch_project():
+            return
+        name, desc, _ = res
+        try:
+            new_dir = launcher.projects.create_project(name, desc, copy_settings_from=launcher.SETTINGS_FILE)
+        except Exception as e:
+            show_structured_error(self, "New Project", e, exc=e, open_logs_cb=self.open_developer_logs_tab)
+            return
+        self.activate_project(new_dir)
+
+    def action_duplicate_project(self) -> None:
+        src = self._selected_project_dir() or launcher.PROJECT_DIR
+        src_name = launcher.projects.load_meta(src).get("name", src.name)
+        res = self._project_details_dialog(
+            "Duplicate Project",
+            f"Creates a new project from <b>{html_escape(src_name)}</b> with the same prompts and AI settings, "
+            "so you can adapt the protocol for another study. Results and extraction history are not copied.",
+            name=f"{src_name} (copy)",
+            ok_text="Duplicate",
+            show_copy_articles=True,
+        )
+        if not res:
+            return
+        if not self._can_switch_project():
+            return
+        name, desc, copy_articles = res
+        try:
+            new_dir = launcher.projects.duplicate_project(src, name, include_articles=copy_articles)
+            if desc:
+                meta = launcher.projects.load_meta(new_dir)
+                meta["description"] = desc
+                launcher.projects.save_meta(new_dir, meta)
+        except Exception as e:
+            show_structured_error(self, "Duplicate Project", e, exc=e, open_logs_cb=self.open_developer_logs_tab)
+            return
+        self.activate_project(new_dir)
+
+    def action_edit_project(self, project_dir: Optional[Path]) -> None:
+        if project_dir is None:
+            return
+        meta = launcher.projects.load_meta(project_dir)
+        res = self._project_details_dialog(
+            "Edit Project",
+            "",
+            name=meta.get("name", project_dir.name),
+            description=meta.get("description", ""),
+            exclude=project_dir,
+        )
+        if not res:
+            return
+        name, desc, _ = res
+        is_current = project_dir.resolve() == launcher.PROJECT_DIR.resolve()
+        running = self.proc and self.proc.state() != QProcess.NotRunning
+        try:
+            if is_current and running:
+                # Keep the folder while an extraction writes into it; only the display name changes.
+                meta.update({"name": name, "description": desc, "needs_naming": False})
+                launcher.projects.save_meta(project_dir, meta)
+                new_dir = project_dir
+            else:
+                new_dir = launcher.projects.rename_project(project_dir, name, desc)
+            if is_current and new_dir != project_dir:
+                launcher.set_active_project(new_dir)
+        except Exception as e:
+            show_structured_error(self, "Edit Project", e, exc=e, open_logs_cb=self.open_developer_logs_tab)
+            return
+        self._refresh_project_identity()
+        if self.stack.currentIndex() == PAGE_PROJECTS:
+            self.refresh_projects_page()
+
+    def action_toggle_archive_project(self) -> None:
+        sel = self._selected_project_dir()
+        if sel is None or sel.resolve() == launcher.PROJECT_DIR.resolve():
+            return
+        archived = bool(launcher.projects.load_meta(sel).get("archived"))
+        launcher.projects.set_archived(sel, not archived)
+        self.refresh_projects_page()
+
+    def prompt_project_name_if_needed(self) -> None:
+        """First launch with projects: ask the user to name the (migrated or new) project."""
+        meta = launcher.projects.load_meta(launcher.PROJECT_DIR)
+        if not meta.get("needs_naming"):
+            return
+        if meta.get("migrated_from_legacy"):
+            intro = (
+                "<b>ALDET now organizes your work into projects.</b><br><br>"
+                "Your existing articles, prompts, results and extraction history were moved into a project folder — "
+                "nothing was deleted. Give this project a name (for example, the topic of your study):"
+            )
+            default_name = ""
+        else:
+            intro = (
+                "<b>Welcome to ALDET!</b><br><br>Each study you run lives in its own project, with its own articles, "
+                "prompts and results. Name your first project:"
+            )
+            default_name = ""
+        res = self._project_details_dialog(
+            "Name Your Project", intro, name=default_name, ok_text="Save Name", exclude=launcher.PROJECT_DIR,
+        )
+        if res:
+            name, desc, _ = res
+            new_dir = launcher.projects.rename_project(launcher.PROJECT_DIR, name, desc)
+            if new_dir != launcher.PROJECT_DIR:
+                launcher.set_active_project(new_dir)
+        else:
+            meta["needs_naming"] = False
+            launcher.projects.save_meta(launcher.PROJECT_DIR, meta)
+        self._refresh_project_identity()
+        self.switch_page(self.stack.currentIndex())
+
+    # ==========================================================================
     # PAGE 0: OVERVIEW & START GUIDE
     # ==========================================================================
 
@@ -924,6 +1397,11 @@ class MainWindow(QMainWindow):
         self.lbl_ov_next_desc = QLabel("")
         self.lbl_ov_next_desc.setWordWrap(True)
         tc_l.addLayout(hdr_ov)
+        self.lbl_ov_project = QLabel("")
+        self.lbl_ov_project.setTextFormat(Qt.RichText)
+        self.lbl_ov_project.setWordWrap(True)
+        self.lbl_ov_project.linkActivated.connect(lambda _l: self.switch_page(PAGE_PROJECTS))
+        tc_l.addWidget(self.lbl_ov_project)
         tc_l.addWidget(self.lbl_ov_next_desc)
 
         tc_btns = QHBoxLayout()
@@ -954,7 +1432,7 @@ class MainWindow(QMainWindow):
             ("02 · AI & API Configuration", "Choose your AI provider, model, Free-Tier fallback chain & API key.", PAGE_SETTINGS),
             ("03 · Prompt Designer", "Configure research criteria, domain presets, rigor rules & Excel columns.", PAGE_DESIGNER),
             ("04 · Prompt Text Editor", "Inspect or refine any prompt directly with live quality scoring & tips.", PAGE_EDITOR),
-            ("05 · Run Extraction", "Add PDFs to Articles/ and extract data into 6-sheet Excel + CSV.", PAGE_EXTRACTION),
+            ("05 · Run Extraction", "Add articles & supplements (PDF, Word, Excel...) and extract data into 6-sheet Excel + CSV.", PAGE_EXTRACTION),
             ("06 · Human Audit & Results", "Generate a random verification Audit sheet and open your Excel results.", PAGE_AUDIT),
         ]
         for idx, (st_title, st_desc, target_p) in enumerate(step_defs):
@@ -1012,7 +1490,7 @@ class MainWindow(QMainWindow):
 
         uf_grid = QGridLayout()
         uf_grid.setSpacing(8)
-        b_add_art = QPushButton("Add Articles (PDFs)...")
+        b_add_art = QPushButton("Add Articles & Supplements...")
         b_add_art.setObjectName("PrimaryBtn")
         b_add_art.clicked.connect(self.action_add_input_files)
         b_o1 = QPushButton("Open Articles Folder")
@@ -1102,7 +1580,7 @@ class MainWindow(QMainWindow):
         self._set_badge(self.ov_step_badges[3], len(prms) > 0, "EDITOR READY")
         self.ov_step_details[3].setText("Inspect quality score & refine prompt text.")
 
-        self._set_badge(self.ov_step_badges[4], len(arts) > 0, f"{len(arts)} ARTICLES" if arts else "ADD PDFS")
+        self._set_badge(self.ov_step_badges[4], len(arts) > 0, f"{len(arts)} ARTICLES" if arts else "ADD FILES")
         self.ov_step_details[4].setText(f"{len(arts)} input file(s) ready in Articles/.")
 
         self._set_badge(self.ov_step_badges[5], len(ress) > 0, f"{len(ress)} WORKBOOKS" if ress else "PENDING")
@@ -1120,19 +1598,27 @@ class MainWindow(QMainWindow):
         else:
             next_p, next_lbl = PAGE_EXTRACTION, "Go to Step 05 · Run Extraction"
             next_desc = f"System ready: {len(arts)} article(s) in Articles/ and {len(prms)} prompt(s) in Prompts/."
+        proj_meta = launcher.projects.load_meta(launcher.PROJECT_DIR)
+        proj_desc = proj_meta.get("description") or ""
+        self.lbl_ov_project.setText(
+            f"<span style='color:#94A3B8;'>Project:</span> <b style='color:#22D3EE;'>{html_escape(proj_meta.get('name', ''))}</b>"
+            + (f" &nbsp;<span style='color:#94A3B8;'>— {html_escape(proj_desc[:140])}</span>" if proj_desc else "")
+            + " &nbsp;<a href='projects' style='color:#38BDF8;'>switch project</a>"
+        )
         self._ov_next_target_page = next_p
         self.lbl_ov_next_desc.setText(next_desc)
         self.btn_ov_next.setText(next_lbl)
 
         self.lbl_ov_user_folders.setText(
             f"<div style='margin-bottom:8px;'><b>1. <code>Articles/</code></b> ({len(arts)} file(s))<br>"
-            "<span style='color:#94A3B8;'>Place all PDFs and supplementary files (.docx, .xlsx, .csv, images) you want to extract here.</span></div>"
+            "<span style='color:#94A3B8;'>Place the articles and supplementary files you want to extract here: PDF, Word (.doc/.docx), Excel (.xls/.xlsx), .csv, .txt and images.</span></div>"
             f"<div style='margin-bottom:8px;'><b>2. <code>Prompts/</code></b> ({len(prms)} protocol(s))<br>"
             "<span style='color:#94A3B8;'>Stores your custom extraction protocols created in Step 03 or edited in Step 04.</span></div>"
             f"<div><b>3. <code>Results/</code></b> ({len(ress)} workbook(s))<br>"
             "<span style='color:#94A3B8;'>Collect your finished 6-sheet Excel (.xlsx) workbooks and UTF-8 (.csv) tables here.</span></div>"
         )
         self.lbl_sb_health.setText(
+            f"Project: {launcher.active_project_name()}\n"
             f"Release: {launcher.APP_VERSION_FULL}\n"
             f"Environment: {'Ready' if reqs_ok else 'Needs Setup'}\n"
             f"API Key: {'Saved' if has_key else 'Not Set'}\n"
@@ -2621,7 +3107,7 @@ class MainWindow(QMainWindow):
         self.btn_pause_ext.clicked.connect(self.action_pause_extraction)
         self.lbl_ext_articles_badge = QLabel("")
         self.lbl_ext_articles_badge.setObjectName("Muted")
-        btn_add_f = QPushButton("Add Articles (PDFs)...")
+        btn_add_f = QPushButton("Add Articles & Supplements...")
         btn_add_f.clicked.connect(self.action_add_input_files_from_extract)
         btn_open_r = QPushButton("View Results (Excel / CSV)")
         btn_open_r.setObjectName("PrimaryBtn")
@@ -2840,16 +3326,19 @@ class MainWindow(QMainWindow):
                 QMessageBox.warning(
                     self,
                     "No Input Articles",
-                    "Articles/ has no supported files yet.\n\nClick 'Add Articles (PDFs)...' to add your PDFs.",
+                    "Articles/ has no supported files yet.\n\nClick 'Add Articles & Supplements...' to add your PDF, Word or Excel files.",
                 )
                 return
 
             self.ext_log.clear()
             diagnostics.ensure_logs_dir()
+            launcher.PROJECT_LOGS_DIR.mkdir(parents=True, exist_ok=True)
             ts_log = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
-            self._ext_log_file_path = diagnostics.LOGS_DIR / f"extraction_{prompt_path.stem}_{ts_log}.log"
+            self._ext_log_file_path = launcher.PROJECT_LOGS_DIR / f"extraction_{prompt_path.stem}_{ts_log}.log"
             self.btn_open_ext_log_file.setEnabled(True)
-            self.lbl_ext_log_path.setText(f"Full log: _internal/logs/{self._ext_log_file_path.name}")
+            self.lbl_ext_log_path.setText(
+                f"Full log: Projects/{launcher.PROJECT_DIR.name}/_internal/logs/{self._ext_log_file_path.name}"
+            )
             self._ext_last_eta = "calculating..."
             self.lbl_ext_action.setText(f"Building extraction script for '{prompt_path.name}'...")
             self.lbl_ext_eta.setText("ETA: calculating...")
@@ -2921,11 +3410,14 @@ class MainWindow(QMainWindow):
 
             launcher.load_env_file()
             self.proc = QProcess(self)
-            self.proc.setWorkingDirectory(str(launcher.BASE_DIR))
+            # Run inside the project folder: the extractor's relative paths (Results/, _internal/state/)
+            # then land in this project.
+            self.proc.setWorkingDirectory(str(launcher.PROJECT_DIR))
             env = QProcessEnvironment.systemEnvironment()
             for k, v in os.environ.items():
                 env.insert(k, v)
             env.insert("PYTHONUNBUFFERED", "1")
+            env.insert("ALDET_ERROR_LOG", str(diagnostics.ERROR_LOG_FILE))
             self.proc.setProcessEnvironment(env)
             self.proc.setProcessChannelMode(QProcess.MergedChannels)
             self.proc.readyReadStandardOutput.connect(self._on_proc_output)
@@ -3427,7 +3919,7 @@ class MainWindow(QMainWindow):
             self,
             "Clear Cached PDF Texts",
             f"Delete {len(cached_files)} cached PDF text file(s) from _internal/state/.pdf_cache/?\n\n"
-            "Your original PDFs in Articles/ will NOT be touched (only the local text cache is cleared).",
+            "Your original files in Articles/ will NOT be touched (only the local text cache is cleared).",
             QMessageBox.Yes | QMessageBox.No,
         )
         if ans == QMessageBox.Yes:
@@ -3483,7 +3975,110 @@ class MainWindow(QMainWindow):
         self.refresh_manage_page()
 
 
+def _set_windows_app_identity() -> None:
+    """On Windows, groups ALDET under its own taskbar icon instead of Python's (matches ALDET.exe)."""
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("ALDET.AcademicLiteratureDataExtractor")
+    except Exception:
+        pass
+
+
+def _signal_launcher_ready() -> None:
+    """Tells the Linux launcher (ALDET_READY_FD) that the main window is on screen."""
+    fd = os.environ.pop("ALDET_READY_FD", "")
+    if not fd.isdigit():
+        return
+    try:
+        os.write(int(fd), b"ready\n")
+    except OSError:
+        pass
+    try:
+        os.close(int(fd))
+    except OSError:
+        pass
+
+
+def _claim_single_instance(app: QApplication) -> Optional[QLocalServer]:
+    """Returns a listening server, or None if ALDET is already running (it was asked to come forward)."""
+    name = single_instance.server_name()
+    probe = QLocalSocket()
+    probe.connectToServer(name)
+    if probe.waitForConnected(300):
+        probe.write(b"activate\n")
+        probe.flush()
+        probe.waitForBytesWritten(300)
+        probe.disconnectFromServer()
+        return None
+    QLocalServer.removeServer(name)  # stale socket left by a crash
+    server = QLocalServer(app)
+    server.setSocketOptions(QLocalServer.SocketOption.UserAccessOption)
+    server.listen(name)
+    return server
+
+
+def _bring_window_forward(server: QLocalServer, win: QMainWindow) -> None:
+    while server.hasPendingConnections():
+        conn = server.nextPendingConnection()
+        if conn is not None:
+            conn.disconnected.connect(conn.deleteLater)
+            conn.disconnectFromServer()
+    if win.isMinimized():
+        win.showNormal()
+    win.show()
+    win.raise_()
+    win.activateWindow()
+
+
+def _build_launch_splash() -> QSplashScreen:
+    """Startup splash in the same style as the ALDET.exe / Linux launcher splash."""
+    w, h = 520, 300
+    screen = QGuiApplication.primaryScreen()
+    dpr = screen.devicePixelRatio() if screen else 1.0
+    pm = QPixmap(int(w * dpr), int(h * dpr))
+    pm.setDevicePixelRatio(dpr)
+    pm.fill(QColor("#0B1120"))
+
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing)
+    p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+    p.setPen(QPen(QColor("#1E293B"), 1))
+    p.drawRect(0, 0, w - 1, h - 1)
+    grad = QLinearGradient(0, 0, w, 0)
+    grad.setColorAt(0.0, QColor("#0891B2"))
+    grad.setColorAt(1.0, QColor("#10B981"))
+    p.fillRect(0, 0, w, 3, grad)
+
+    logo = QPixmap(str(ICON_PNG_256))
+    if not logo.isNull():
+        p.drawPixmap(QRect(36, 44, 72, 72), logo)
+
+    def _text(rect: QRect, color: str, px: int, weight: QFont.Weight, txt: str) -> None:
+        f = QFont(QApplication.font())
+        f.setPixelSize(px)
+        f.setWeight(weight)
+        p.setFont(f)
+        p.setPen(QColor(color))
+        p.drawText(rect, int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter), txt)
+
+    _text(QRect(128, 40, w - 160, 48), "#F8FAFC", 36, QFont.Weight.Bold, "ALDET")
+    _text(QRect(128, 88, w - 160, 24), "#94A3B8", 15, QFont.Weight.Normal, "Academic Literature Data Extractor")
+    _text(QRect(128, 112, w - 160, 20), "#38BDF8", 13, QFont.Weight.Bold, launcher.APP_RELEASE_LABEL)
+    _text(QRect(36, 184, w - 72, 26), "#E2E8F0", 15, QFont.Weight.Bold, "Starting ALDET\u2026")
+    p.fillRect(36, 246, w - 72, 4, QColor("#1E293B"))
+    seg = QLinearGradient(36, 0, 36 + (w - 72) * 0.3, 0)
+    seg.setColorAt(0.0, QColor("#0891B2"))
+    seg.setColorAt(1.0, QColor("#10B981"))
+    p.fillRect(36, 246, int((w - 72) * 0.3), 4, seg)
+    p.end()
+    return QSplashScreen(pm)
+
+
 def main() -> None:
+    _set_windows_app_identity()
     app = QApplication(sys.argv)
     # Fusion style guarantees identical look & feel across Windows, Linux, and macOS
     app.setStyle("Fusion")
@@ -3493,11 +4088,23 @@ def main() -> None:
     apply_dark_palette(app)
     app.setStyleSheet(DARK_STYLESHEET)
 
+    instance_server = _claim_single_instance(app)
+    if instance_server is None:
+        _signal_launcher_ready()
+        sys.exit(0)
+
+    splash: Optional[QSplashScreen] = None
+    if os.environ.pop("ALDET_SHOW_SPLASH", "") == "1":
+        splash = _build_launch_splash()
+        splash.show()
+        app.processEvents()
+
     app_icon = build_app_icon()
     if not app_icon.isNull():
         app.setWindowIcon(app_icon)
 
     win = MainWindow(app_icon=app_icon)
+    instance_server.newConnection.connect(lambda: _bring_window_forward(instance_server, win))
 
     def _global_exception_hook(exc_type, exc_value, exc_tb) -> None:
         if issubclass(exc_type, KeyboardInterrupt):
@@ -3508,6 +4115,10 @@ def main() -> None:
 
     sys.excepthook = _global_exception_hook
     win.show()
+    if splash is not None:
+        splash.finish(win)
+    QTimer.singleShot(250, win.prompt_project_name_if_needed)
+    QTimer.singleShot(0, _signal_launcher_ready)
     sys.exit(app.exec())
 
 

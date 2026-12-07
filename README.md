@@ -18,17 +18,24 @@
 Download the pre-packaged archive for your operating system from the **[GitHub Releases](../../releases)** page:
 
 ### Windows
-1. Download **`ALDET_v2.1.0_Beta_Windows.zip`** and extract it anywhere (e.g., `Desktop\ALDET`).
-2. Double-click **`ALDET.bat`** *(on first run, it creates a local `.venv_win`, installs `PySide6-Essentials` and dependencies, creates an `ALDET` icon shortcut, and opens the graphical app without keeping a console open)*.
-3. **Requirement**: [Python 3.10+](https://www.python.org/downloads/) installed with *"Add Python to PATH"* checked.
+1. Download **`ALDET_v2.1.0_Beta_Windows.zip`** and extract it anywhere (e.g., `Documents\ALDET`).
+2. Double-click **`ALDET.exe`**. A splash screen appears while ALDET opens.
+   - **First run:** the same window sets ALDET up automatically (private Python environment in `.venv_win` + components), showing its progress. If Python 3.10+ is not installed, ALDET offers to install it for you (user-only, no administrator rights). This only happens once.
+   - **Next runs:** ALDET opens directly. Clicking `ALDET.exe` again while it is open brings the existing window forward.
+   - If something breaks, ALDET offers a one-click **Repair**. Setup details are logged in `_internal\logs\launcher.log`.
+   - Windows SmartScreen may warn about an unrecognized app the first time: click **"More info" → "Run anyway"**.
+3. Tip: right-click `ALDET.exe` → **"Pin to Start"** or **"Send to → Desktop (create shortcut)"**. `ALDET.bat` is kept as a fallback launcher.
 
 ### Linux
 1. Download **`ALDET_v2.1.0_Beta_Linux.tar.gz`** and extract it:
    ```bash
    tar -xzf ALDET_v2.1.0_Beta_Linux.tar.gz
    ```
-2. Double-click **`ALDET.desktop`** *(displayed as **`ALDET`** — on first use in XFCE/GNOME/Ubuntu, right-click → **"Allow Launching"** / **"Permitir iniciar"**)*.
-3. **Requirement**: Python 3.10+ (`sudo apt install python3-venv` on Debian/Ubuntu if not already installed).
+2. Double-click **`ALDET.desktop`** *(displayed as **`ALDET`** — on first use in XFCE/GNOME/Ubuntu, right-click → **"Allow Launching"** / **"Permitir iniciar"**)*. A splash screen appears while ALDET opens — no terminal window.
+   - **First run:** a setup window creates ALDET's private environment (`.venv`) and installs its components, showing its progress. If your system lacks `python3-venv` (Debian/Ubuntu), ALDET offers to install it (asks for your password). This only happens once.
+   - **Next runs:** ALDET opens directly. Opening it again while it is running brings the existing window forward.
+   - If something breaks, ALDET offers a one-click **Repair**. Setup details are logged in `_internal/logs/launcher.log`.
+3. **Requirement**: Python 3.10+ (pre-installed on current Debian, Ubuntu, Fedora, and Mint).
 
 ---
 
@@ -56,20 +63,39 @@ Download the pre-packaged archive for your operating system from the **[GitHub R
 
 ---
 
+## Projects — One Folder per Study
+
+Each study lives in its own **project**, so you can work on several reviews without mixing (or losing) anything:
+
+- **Projects** page (sidebar, or the **Project ▾** button in the top bar): create, open, duplicate, rename and archive projects.
+- Each project keeps its own **articles, prompts, results, extraction history (resume checkpoints, failed files, run logs) and AI model settings**. Your API keys are shared by all projects.
+- **Duplicate** starts a new study from an existing project's prompts and AI settings (optionally its articles) — without copying results.
+- **Archive** hides a finished project from the list; it stays on disk and can be reopened at any time to consult its results and history.
+- Upgrading from an older ALDET: on first launch, your existing `Articles/`, `Prompts/`, `Results/` and extraction state are moved into a project automatically (nothing is deleted), and ALDET asks you to name it.
+
+---
+
 ## Clean Folder Structure
 
 ### Root Folder (What You See & Use)
 | Item | Purpose |
 | :--- | :--- |
-| **`ALDET.desktop`** *(Linux)* / **`ALDET.bat`** *(Windows)* | **Application Launcher**: Double-click to open ALDET. |
-| **`Articles/`** | **Input**: Drop your article PDFs and supplementary files here (`.pdf`, `.docx`, `.xlsx`, `.csv`, `.txt`, images). |
-| **`Prompts/`** | **Protocols**: Your custom extraction prompts (`.docx`, `.txt`, `.config.json`) and the generic starter guide. |
+| **`ALDET.desktop`** *(Linux)* / **`ALDET.exe`** *(Windows)* | **Application Launcher**: Double-click to open ALDET. |
+| **`Projects/`** | **Your studies**: one folder per project. Back up or share a study by copying its folder. |
+
+### Inside Each Project (`Projects/<Project Name>/`)
+| Item | Purpose |
+| :--- | :--- |
+| **`Articles/`** | **Input**: The project's articles and supplementary files: `.pdf`, Word (`.doc`, `.docx`), Excel (`.xls`, `.xlsx`), `.csv`, `.txt` and images. Word/Excel files are converted to text with their tables kept row by row, so they work with every AI provider. |
+| **`Prompts/`** | **Protocols**: The project's extraction prompts (`.docx`, `.txt`, `.config.json`) and the generic starter guide. |
 | **`Results/`** | **Outputs**: Finished 6-sheet Excel workbooks (`.xlsx`) and UTF-8 `.csv` exports. |
+| **`_internal/`** | Managed automatically: resume checkpoints, failed-file lists, AI settings, generated extractor and run logs. |
+| **`project.json`** | Project name, description and dates. |
 
 ### Internal System Folder (Managed Automatically)
 | Folder | Purpose |
 | :--- | :--- |
-| **`_internal/`** | Internal engine (`bin/`, `src/`, `state/`, `generated_scripts/`, `logs/`, `assets/`, `requirements.txt` using lightweight `PySide6-Essentials`). |
+| **`_internal/`** | Internal engine (`bin/`, `src/`, `state/`, `templates/`, `logs/`, `assets/`, `requirements.txt` using lightweight `PySide6-Essentials`). |
 
 ---
 

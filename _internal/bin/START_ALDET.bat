@@ -84,13 +84,7 @@ if !errorlevel! neq 0 (
     )
 )
 
-REM 4. Best-effort: Create ALDET.lnk shortcut with icon using env var (safe with spaces/quotes)
-if not exist "ALDET.lnk" if exist "_internal\assets\aldet_icon.ico" (
-    set "ALDET_ROOT=%CD%"
-    powershell -NoProfile -ExecutionPolicy Bypass -Command "$r=$env:ALDET_ROOT; $ws=New-Object -ComObject WScript.Shell; $s=$ws.CreateShortcut((Join-Path $r 'ALDET.lnk')); $s.TargetPath=(Join-Path $r '_internal\bin\START_ALDET.bat'); $s.WorkingDirectory=$r; $s.IconLocation=(Join-Path $r '_internal\assets\aldet_icon.ico'); $s.WindowStyle=7; $s.Save()" >nul 2>&1
-)
-
-REM 5. Launch native windowless GUI via pythonw.exe (log startup stderr if any)
+REM 4. Launch native windowless GUI via pythonw.exe (log startup stderr if any)
 if not exist "_internal\logs" mkdir "_internal\logs"
 if exist "%VENV_DIR%\Scripts\pythonw.exe" (
     start "" "%VENV_DIR%\Scripts\pythonw.exe" _internal\src\gui_app.py
