@@ -24,7 +24,12 @@ jobs:
       - name: Syntax check all Python sources
         run: python3 -m py_compile _internal/src/*.py _internal/bin/build_release.py
 
+      - name: Install MinGW-w64 (builds ALDET.exe for Windows)
+        run: sudo apt-get update && sudo apt-get install -y mingw-w64
+
       - name: Verify release package builder
+        env:
+          ALDET_REQUIRE_EXE: "1"
         run: python3 _internal/bin/build_release.py
 
       - name: Upload build artifacts

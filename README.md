@@ -1,6 +1,6 @@
 # ALDET — Academic Literature Data Extractor
 
-![Version](https://img.shields.io/badge/Version-v2.1.0-0891B2?style=flat-square)
+![Version](https://img.shields.io/badge/Version-v2.2.0-0891B2?style=flat-square)
 ![Release Stage](https://img.shields.io/badge/Release_Stage-Beta-38BDF8?style=flat-square)
 ![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?style=flat-square)
 ![GUI](https://img.shields.io/badge/GUI-PySide6--Essentials-41CD52?style=flat-square)
@@ -18,17 +18,24 @@
 Download the pre-packaged archive for your operating system from the **[GitHub Releases](../../releases)** page:
 
 ### Windows
-1. Download **`ALDET_v2.1.0_Beta_Windows.zip`** and extract it anywhere (e.g., `Desktop\ALDET`).
-2. Double-click **`ALDET.bat`** *(on first run, it creates a local `.venv_win`, installs `PySide6-Essentials` and dependencies, creates an `ALDET` icon shortcut, and opens the graphical app without keeping a console open)*.
-3. **Requirement**: [Python 3.10+](https://www.python.org/downloads/) installed with *"Add Python to PATH"* checked.
+1. Download **`ALDET_v2.2.0_Beta_Windows.zip`** and extract it anywhere (e.g., `Documents\ALDET`).
+2. Double-click **`ALDET.exe`**. A splash screen appears while ALDET opens.
+   - **First run:** the same window sets ALDET up automatically (private Python environment in `.venv_win` + components), showing its progress. If Python 3.10+ is not installed, ALDET offers to install it for you (user-only, no administrator rights). This only happens once.
+   - **Next runs:** ALDET opens directly. Clicking `ALDET.exe` again while it is open brings the existing window forward.
+   - If something breaks, ALDET offers a one-click **Repair**. Setup details are logged in `_internal\logs\launcher.log`.
+   - Windows SmartScreen may warn about an unrecognized app the first time: click **"More info" → "Run anyway"**.
+3. Tip: right-click `ALDET.exe` → **"Pin to Start"** or **"Send to → Desktop (create shortcut)"**. `ALDET.bat` is kept as a fallback launcher.
 
 ### Linux
-1. Download **`ALDET_v2.1.0_Beta_Linux.tar.gz`** and extract it:
+1. Download **`ALDET_v2.2.0_Beta_Linux.tar.gz`** and extract it:
    ```bash
-   tar -xzf ALDET_v2.1.0_Beta_Linux.tar.gz
+   tar -xzf ALDET_v2.2.0_Beta_Linux.tar.gz
    ```
-2. Double-click **`ALDET.desktop`** *(displayed as **`ALDET`** — on first use in XFCE/GNOME/Ubuntu, right-click → **"Allow Launching"** / **"Permitir iniciar"**)*.
-3. **Requirement**: Python 3.10+ (`sudo apt install python3-venv` on Debian/Ubuntu if not already installed).
+2. Double-click **`ALDET.desktop`** *(displayed as **`ALDET`** — on first use in XFCE/GNOME/Ubuntu, right-click → **"Allow Launching"** / **"Permitir iniciar"**)*. A splash screen appears while ALDET opens — no terminal window.
+   - **First run:** a setup window creates ALDET's private environment (`.venv`) and installs its components, showing its progress. If your system lacks `python3-venv` (Debian/Ubuntu), ALDET offers to install it (asks for your password). This only happens once.
+   - **Next runs:** ALDET opens directly. Opening it again while it is running brings the existing window forward.
+   - If something breaks, ALDET offers a one-click **Repair**. Setup details are logged in `_internal/logs/launcher.log`.
+3. **Requirement**: Python 3.10+ (pre-installed on current Debian, Ubuntu, Fedora, and Mint).
 
 ---
 
@@ -56,32 +63,56 @@ Download the pre-packaged archive for your operating system from the **[GitHub R
 
 ---
 
+## Projects — One Folder per Study
+
+Each study lives in its own **project**, so you can work on several reviews without mixing (or losing) anything:
+
+- **Step 01 · Project** (or the **Project** button in the top bar): create and open projects; **More** (or right-click) duplicates, renames, opens the folder or archives one.
+- Each project keeps its own **articles, prompts, results, extraction history (resume checkpoints, failed files, run logs) and AI model settings**. Your API keys are shared by all projects.
+- **Duplicate** starts a new study from an existing project's prompts and AI settings (optionally its articles) — without copying results.
+- **Archive** hides a finished project from the list; it stays on disk and can be reopened at any time to consult its results and history.
+- Upgrading from an older ALDET: on first launch, your existing `Articles/`, `Prompts/`, `Results/` and extraction state are moved into a project automatically (nothing is deleted), and ALDET asks you to name it.
+
+---
+
 ## Clean Folder Structure
 
 ### Root Folder (What You See & Use)
 | Item | Purpose |
 | :--- | :--- |
-| **`ALDET.desktop`** *(Linux)* / **`ALDET.bat`** *(Windows)* | **Application Launcher**: Double-click to open ALDET. |
-| **`Articles/`** | **Input**: Drop your article PDFs and supplementary files here (`.pdf`, `.docx`, `.xlsx`, `.csv`, `.txt`, images). |
-| **`Prompts/`** | **Protocols**: Your custom extraction prompts (`.docx`, `.txt`, `.config.json`) and the generic starter guide. |
+| **`ALDET.desktop`** *(Linux)* / **`ALDET.exe`** *(Windows)* | **Application Launcher**: Double-click to open ALDET. |
+| **`Projects/`** | **Your studies**: one folder per project. Back up or share a study by copying its folder. |
+
+### Inside Each Project (`Projects/<Project Name>/`)
+| Item | Purpose |
+| :--- | :--- |
+| **`Articles/`** | **Input**: The project's articles and supplementary files: `.pdf`, Word (`.doc`, `.docx`), Excel (`.xls`, `.xlsx`), `.csv`, `.txt` and images. Word/Excel files are converted to text with their tables kept row by row, and the figures inside Word files (including EMF/WMF charts, via LibreOffice when installed) are sent to the AI as images, so they work with every AI provider. Files added in **Step 04 · Articles** (button or drag and drop) get safe names automatically; **Clean File Names...** fixes files copied into the folder by hand (line breaks, accents and symbols become `_`) without losing extraction progress. |
+| **`Prompts/`** | **Protocols**: The project's extraction prompts (`.docx`, `.txt`, `.config.json`) and the generic starter guide. |
 | **`Results/`** | **Outputs**: Finished 6-sheet Excel workbooks (`.xlsx`) and UTF-8 `.csv` exports. |
+| **`_internal/`** | Managed automatically: resume checkpoints, failed-file lists, AI settings, generated extractor and run logs. |
+| **`project.json`** | Project name, description and dates. |
 
 ### Internal System Folder (Managed Automatically)
 | Folder | Purpose |
 | :--- | :--- |
-| **`_internal/`** | Internal engine (`bin/`, `src/`, `state/`, `generated_scripts/`, `logs/`, `assets/`, `requirements.txt` using lightweight `PySide6-Essentials`). |
+| **`_internal/`** | Internal engine (`bin/`, `src/`, `state/`, `templates/`, `logs/`, `assets/`, `requirements.txt` using lightweight `PySide6-Essentials`). |
 
 ---
 
 ## Guided Workflow
 
-1. **01 · System & Requirements** — Verifies Python, `PySide6-Essentials`, and only the packages needed for your chosen AI provider, with 1-click installation.
-2. **02 · AI & API Configuration** — Configure provider, model, Free-Tier Fallback Chain, rate limits (`RPM`/`TPM`/`RPD`), and API key.
-3. **03 · Prompt Designer** — 12-step protocol builder with discipline presets and methodological rigor controls.
-4. **04 · Prompt Text Editor** — Direct text editor with live quality scoring, section jump, Find/Replace, and external editor launch (LibreOffice / Word).
-5. **05 · Run Extraction** — Cleaned & hash-cached PDF reading, regex trimming of trailing References/Bibliography, incremental per-article checkpoints, dynamic RPM limiter, exponential backoff retries, total progress + ETA, collapsible detailed log, and flexible scheduling.
-6. **06 · Human Audit & Results** — Pick any `.xlsx` in `Results/`, inspect its summary, and generate a full-row **`Audit`** sheet.
-7. **Free API Schedule** — Converts Gemini (`00:00 PT`) and OpenRouter (`00:00 UTC`) daily quota resets to your local clock with a 24-hour off-peak heatmap.
+The **Home** page shows a checklist of the eight steps, marks what is done and opens the next thing to do. The sidebar lists the same steps (it folds away by itself on narrow windows; **Ctrl+B** shows or hides it), and **Back / Next** at the bottom walks through them in order.
+
+1. **01 · Project** — Pick, create or duplicate the study you are working on.
+2. **02 · System Check** — Verifies only the packages needed for your chosen AI provider, with 1-click installation.
+3. **03 · AI & API Key** — Provider, model, free backup models, rate limits (`RPM`/`TPM`/`RPD`) and API key, with a live connection test.
+4. **04 · Articles** — Add articles and supplements (button or drag and drop), see the list, and clean unsafe file names.
+5. **05 · Prompt Designer** — 12 short questions; start from a discipline template, one of your saved prompts, or a blank form.
+6. **06 · Prompt Editor** *(optional)* — Edit the prompt text with a live quality score, section jump and Find/Replace; **Open in Word** edits the `.docx`, and the changes are loaded when you return to ALDET.
+7. **07 · Run Extraction** — Hash-cached PDF reading, reference-list trimming, per-article checkpoints (pause and resume any time), rate limiting, retries, progress + ETA and scheduling.
+8. **08 · Audit & Results** — Open the Excel workbook and add a random-sample **`Audit`** sheet to check the AI's work.
+
+Tools: **Free API Schedule** (daily quota resets and off-peak hours on your local clock) and **Files & Error Logs** (clean up old runs, copy an error report).
 
 ---
 

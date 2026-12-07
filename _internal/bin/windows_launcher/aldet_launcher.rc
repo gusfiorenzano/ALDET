@@ -1,0 +1,39 @@
+#include <winver.h>
+
+/* build_release.py passes the real version; these are fallbacks. */
+#ifndef ALDET_VERSION_COMMA
+#define ALDET_VERSION_COMMA 0,0,0,0
+#endif
+#ifndef ALDET_VERSION_STR
+#define ALDET_VERSION_STR "0.0.0"
+#endif
+
+1 ICON "../../assets/aldet_icon.ico"
+
+/* 24 = RT_MANIFEST: modern dialogs, DPI awareness, no admin prompt */
+1 24 "aldet_launcher.manifest"
+
+VS_VERSION_INFO VERSIONINFO
+FILEVERSION     ALDET_VERSION_COMMA
+PRODUCTVERSION  ALDET_VERSION_COMMA
+FILEOS          VOS_NT_WINDOWS32
+FILETYPE        VFT_APP
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "CompanyName",      "ALDET"
+            VALUE "FileDescription",  "ALDET - Academic Literature Data Extractor"
+            VALUE "InternalName",     "ALDET"
+            VALUE "OriginalFilename", "ALDET.exe"
+            VALUE "ProductName",      "ALDET"
+            VALUE "FileVersion",      ALDET_VERSION_STR
+            VALUE "ProductVersion",   ALDET_VERSION_STR
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END

@@ -15,18 +15,15 @@ dist/
 build/
 
 # User research data, generated results & internal runtime state
-Articles/*
-!Articles/.gitkeep
-Prompts/*
-!Prompts/prompt_data_extraction_guide.docx
-!Prompts/prompt_data_extraction_guide.txt
-!Prompts/prompt_data_extraction_guide.config.json
-Results/*
-!Results/.gitkeep
+Projects/*
+!Projects/.gitkeep
+# Pre-2.2 workspace folders (migrated automatically into Projects/)
+Articles/
+Prompts/
+Results/
+_internal/generated_scripts/
 _internal/state/*
 !_internal/state/.gitkeep
-_internal/generated_scripts/*
-!_internal/generated_scripts/.gitkeep
 _internal/logs/*
 !_internal/logs/.gitkeep
 
@@ -34,3 +31,7 @@ _internal/logs/*
 *.tmp.xlsx
 .~lock.*
 ~$*
+
+# Windows launcher built from _internal/bin/windows_launcher by build_release.py
+/ALDET.exe
+*.o
