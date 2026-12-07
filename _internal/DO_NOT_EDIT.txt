@@ -4,8 +4,8 @@ ALDET SYSTEM FOLDER — DO NOT EDIT MANUALLY
 This folder is managed automatically by ALDET (Academic Literature Data Extractor):
   - bin/                Internal OS startup scripts (START_ALDET.sh / START_ALDET.bat)
   - src/                Core application source code
-  - state/              Resume checkpoints, failed logs & AI settings
-  - generated_scripts/  Auto-generated Python extraction scripts
+  - state/              App-wide settings and usage counters (each project keeps its own)
+  - templates/          Starter prompt guide copied into new projects
   - logs/               Developer diagnostic error logs
   - assets/             Application icons
   - requirements.txt    Lightweight Python package dependencies (PySide6-Essentials)

@@ -41,7 +41,6 @@ def _populate_common_tree(dest: Path) -> None:
         "_internal/bin",
         "_internal/src",
         "_internal/state",
-        "_internal/generated_scripts",
         "_internal/logs",
     ):
         (dest / rel).mkdir(parents=True, exist_ok=True)
@@ -49,7 +48,6 @@ def _populate_common_tree(dest: Path) -> None:
     for keep_dir in (
         "Projects",
         "_internal/state",
-        "_internal/generated_scripts",
         "_internal/logs",
     ):
         (dest / keep_dir / ".gitkeep").write_text("", encoding="utf-8")

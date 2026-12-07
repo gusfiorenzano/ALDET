@@ -463,7 +463,6 @@ PROMPT_CACHE_TXT = "_internal/state/operational_prompt_en.txt"
 RECORD_ID_PREFIX = __RECORD_PREFIX_REPR__
 AUDIT_SAMPLE_PERCENT = __AUDIT_PERCENT__
 AUTO_CREATE_NEW_COLUMNS = __AUTO_CREATE_NEW_COLUMNS__
-AUTO_CONVERT_UNITS = __AUTO_CONVERT_UNITS__
 EXTRACT_FROM_FIGURES = __EXTRACT_FROM_FIGURES__
 EXTRACT_FROM_CHARTS = __EXTRACT_FROM_CHARTS__
 
@@ -778,22 +777,6 @@ def estimate_batch_tokens(batch: List[Tuple[Path, List[Path]]], prompt_text: str
     return prompt_tokens + doc_tokens
 
 
-def parse_retry_delay_seconds(err_msg: str, default_wait: float = 65.0) -> float:
-    m = re.search(r"retryDelay['\"]?\s*:\s*['\"](\d+(?:\.\d+)?)s['\"]", err_msg)
-    if m:
-        try:
-            return max(30.0, float(m.group(1)) + 5.0)
-        except ValueError:
-            pass
-    m2 = re.search(r"retry\s+in\s+(\d+(?:\.\d+)?)\s*s", err_msg, re.IGNORECASE)
-    if m2:
-        try:
-            return max(30.0, float(m2.group(1)) + 5.0)
-        except ValueError:
-            pass
-    return default_wait
-
-
 def compute_backoff_seconds(
     err_msg: str,
     attempt: int,
@@ -893,10 +876,6 @@ class RateLimiter:
     def _prune_token_window(self, now: float):
         self.token_history = [(ts, tok) for ts, tok in self.token_history if now - ts < 62.0]
         self.request_timestamps = [ts for ts in self.request_timestamps if now - ts < 60.5]
-
-    def tokens_used_in_last_minute(self) -> int:
-        self._prune_token_window(time.monotonic())
-        return sum(tok for _, tok in self.token_history)
 
     def record_request_duration(self, duration_sec: float) -> None:
         """Records real request latency so RPM cooldowns subtract actual request time."""
@@ -1360,12 +1339,14 @@ def extract_text_from_pdf(file_path: Path, max_chars: int = 160000, trim_referen
 # ---------------------------------------------------------------------------
 
 NATIVE_UPLOAD_EXTENSIONS = {'.pdf', '.png', '.jpg', '.jpeg'}
-DOC_TEXT_CACHE_VERSION = "v2"
+DOC_TEXT_CACHE_VERSION = "v3"
 _W_NS = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
 
 
-def _docx_xml_to_text(xml_bytes: bytes) -> str:
-    """Word XML -> text with paragraphs on their own lines and tables as 'a | b | c' rows."""
+def _docx_xml_to_text(xml_bytes: bytes, rels: Optional[Dict[str, str]] = None,
+                      image_order: Optional[List[str]] = None) -> str:
+    """Word XML -> text with paragraphs on their own lines, tables as 'a | b | c' rows and,
+    when rels/image_order are given, an [Image N] marker where each picture appears."""
     root = ET.fromstring(xml_bytes)
     body = root.find(f"{_W_NS}body")
     if body is None:
@@ -1380,6 +1361,12 @@ def _docx_xml_to_text(xml_bytes: bytes) -> str:
                 parts.append("\t")
             elif node.tag in (f"{_W_NS}br", f"{_W_NS}cr"):
                 parts.append(" ")
+            elif rels is not None and image_order is not None and node.tag in (_A_BLIP, _V_IMAGEDATA):
+                target = rels.get(node.get(f"{_R_NS}embed") or node.get(f"{_R_NS}id") or "")
+                if target:
+                    if target not in image_order:
+                        image_order.append(target)
+                    parts.append(f" [Image {image_order.index(target) + 1}] ")
         return "".join(parts).strip()
 
     lines: List[str] = []
@@ -1583,7 +1570,7 @@ def _xlsx_to_text(file_path: Path) -> str:
 def _document_to_text_uncached(file_path: Path) -> str:
     ext = file_path.suffix.lower()
     if ext == ".docx":
-        return _docx_xml_to_text(_read_docx_xml_safely(file_path))
+        return _docx_to_text_and_images(file_path)[0]
     if ext in (".xlsx", ".xlsm"):
         return _xlsx_to_text(file_path)
     if ext in (".txt", ".csv"):
@@ -1600,7 +1587,7 @@ def _document_to_text_uncached(file_path: Path) -> str:
         with tempfile.TemporaryDirectory() as tmp:
             converted = _convert_with_libreoffice(file_path, ".docx", Path(tmp))
             if converted:
-                return _docx_xml_to_text(_read_docx_xml_safely(converted))
+                return _docx_to_text_and_images(converted)[0]
         for tool in ("antiword", "catdoc"):
             exe = shutil.which(tool)
             if exe:
@@ -1651,6 +1638,307 @@ def extract_text_from_non_pdf(file_path: Path, max_chars: int = 120000) -> str:
 
 def document_as_text_part(file_path: Path) -> str:
     return f"[Attached document converted to text: {file_path.name}]\n{extract_text_from_non_pdf(file_path)}"
+
+
+# ---------------------------------------------------------------------------
+# Figures embedded in Word supplements: extracted, converted to PNG/JPEG
+# (TIFF/GIF/BMP via Qt, EMF/WMF via LibreOffice), and sent to the AI as images
+# labelled "Image N" to match the [Image N] markers in the document text.
+# ---------------------------------------------------------------------------
+
+MAX_IMAGES_PER_DOCUMENT = 40
+MAX_IMAGES_PER_REQUEST = 90
+MAX_IMAGE_SIDE_PX = 1600
+MIN_IMAGE_BYTES = 3000
+DOC_IMAGE_CACHE_VERSION = "v3"
+_A_BLIP = "{http://schemas.openxmlformats.org/drawingml/2006/main}blip"
+_V_IMAGEDATA = "{urn:schemas-microsoft-com:vml}imagedata"
+_R_NS = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}"
+_RELS_NS = "{http://schemas.openxmlformats.org/package/2006/relationships}"
+
+
+def _docx_relationships(zf: zipfile.ZipFile) -> Dict[str, str]:
+    """rId -> path inside the .docx zip (internal targets only)."""
+    import posixpath
+    try:
+        root = ET.fromstring(zf.read("word/_rels/document.xml.rels"))
+    except Exception:
+        return {}
+    rels: Dict[str, str] = {}
+    for rel in root.findall(f"{_RELS_NS}Relationship"):
+        if rel.get("TargetMode") == "External":
+            continue
+        target = rel.get("Target") or ""
+        path = target.lstrip("/") if target.startswith("/") else posixpath.normpath(posixpath.join("word", target))
+        rels[rel.get("Id") or ""] = path
+    return rels
+
+
+def _docx_to_text_and_images(file_path: Path) -> Tuple[str, List[str]]:
+    """Text with [Image N] markers where pictures appear, plus the zip paths of those pictures in order."""
+    with zipfile.ZipFile(file_path) as zf:
+        rels = _docx_relationships(zf)
+    order: List[str] = []
+    text = _docx_xml_to_text(_read_docx_xml_safely(file_path), rels=rels, image_order=order)
+    return text, order
+
+
+def _qt_image_module() -> Any:
+    try:
+        from PySide6 import QtCore, QtGui  # installed with ALDET's interface
+        return QtCore, QtGui
+    except Exception:
+        return None
+
+
+def _autocrop_white(img: Any, QtCore: Any, QtGui: Any) -> Any:
+    """Trims the blank page around a vector drawing rendered by LibreOffice."""
+    gray = img.convertToFormat(QtGui.QImage.Format_Grayscale8)
+    w, h, bpl = gray.width(), gray.height(), gray.bytesPerLine()
+    data = bytes(gray.constBits())[:bpl * h]
+    top, bottom, left, right = None, None, w, 0
+    for y in range(h):
+        row = data[y * bpl:y * bpl + w]
+        stripped_l = row.lstrip(b"\xff")
+        if not stripped_l:
+            continue
+        if top is None:
+            top = y
+        bottom = y
+        left = min(left, w - len(stripped_l))
+        right = max(right, len(row.rstrip(b"\xff")))
+    if top is None:
+        return img
+    pad = 12
+    x0, y0 = max(0, left - pad), max(0, top - pad)
+    x1, y1 = min(w, right + pad), min(h, bottom + 1 + pad)
+    return img.copy(QtCore.QRect(x0, y0, x1 - x0, y1 - y0))
+
+
+def _encode_image(data: bytes, ext: str, crop: bool = False) -> Optional[Tuple[bytes, str]]:
+    """Returns (bytes, mime) as PNG/JPEG no larger than MAX_IMAGE_SIDE_PX, or None if unreadable."""
+    ext = ext.lower()
+    qt = _qt_image_module()
+    if qt is None:
+        if ext == ".png":
+            return data, "image/png"
+        if ext in (".jpg", ".jpeg"):
+            return data, "image/jpeg"
+        return None
+    QtCore, QtGui = qt
+    img = QtGui.QImage.fromData(data)
+    if img.isNull():
+        return None
+    if crop:
+        img = _autocrop_white(img, QtCore, QtGui)
+    small_enough = max(img.width(), img.height()) <= MAX_IMAGE_SIDE_PX
+    if not crop and small_enough and len(data) <= 1024 * 1024:
+        if ext == ".png":
+            return data, "image/png"
+        if ext in (".jpg", ".jpeg"):
+            return data, "image/jpeg"
+    if not small_enough:
+        img = img.scaled(MAX_IMAGE_SIDE_PX, MAX_IMAGE_SIDE_PX, QtCore.Qt.KeepAspectRatio, QtCore.Qt.SmoothTransformation)
+    buf = QtCore.QBuffer()
+    buf.open(QtCore.QIODevice.WriteOnly)
+    if ext in (".jpg", ".jpeg") or (not img.hasAlphaChannel() and ext in (".tif", ".tiff", ".bmp")):
+        img.convertToFormat(QtGui.QImage.Format_RGB888).save(buf, "JPEG", 88)
+        mime = "image/jpeg"
+    else:
+        img.save(buf, "PNG")
+        mime = "image/png"
+    out = bytes(buf.data())
+    buf.close()
+    if mime == "image/png" and len(out) > 1024 * 1024:
+        # Large photo-like PNGs (micrographs, photos): JPEG is ~5-10x smaller at no visible cost.
+        buf = QtCore.QBuffer()
+        buf.open(QtCore.QIODevice.WriteOnly)
+        img.convertToFormat(QtGui.QImage.Format_RGB888).save(buf, "JPEG", 88)
+        jpeg = bytes(buf.data())
+        buf.close()
+        if jpeg and len(jpeg) < len(out):
+            out, mime = jpeg, "image/jpeg"
+    return (out, mime) if out else None
+
+
+def _drawing_box(png: bytes) -> Optional[Tuple[int, int, int, int]]:
+    """(page_w, page_h, drawing_w, drawing_h) of a LibreOffice page render, or None."""
+    qt = _qt_image_module()
+    if qt is None:
+        return None
+    QtCore, QtGui = qt
+    img = QtGui.QImage.fromData(png)
+    if img.isNull():
+        return None
+    cropped = _autocrop_white(img, QtCore, QtGui)
+    return img.width(), img.height(), cropped.width(), cropped.height()
+
+
+def _render_vector_images(items: List[Tuple[int, bytes, str]]) -> Dict[int, bytes]:
+    """EMF/WMF -> PNG with a headless LibreOffice.
+
+    LibreOffice draws the picture at its nominal size on a whole page, so charts
+    pasted small into Word come out unreadable (~150 px). After a first render we
+    measure the drawing and render small ones again at 2-6x before cropping.
+    """
+    soffice = _find_libreoffice()
+    if not soffice or not items:
+        return {}
+    import subprocess
+    out: Dict[int, bytes] = {}
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_p = Path(tmp)
+        profile = f"-env:UserInstallation={(tmp_p / 'lo_profile').resolve().as_uri()}"
+        inputs: Dict[int, str] = {}
+        for idx, data, ext in items:
+            src = tmp_p / f"img{idx}{ext}"
+            src.write_bytes(data)
+            inputs[idx] = str(src)
+
+        def convert(target: str, outdir: Path, files: List[str]) -> None:
+            subprocess.run(
+                [soffice, profile, "--headless", "--norestore", "--convert-to", target,
+                 "--outdir", str(outdir)] + files,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=300, check=False,
+            )
+
+        try:
+            convert("png", tmp_p / "png", list(inputs.values()))
+        except Exception:
+            return {}
+        groups: Dict[Tuple[int, int, int], List[int]] = {}
+        for idx in inputs:
+            png = tmp_p / "png" / f"img{idx}.png"
+            if not png.exists() or png.stat().st_size == 0:
+                continue
+            out[idx] = png.read_bytes()
+            box = _drawing_box(out[idx])
+            if not box:
+                continue
+            page_w, page_h, draw_w, draw_h = box
+            longest = max(draw_w, draw_h)
+            if longest >= 900:
+                continue
+            factor = min(6, max(2, -(-1400 // max(longest, 1))))
+            groups.setdefault((page_w * factor, page_h * factor, factor), []).append(idx)
+        for (width, height, factor), idxs in groups.items():
+            target = ('png:draw_png_Export:{"PixelWidth":{"type":"long","value":"%d"},'
+                      '"PixelHeight":{"type":"long","value":"%d"}}' % (width, height))
+            outdir = tmp_p / f"png_x{factor}"
+            try:
+                convert(target, outdir, [inputs[i] for i in idxs])
+            except Exception:
+                continue
+            for idx in idxs:
+                png = outdir / f"img{idx}.png"
+                if png.exists() and png.stat().st_size > 0:
+                    out[idx] = png.read_bytes()
+    return out
+
+
+def _collect_docx_images(docx_path: Path) -> Tuple[List[Dict[str, Any]], List[str]]:
+    """Images of a .docx in reading order. Returns (images, notes about skipped ones)."""
+    notes: List[str] = []
+    try:
+        _text, order = _docx_to_text_and_images(docx_path)
+        with zipfile.ZipFile(docx_path) as zf:
+            names = set(zf.namelist())
+            raw: List[Tuple[int, str, bytes]] = []
+            for n, path in enumerate(order, 1):
+                if path in names and zf.getinfo(path).file_size <= 40 * 1024 * 1024:
+                    raw.append((n, path, zf.read(path)))
+    except Exception as e:
+        return [], [f"figures could not be read ({e})"]
+
+    vector = [(n, data, Path(path).suffix.lower()) for n, path, data in raw
+              if Path(path).suffix.lower() in (".emf", ".wmf", ".emz", ".wmz")]
+    rendered = _render_vector_images(vector)
+    if vector and not rendered:
+        notes.append(f"{len(vector)} vector drawing(s) (EMF/WMF) skipped — install LibreOffice to include them")
+
+    images: List[Dict[str, Any]] = []
+    seen = set()
+    for n, path, data in raw:
+        ext = Path(path).suffix.lower()
+        if ext in (".emf", ".wmf", ".emz", ".wmz"):
+            if n not in rendered:
+                continue
+            encoded = _encode_image(rendered[n], ".png", crop=True)
+        else:
+            if len(data) < MIN_IMAGE_BYTES:
+                continue  # icons, bullets, logos
+            encoded = _encode_image(data, ext)
+        if not encoded:
+            notes.append(f"Image {n} ({Path(path).name}) has an unsupported format")
+            continue
+        digest = hashlib.sha1(encoded[0]).hexdigest()
+        if digest in seen:
+            continue
+        seen.add(digest)
+        images.append({"number": n, "source": Path(path).name, "data": encoded[0], "mime": encoded[1]})
+    if len(images) > MAX_IMAGES_PER_DOCUMENT:
+        notes.append(f"only the first {MAX_IMAGES_PER_DOCUMENT} of {len(images)} figures are sent")
+        images = images[:MAX_IMAGES_PER_DOCUMENT]
+    return images, notes
+
+
+def extract_document_images(file_path: Path) -> Tuple[List[Dict[str, Any]], List[str]]:
+    """Figures embedded in a Word file (.docx; .doc through LibreOffice). Cached by file hash."""
+    if not (EXTRACT_FROM_FIGURES or EXTRACT_FROM_CHARTS):
+        return [], []
+    ext = file_path.suffix.lower()
+    if ext not in (".docx", ".doc"):
+        return [], []
+    cache_dir: Optional[Path] = None
+    try:
+        cache_dir = PDF_CACHE_DIR / f"{_compute_file_sha256(file_path)}_figures_{DOC_IMAGE_CACHE_VERSION}"
+        manifest = cache_dir / "manifest.json"
+        if manifest.exists():
+            meta = json.loads(manifest.read_text(encoding="utf-8"))
+            imgs = [dict(m, data=(cache_dir / m["file"]).read_bytes()) for m in meta.get("images", [])]
+            return imgs, meta.get("notes", [])
+    except Exception:
+        cache_dir = None
+
+    if ext == ".docx":
+        images, notes = _collect_docx_images(file_path)
+    else:
+        with tempfile.TemporaryDirectory() as tmp:
+            converted = _convert_with_libreoffice(file_path, ".docx", Path(tmp))
+            if converted:
+                images, notes = _collect_docx_images(converted)
+            else:
+                images, notes = [], ["figures inside .doc files need LibreOffice (or save the file as .docx)"]
+
+    if cache_dir is not None:
+        try:
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            entries = []
+            for img in images:
+                fname = f"image{img['number']}.{'png' if img['mime'] == 'image/png' else 'jpg'}"
+                (cache_dir / fname).write_bytes(img["data"])
+                entries.append({k: v for k, v in img.items() if k != "data"} | {"file": fname})
+            (cache_dir / "manifest.json").write_text(json.dumps({"images": entries, "notes": notes}), encoding="utf-8")
+        except Exception:
+            pass
+    return images, notes
+
+
+def document_parts_with_figures(file_path: Path) -> Tuple[str, List[Dict[str, Any]]]:
+    """(text part, figure images) for a non-PDF document."""
+    text = document_as_text_part(file_path)
+    images, notes = extract_document_images(file_path)
+    if images:
+        text += (f"\n[{len(images)} figure image(s) from '{file_path.name}' are attached right after this text. "
+                 f"Each is labelled 'Image N' and matches the [Image N] marker where it appears in the text above. "
+                 f"Read them like the figures of a PDF (record Table_Figure as the figure caption/number when available).]")
+    for note in notes:
+        text += f"\n[Note: {note}]"
+    return text, images
+
+
+def figure_label(file_path: Path, img: Dict[str, Any]) -> str:
+    return f"[Image {img['number']} from '{file_path.name}' ({img['source']})]"
 
 
 def build_batch_instruction(batch: List[Tuple[Path, List[Path]]], system_prompt: str, include_system_prompt: bool = True) -> str:
@@ -1715,6 +2003,28 @@ def _get_gemini_prompt_cache_name(client: Any, model: str, system_prompt: str) -
         return None
 
 
+def _gemini_add_document(client: Any, fpath: Path, content_parts: List[Any], uploaded_files: List[Any]) -> None:
+    """Adds a Word/Excel/text document as text, followed by its embedded figures as uploaded images."""
+    doc_text, figures = document_parts_with_figures(fpath)
+    content_parts.append(doc_text)
+    if not figures:
+        return
+    _log_step("Step 1/3 · Figures", f"{len(figures)} figure(s) from {sanitize_filename_for_upload(fpath.name)}")
+    with tempfile.TemporaryDirectory() as tmp:
+        for img in figures:
+            img_path = Path(tmp) / f"{sanitize_filename_for_upload(fpath.stem)[:60]}_image{img['number']}.{'png' if img['mime'] == 'image/png' else 'jpg'}"
+            img_path.write_bytes(img["data"])
+            try:
+                up = upload_file_safely(client, img_path)
+            except Exception as e:
+                cat, detail = describe_api_error(e)
+                _log_warn(f"Skipped figure {img['number']} of '{fpath.name}' ({cat})", detail)
+                continue
+            uploaded_files.append(up)
+            content_parts.append(figure_label(fpath, img))
+            content_parts.append(up)
+
+
 def process_batch_with_gemini(client: Any, model: str, batch: List[Tuple[Path, List[Path]]], system_prompt: str, rate_limiter: RateLimiter, max_retries: int = 4) -> Optional[Dict[str, Any]]:
     global LAST_API_ERROR
     uploaded_files = []
@@ -1735,12 +2045,12 @@ def process_batch_with_gemini(client: Any, model: str, batch: List[Tuple[Path, L
                     return None
             else:
                 _log_step(f"Step 1/3 · Reading ({pkg_idx}/{len(batch)})", f"{clean_main} (converted to text)")
-                content_parts.append(document_as_text_part(main_path))
+                _gemini_add_document(client, main_path, content_parts, uploaded_files)
             for s_path in supplement_paths:
                 clean_supp = sanitize_filename_for_upload(s_path.name)
                 if s_path.suffix.lower() not in NATIVE_UPLOAD_EXTENSIONS:
                     _log_step("Step 1/3 · Supplement", f"{clean_supp} (converted to text)")
-                    content_parts.append(document_as_text_part(s_path))
+                    _gemini_add_document(client, s_path, content_parts, uploaded_files)
                     continue
                 _log_step("Step 1/3 · Supplement", f"{clean_supp}")
                 try:
@@ -1863,6 +2173,7 @@ def process_batch_with_claude(api_key: str, model: str, batch: List[Tuple[Path, 
     _log_step("Step 1/3 · Preparing", f"Encoding {len(batch)} article package(s) for Claude...")
     batch_instruction = build_batch_instruction(batch, system_prompt, include_system_prompt=False)
     content_blocks: List[Dict[str, Any]] = []
+    image_count = 0
     for main_path, supps in batch:
         for fpath in [main_path] + supps:
             ext = fpath.suffix.lower()
@@ -1876,7 +2187,15 @@ def process_batch_with_claude(api_key: str, model: str, batch: List[Tuple[Path, 
                 content_blocks.append({"type": "text", "text": f"[Attached Image: {fpath.name}]"})
                 content_blocks.append({"type": "image", "source": {"type": "base64", "media_type": mime, "data": b64}})
             else:
-                content_blocks.append({"type": "text", "text": document_as_text_part(fpath)})
+                doc_text, figures = document_parts_with_figures(fpath)
+                content_blocks.append({"type": "text", "text": doc_text})
+                for img in figures:
+                    if image_count >= MAX_IMAGES_PER_REQUEST:
+                        content_blocks.append({"type": "text", "text": f"[Further figures of '{fpath.name}' omitted: per-request image limit reached]"})
+                        break
+                    image_count += 1
+                    content_blocks.append({"type": "text", "text": figure_label(fpath, img)})
+                    content_blocks.append({"type": "image", "source": {"type": "base64", "media_type": img["mime"], "data": base64.b64encode(img["data"]).decode("ascii")}})
     content_blocks.append({"type": "text", "text": batch_instruction})
     est_tokens = estimate_batch_tokens(batch, system_prompt + "\n" + batch_instruction)
 
@@ -1959,6 +2278,7 @@ def process_batch_with_openai(api_key: str, model: str, batch: List[Tuple[Path, 
 
     def _build_blocks(use_text_pdf: bool) -> List[Dict[str, Any]]:
         blocks: List[Dict[str, Any]] = []
+        image_count = 0
         for main_path, supps in batch:
             for fpath in [main_path] + supps:
                 ext = fpath.suffix.lower()
@@ -1972,7 +2292,18 @@ def process_batch_with_openai(api_key: str, model: str, batch: List[Tuple[Path, 
                     blocks.append({"type": "text", "text": f"[Attached Image: {fpath.name}]"})
                     blocks.append({"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}})
                 else:
-                    blocks.append({"type": "text", "text": document_as_text_part(fpath)})
+                    if use_text_pdf:
+                        blocks.append({"type": "text", "text": document_as_text_part(fpath)})
+                        continue
+                    doc_text, figures = document_parts_with_figures(fpath)
+                    blocks.append({"type": "text", "text": doc_text})
+                    for img in figures:
+                        if image_count >= MAX_IMAGES_PER_REQUEST:
+                            blocks.append({"type": "text", "text": f"[Further figures of '{fpath.name}' omitted: per-request image limit reached]"})
+                            break
+                        image_count += 1
+                        blocks.append({"type": "text", "text": figure_label(fpath, img)})
+                        blocks.append({"type": "image_url", "image_url": {"url": f"data:{img['mime']};base64,{base64.b64encode(img['data']).decode('ascii')}"}})
         blocks.append({"type": "text", "text": full_instruction})
         return blocks
 
@@ -3005,7 +3336,6 @@ def render_extractor_script(
         "__RECORD_PREFIX_REPR__": repr(meta["record_prefix"]),
         "__AUDIT_PERCENT__": str(meta["audit_percent"]),
         "__AUTO_CREATE_NEW_COLUMNS__": repr(meta["auto_create_new_columns"]),
-        "__AUTO_CONVERT_UNITS__": repr(meta["auto_convert_units"]),
         "__EXTRACT_FROM_FIGURES__": repr(meta["extract_from_figures"]),
         "__EXTRACT_FROM_CHARTS__": repr(meta["extract_from_charts"]),
         "__CANONICAL_HEADERS_REPR__": cols_formatted,

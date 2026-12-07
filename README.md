@@ -86,7 +86,7 @@ Each study lives in its own **project**, so you can work on several reviews with
 ### Inside Each Project (`Projects/<Project Name>/`)
 | Item | Purpose |
 | :--- | :--- |
-| **`Articles/`** | **Input**: The project's articles and supplementary files: `.pdf`, Word (`.doc`, `.docx`), Excel (`.xls`, `.xlsx`), `.csv`, `.txt` and images. Word/Excel files are converted to text with their tables kept row by row, so they work with every AI provider. |
+| **`Articles/`** | **Input**: The project's articles and supplementary files: `.pdf`, Word (`.doc`, `.docx`), Excel (`.xls`, `.xlsx`), `.csv`, `.txt` and images. Word/Excel files are converted to text with their tables kept row by row, and the figures inside Word files (including EMF/WMF charts, via LibreOffice when installed) are sent to the AI as images, so they work with every AI provider. Files added with **Add Articles & Supplements...** get safe names automatically; **Normalize File Names...** cleans up files already in the folder (line breaks, accents and symbols become `_`) without losing extraction progress. |
 | **`Prompts/`** | **Protocols**: The project's extraction prompts (`.docx`, `.txt`, `.config.json`) and the generic starter guide. |
 | **`Results/`** | **Outputs**: Finished 6-sheet Excel workbooks (`.xlsx`) and UTF-8 `.csv` exports. |
 | **`_internal/`** | Managed automatically: resume checkpoints, failed-file lists, AI settings, generated extractor and run logs. |

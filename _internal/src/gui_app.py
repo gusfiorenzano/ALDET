@@ -80,12 +80,12 @@ from PySide6.QtWidgets import (
     QTableWidget,
     QTableWidgetItem,
     QTabWidget,
-    QTextEdit,
     QVBoxLayout,
     QWidget,
 )
 
 import diagnostics
+import filenames
 import launcher
 import single_instance
 import prompt_builder
@@ -557,10 +557,9 @@ class MainWindow(QMainWindow):
     def __init__(self, app_icon: Optional[QIcon] = None) -> None:
         super().__init__()
         os.chdir(launcher.BASE_DIR)
-        launcher.ensure_workspace_dirs()
         diagnostics.ensure_logs_dir()
         launcher.load_env_file()
-        launcher.init_projects()
+        launcher.init_projects()  # opens the last project; also creates its folders
 
         self.setWindowTitle(f"ALDET {launcher.APP_VERSION_FULL} — Academic Literature Data Extractor")
         self.resize(1180, 760)
@@ -1504,6 +1503,10 @@ class MainWindow(QMainWindow):
         uf_grid.addWidget(b_o1, 0, 1)
         uf_grid.addWidget(b_o2, 1, 0)
         uf_grid.addWidget(b_o3, 1, 1)
+        b_norm = QPushButton("Normalize File Names...")
+        b_norm.setToolTip("Rename files in Articles/ to safe names (no line breaks, accents or symbols).")
+        b_norm.clicked.connect(self.action_normalize_file_names)
+        uf_grid.addWidget(b_norm, 2, 0, 1, 2)
         ul.addLayout(uf_grid)
         folders_grid.addWidget(user_card, 0, 0)
 
@@ -1636,19 +1639,104 @@ class MainWindow(QMainWindow):
             if not files:
                 return
             launcher.ensure_workspace_dirs()
-            copied = 0
+            copied = renamed = 0
             for f in files:
                 src = Path(f)
                 if src.is_file():
-                    safe_name = Path(src.name).name
+                    safe_name = filenames.normalize_filename(Path(src.name).name)
                     dst = launcher.ARTICLES_DIR / safe_name
                     if launcher._is_within_dir(dst, launcher.ARTICLES_DIR) and src.resolve() != dst.resolve():
                         shutil.copy2(src, dst)
                         copied += 1
+                        renamed += safe_name != src.name
             self.refresh_overview()
-            QMessageBox.information(self, "Articles Added", f"Copied {copied} file(s) into Articles/.")
+            msg = f"Copied {copied} file(s) into Articles/."
+            if renamed:
+                msg += (f"\n\n{renamed} file name(s) were cleaned up on the way (line breaks, accents and symbols "
+                        "replaced) so they work on every system. The original files were not changed.")
+            QMessageBox.information(self, "Articles Added", msg)
         except Exception as e:
             show_structured_error(self, "Add Input Articles", e, exc=e, open_logs_cb=self.open_developer_logs_tab)
+
+    def action_normalize_file_names(self) -> None:
+        """Preview and rename files in Articles/ to safe ASCII names, keeping the saved progress."""
+        try:
+            if self.proc and self.proc.state() != QProcess.NotRunning:
+                QMessageBox.warning(
+                    self, "Extraction Running",
+                    "Pause the extraction (Step 05) or wait for it to finish before renaming files.",
+                )
+                return
+            pairs = filenames.plan_renames(launcher.ARTICLES_DIR)
+            if not pairs:
+                QMessageBox.information(
+                    self, "File Names Already Safe",
+                    "All files in Articles/ already have safe names. Nothing to rename.",
+                )
+                return
+            dlg = QDialog(self)
+            dlg.setWindowTitle("Normalize File Names")
+            dlg.resize(980, 560)
+            v = QVBoxLayout(dlg)
+            v.setContentsMargins(20, 18, 20, 16)
+            v.setSpacing(10)
+            intro = QLabel(
+                f"<b>{len(pairs)} file(s)</b> in Articles/ have names with line breaks, spaces, accents or symbols "
+                "that can cause problems (Windows, cloud folders, AI uploads). They will be renamed as shown below."
+                "<br><br>Extraction progress is kept: files already processed will <b>not</b> be processed again. "
+                "Spreadsheets already in Results/ are <b>not</b> changed and keep the old names. "
+                "A list of old and new names is saved in the project's logs."
+            )
+            intro.setWordWrap(True)
+            intro.setTextFormat(Qt.RichText)
+            v.addWidget(intro)
+            tbl = QTableWidget(len(pairs), 2)
+            tbl.setHorizontalHeaderLabels(["Current name", "New name"])
+            tbl.verticalHeader().setVisible(False)
+            tbl.setEditTriggers(QAbstractItemView.NoEditTriggers)
+            tbl.setSelectionMode(QAbstractItemView.NoSelection)
+            tbl.setAlternatingRowColors(True)
+            tbl.setWordWrap(False)
+            tbl.setTextElideMode(Qt.ElideMiddle)
+            for row, (old, new) in enumerate(pairs):
+                shown = old.replace("\r", " ").replace("\n", " \u21b5 ")
+                it_old = QTableWidgetItem(shown)
+                it_old.setToolTip(old)
+                it_new = QTableWidgetItem(new)
+                it_new.setToolTip(new)
+                tbl.setItem(row, 0, it_old)
+                tbl.setItem(row, 1, it_new)
+            tbl.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
+            tbl.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
+            v.addWidget(tbl, 1)
+            btns = QHBoxLayout()
+            btns.addStretch(1)
+            b_cancel = QPushButton("Cancel")
+            b_ok = QPushButton(f"Rename {len(pairs)} File(s)")
+            b_ok.setObjectName("PrimaryBtn")
+            btns.addWidget(b_cancel)
+            btns.addWidget(b_ok)
+            v.addLayout(btns)
+            b_cancel.clicked.connect(dlg.reject)
+            b_ok.clicked.connect(dlg.accept)
+            if dlg.exec() != QDialog.Accepted:
+                return
+            result = filenames.apply_renames(launcher.PROJECT_DIR, pairs)
+            self.refresh_overview()
+            if hasattr(self, "lbl_ext_articles_badge"):
+                self.refresh_extract_page()
+            done, errors = result["renamed"], result["errors"]
+            msg = f"Renamed {len(done)} file(s)."
+            if result["progress_entries"]:
+                msg += f"\nSaved progress updated for {result['progress_entries']} record(s), so nothing is processed twice."
+            if errors:
+                msg += f"\n\n{len(errors)} file(s) could not be renamed (open in another program?):\n"
+                msg += "\n".join(f"- {old[:80]}: {why}" for old, why in errors[:8])
+                QMessageBox.warning(self, "File Names Normalized", msg)
+            else:
+                QMessageBox.information(self, "File Names Normalized", msg)
+        except Exception as e:
+            show_structured_error(self, "Normalize File Names", e, exc=e, open_logs_cb=self.open_developer_logs_tab)
 
     # ==========================================================================
     # PAGE 1: STEP 01 · PROVIDER-AWARE SYSTEM & REQUIREMENTS
@@ -3112,13 +3200,20 @@ class MainWindow(QMainWindow):
         btn_open_r = QPushButton("View Results (Excel / CSV)")
         btn_open_r.setObjectName("PrimaryBtn")
         btn_open_r.clicked.connect(lambda: _open_local_path(launcher.RESULTS_DIR))
+        btn_norm_f = QPushButton("Normalize File Names...")
+        btn_norm_f.setToolTip("Rename files in Articles/ to safe names (no line breaks, accents or symbols).")
+        btn_norm_f.clicked.connect(self.action_normalize_file_names)
         ctrl_h.addWidget(self.btn_start_ext)
         ctrl_h.addWidget(self.btn_pause_ext)
-        ctrl_h.addWidget(self.lbl_ext_articles_badge)
         ctrl_h.addStretch(1)
-        ctrl_h.addWidget(btn_add_f)
         ctrl_h.addWidget(btn_open_r)
         lay.addLayout(ctrl_h)
+        files_h = QHBoxLayout()
+        files_h.addWidget(self.lbl_ext_articles_badge)
+        files_h.addStretch(1)
+        files_h.addWidget(btn_add_f)
+        files_h.addWidget(btn_norm_f)
+        lay.addLayout(files_h)
 
         status_card = _make_card("AccentCard")
         st_l = QVBoxLayout(status_card)
@@ -3202,7 +3297,7 @@ class MainWindow(QMainWindow):
 
     def refresh_extract_page(self) -> None:
         n_art = len(launcher._list_input_article_files(launcher.ARTICLES_DIR))
-        self.lbl_ext_articles_badge.setText(f"  Queue: {n_art} file(s) in Articles/")
+        self.lbl_ext_articles_badge.setText(f"Queue: {n_art} file(s) in Articles/")
 
         cur_data = self.cmb_ext_prompt.currentData()
         self.cmb_ext_prompt.blockSignals(True)

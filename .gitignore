@@ -21,10 +21,9 @@ Projects/*
 Articles/
 Prompts/
 Results/
+_internal/generated_scripts/
 _internal/state/*
 !_internal/state/.gitkeep
-_internal/generated_scripts/*
-!_internal/generated_scripts/.gitkeep
 _internal/logs/*
 !_internal/logs/.gitkeep
 

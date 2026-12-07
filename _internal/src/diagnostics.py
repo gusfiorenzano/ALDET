@@ -24,7 +24,6 @@ import launcher
 
 LOGS_DIR = launcher.INTERNAL_DIR / "logs"
 ERROR_LOG_FILE = LOGS_DIR / "aldet_error.log"
-REQUIREMENTS_FILE = launcher.INTERNAL_DIR / "requirements.txt"
 MAX_LOG_BYTES = 2 * 1024 * 1024  # 2 MB cap with automatic rotation
 _REQS_CACHE: Optional[Tuple[float, str, bool, List[Dict[str, str]]]] = None
 _REQS_CACHE_TTL_SEC = 30.0
