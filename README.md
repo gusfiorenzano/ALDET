@@ -67,7 +67,7 @@ Download the pre-packaged archive for your operating system from the **[GitHub R
 
 Each study lives in its own **project**, so you can work on several reviews without mixing (or losing) anything:
 
-- **Projects** page (sidebar, or the **Project ▾** button in the top bar): create, open, duplicate, rename and archive projects.
+- **Step 01 · Project** (or the **Project** button in the top bar): create and open projects; **More** (or right-click) duplicates, renames, opens the folder or archives one.
 - Each project keeps its own **articles, prompts, results, extraction history (resume checkpoints, failed files, run logs) and AI model settings**. Your API keys are shared by all projects.
 - **Duplicate** starts a new study from an existing project's prompts and AI settings (optionally its articles) — without copying results.
 - **Archive** hides a finished project from the list; it stays on disk and can be reopened at any time to consult its results and history.
@@ -86,7 +86,7 @@ Each study lives in its own **project**, so you can work on several reviews with
 ### Inside Each Project (`Projects/<Project Name>/`)
 | Item | Purpose |
 | :--- | :--- |
-| **`Articles/`** | **Input**: The project's articles and supplementary files: `.pdf`, Word (`.doc`, `.docx`), Excel (`.xls`, `.xlsx`), `.csv`, `.txt` and images. Word/Excel files are converted to text with their tables kept row by row, and the figures inside Word files (including EMF/WMF charts, via LibreOffice when installed) are sent to the AI as images, so they work with every AI provider. Files added with **Add Articles & Supplements...** get safe names automatically; **Normalize File Names...** cleans up files already in the folder (line breaks, accents and symbols become `_`) without losing extraction progress. |
+| **`Articles/`** | **Input**: The project's articles and supplementary files: `.pdf`, Word (`.doc`, `.docx`), Excel (`.xls`, `.xlsx`), `.csv`, `.txt` and images. Word/Excel files are converted to text with their tables kept row by row, and the figures inside Word files (including EMF/WMF charts, via LibreOffice when installed) are sent to the AI as images, so they work with every AI provider. Files added in **Step 04 · Articles** (button or drag and drop) get safe names automatically; **Clean File Names...** fixes files copied into the folder by hand (line breaks, accents and symbols become `_`) without losing extraction progress. |
 | **`Prompts/`** | **Protocols**: The project's extraction prompts (`.docx`, `.txt`, `.config.json`) and the generic starter guide. |
 | **`Results/`** | **Outputs**: Finished 6-sheet Excel workbooks (`.xlsx`) and UTF-8 `.csv` exports. |
 | **`_internal/`** | Managed automatically: resume checkpoints, failed-file lists, AI settings, generated extractor and run logs. |
@@ -101,13 +101,18 @@ Each study lives in its own **project**, so you can work on several reviews with
 
 ## Guided Workflow
 
-1. **01 · System & Requirements** — Verifies Python, `PySide6-Essentials`, and only the packages needed for your chosen AI provider, with 1-click installation.
-2. **02 · AI & API Configuration** — Configure provider, model, Free-Tier Fallback Chain, rate limits (`RPM`/`TPM`/`RPD`), and API key.
-3. **03 · Prompt Designer** — 12-step protocol builder with discipline presets and methodological rigor controls.
-4. **04 · Prompt Text Editor** — Direct text editor with live quality scoring, section jump, Find/Replace, and external editor launch (LibreOffice / Word).
-5. **05 · Run Extraction** — Cleaned & hash-cached PDF reading, regex trimming of trailing References/Bibliography, incremental per-article checkpoints, dynamic RPM limiter, exponential backoff retries, total progress + ETA, collapsible detailed log, and flexible scheduling.
-6. **06 · Human Audit & Results** — Pick any `.xlsx` in `Results/`, inspect its summary, and generate a full-row **`Audit`** sheet.
-7. **Free API Schedule** — Converts Gemini (`00:00 PT`) and OpenRouter (`00:00 UTC`) daily quota resets to your local clock with a 24-hour off-peak heatmap.
+The **Home** page shows a checklist of the eight steps, marks what is done and opens the next thing to do. The sidebar lists the same steps (it folds away by itself on narrow windows; **Ctrl+B** shows or hides it), and **Back / Next** at the bottom walks through them in order.
+
+1. **01 · Project** — Pick, create or duplicate the study you are working on.
+2. **02 · System Check** — Verifies only the packages needed for your chosen AI provider, with 1-click installation.
+3. **03 · AI & API Key** — Provider, model, free backup models, rate limits (`RPM`/`TPM`/`RPD`) and API key, with a live connection test.
+4. **04 · Articles** — Add articles and supplements (button or drag and drop), see the list, and clean unsafe file names.
+5. **05 · Prompt Designer** — 12 short questions; start from a discipline template, one of your saved prompts, or a blank form.
+6. **06 · Prompt Editor** *(optional)* — Edit the prompt text with a live quality score, section jump and Find/Replace; **Open in Word** edits the `.docx`, and the changes are loaded when you return to ALDET.
+7. **07 · Run Extraction** — Hash-cached PDF reading, reference-list trimming, per-article checkpoints (pause and resume any time), rate limiting, retries, progress + ETA and scheduling.
+8. **08 · Audit & Results** — Open the Excel workbook and add a random-sample **`Audit`** sheet to check the AI's work.
+
+Tools: **Free API Schedule** (daily quota resets and off-peak hours on your local clock) and **Files & Error Logs** (clean up old runs, copy an error report).
 
 ---
 
