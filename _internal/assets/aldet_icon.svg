@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0F172A"/>
+      <stop offset="100%" stop-color="#1E293B"/>
+    </linearGradient>
+    <linearGradient id="accent" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#06B6D4"/>
+      <stop offset="100%" stop-color="#10B981"/>
+    </linearGradient>
+  </defs>
+  <rect x="12" y="12" width="232" height="232" rx="52" fill="url(#bg)" stroke="#334155" stroke-width="6"/>
+  <!-- Document outline -->
+  <path d="M72 52 h76 l36 36 v116 a12 12 0 0 1 -12 12 h-100 a12 12 0 0 1 -12 -12 v-140 a12 12 0 0 1 12 -12 z" fill="#1E293B" stroke="url(#accent)" stroke-width="8" stroke-linejoin="round"/>
+  <path d="M148 52 v36 h36" fill="none" stroke="url(#accent)" stroke-width="8" stroke-linecap="round" stroke-linejoin="round"/>
+  <!-- Data table / extraction bars -->
+  <rect x="84" y="112" width="88" height="12" rx="6" fill="#06B6D4"/>
+  <rect x="84" y="138" width="64" height="12" rx="6" fill="#38BDF8" opacity="0.85"/>
+  <rect x="84" y="164" width="76" height="12" rx="6" fill="#10B981"/>
+  <!-- Spark / AI node -->
+  <circle cx="188" cy="184" r="28" fill="#0F172A" stroke="url(#accent)" stroke-width="6"/>
+  <path d="M188 168 l4 12 l12 4 l-12 4 l-4 12 l-4 -12 l-12 -4 l12 -4 z" fill="#10B981"/>
+</svg>

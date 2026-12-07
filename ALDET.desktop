@@ -1,0 +1,12 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=ALDET
+GenericName=Academic Literature Data Extractor
+Comment=Academic Literature Data Extractor — AI-powered Excel & CSV synthesis from research articles
+Exec=/bin/bash -c 'cd "$(dirname "$(realpath "%k")")" && ./_internal/bin/START_ALDET.sh'
+Icon=aldet
+StartupWMClass=aldet
+Terminal=false
+Categories=Science;Education;Office;
+StartupNotify=true

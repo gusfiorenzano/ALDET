@@ -1,0 +1,15 @@
+# Normalize line endings automatically across GitHub downloads & clones
+* text=auto
+
+# Linux / macOS scripts & desktop entries MUST keep LF (\n)
+*.sh text eol=lf
+*.desktop text eol=lf
+*.py text eol=lf
+*.md text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+
+# Windows batch & PowerShell scripts MUST keep CRLF (\r\n)
+*.bat text eol=crlf
+*.cmd text eol=crlf
+*.ps1 text eol=crlf

@@ -1,0 +1,36 @@
+# Secrets & local environment
+.env
+.env.*
+!.env.example
+
+# Python virtual environments & caches
+.venv/
+.venv_win/
+__pycache__/
+*.py[cod]
+
+# Release build artifacts
+release/
+dist/
+build/
+
+# User research data, generated results & internal runtime state
+Articles/*
+!Articles/.gitkeep
+Prompts/*
+!Prompts/prompt_data_extraction_guide.docx
+!Prompts/prompt_data_extraction_guide.txt
+!Prompts/prompt_data_extraction_guide.config.json
+Results/*
+!Results/.gitkeep
+_internal/state/*
+!_internal/state/.gitkeep
+_internal/generated_scripts/*
+!_internal/generated_scripts/.gitkeep
+_internal/logs/*
+!_internal/logs/.gitkeep
+
+# Temporary & lock files
+*.tmp.xlsx
+.~lock.*
+~$*

@@ -1,0 +1,3515 @@
+#!/usr/bin/env python3
+"""
+ALDET — Academic Literature Data Extractor (PySide6 / Qt)
+=========================================================
+Cross-platform commercial desktop suite (Fusion style) with:
+  - Persistent top header bar (small logo, full name, sidebar collapse toggle)
+  - Consistent bottom Next/Previous Step bar in the exact same position
+  - Responsive, zero-horizontal-scroll layouts for any screen resolution
+  - Provider-aware Requirements Checker & 1-click installer
+  - Reliable Primary Model selector + Custom Model ID input
+  - 12-Step Prompt Designer + Prompt Text Editor with Quality Coach
+  - Real-time Extraction Monitor + safe close confirmation while running
+  - Human Audit & Results viewer, Free API Schedule, and Developer Error Logs
+"""
+
+import datetime
+import io
+import json
+import os
+import re
+import shutil
+import signal
+import sys
+import time
+from contextlib import redirect_stdout
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+SRC_DIR = Path(__file__).resolve().parent
+if str(SRC_DIR) not in sys.path:
+    sys.path.insert(0, str(SRC_DIR))
+
+from PySide6.QtCore import QDateTime, QProcess, QProcessEnvironment, Qt, QThread, QTimer, QUrl, Signal
+from PySide6.QtGui import (
+    QCloseEvent,
+    QColor,
+    QDesktopServices,
+    QFont,
+    QGuiApplication,
+    QIcon,
+    QKeySequence,
+    QPainter,
+    QPalette,
+    QPen,
+    QPixmap,
+    QShortcut,
+    QTextCursor,
+)
+from PySide6.QtWidgets import (
+    QAbstractItemView,
+    QApplication,
+    QCheckBox,
+    QComboBox,
+    QDateTimeEdit,
+    QDialog,
+    QDoubleSpinBox,
+    QFileDialog,
+    QFormLayout,
+    QFrame,
+    QGridLayout,
+    QHBoxLayout,
+    QHeaderView,
+    QInputDialog,
+    QLabel,
+    QLineEdit,
+    QMainWindow,
+    QMessageBox,
+    QPlainTextEdit,
+    QProgressBar,
+    QPushButton,
+    QScrollArea,
+    QSizePolicy,
+    QSpinBox,
+    QSplitter,
+    QStackedWidget,
+    QTableWidget,
+    QTableWidgetItem,
+    QTabWidget,
+    QTextEdit,
+    QVBoxLayout,
+    QWidget,
+)
+
+import diagnostics
+import launcher
+import prompt_builder
+
+ASSETS_DIR = launcher.INTERNAL_DIR / "assets"
+ICON_PNG_256 = ASSETS_DIR / "aldet_icon.png"
+ICON_PNG_64 = ASSETS_DIR / "aldet_icon_64.png"
+ICON_PNG_32 = ASSETS_DIR / "aldet_icon_32.png"
+ICON_SVG = ASSETS_DIR / "aldet_icon.svg"
+
+MAX_PROMPT_EDIT_BYTES = 5 * 1024 * 1024
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+_PROG_RE = re.compile(r"(\d+(?:\.\d+)?)%\s*\((\d+)/(\d+)\)")
+_ETA_RE = re.compile(r"ETA:\s*(.+?)\s*$")
+
+DARK_STYLESHEET = """
+QMainWindow, QDialog {
+    background-color: #0B1120;
+    color: #F1F5F9;
+    font-family: 'Segoe UI', 'Ubuntu', 'Noto Sans', sans-serif;
+    font-size: 13px;
+}
+QWidget {
+    color: #F1F5F9;
+    font-size: 13px;
+}
+QMessageBox {
+    background-color: #111827;
+    color: #F1F5F9;
+}
+QMessageBox QLabel {
+    color: #F1F5F9;
+}
+QFrame#TopBar {
+    background-color: #0F172A;
+    border-bottom: 1px solid #1E293B;
+}
+QFrame#FooterBar {
+    background-color: #0F172A;
+    border-top: 1px solid #1E293B;
+}
+QFrame#Sidebar {
+    background-color: #0F172A;
+    border-right: 1px solid #1E293B;
+}
+QFrame#Card {
+    background-color: #111827;
+    border: 1px solid #1E293B;
+    border-radius: 9px;
+}
+QFrame#AccentCard {
+    background-color: #0F172A;
+    border: 1px solid #0E7490;
+    border-radius: 9px;
+}
+QFrame#WarnCard {
+    background-color: #1C1917;
+    border: 1px solid #B45309;
+    border-radius: 9px;
+}
+QLabel#PageTitle {
+    font-size: 19px;
+    font-weight: 700;
+    color: #F8FAFC;
+}
+QLabel#PageSubtitle {
+    font-size: 13px;
+    color: #94A3B8;
+}
+QLabel#SectionLabel {
+    font-size: 11px;
+    font-weight: 700;
+    color: #64748B;
+    letter-spacing: 1px;
+}
+QLabel#CardTitle {
+    font-size: 14px;
+    font-weight: 700;
+    color: #E2E8F0;
+}
+QLabel#BigMetric {
+    font-size: 23px;
+    font-weight: 700;
+    color: #22D3EE;
+}
+QLabel#Muted {
+    color: #94A3B8;
+    font-size: 12px;
+}
+QPushButton {
+    background-color: #1E293B;
+    color: #F1F5F9;
+    border: 1px solid #334155;
+    border-radius: 6px;
+    padding: 7px 13px;
+    font-weight: 600;
+}
+QPushButton:hover {
+    background-color: #334155;
+    border-color: #475569;
+}
+QPushButton:disabled {
+    background-color: #0F172A;
+    color: #475569;
+    border-color: #1E293B;
+}
+QPushButton#PrimaryBtn {
+    background-color: #0891B2;
+    color: #FFFFFF;
+    border: 1px solid #06B6D4;
+}
+QPushButton#PrimaryBtn:hover {
+    background-color: #06B6D4;
+}
+QPushButton#SuccessBtn {
+    background-color: #059669;
+    color: #FFFFFF;
+    border: 1px solid #10B981;
+}
+QPushButton#SuccessBtn:hover {
+    background-color: #10B981;
+}
+QPushButton#DangerBtn {
+    background-color: #991B1B;
+    color: #FFFFFF;
+    border: 1px solid #DC2626;
+}
+QPushButton#DangerBtn:hover {
+    background-color: #DC2626;
+}
+QPushButton#NavBtn {
+    text-align: left;
+    padding: 8px 11px;
+    border-radius: 6px;
+    border: none;
+    background-color: transparent;
+    color: #94A3B8;
+    font-size: 13px;
+    font-weight: 600;
+}
+QPushButton#NavBtn:hover {
+    background-color: #1E293B;
+    color: #F1F5F9;
+}
+QPushButton#NavBtn[active="true"] {
+    background-color: #164E63;
+    color: #22D3EE;
+    border-left: 3px solid #22D3EE;
+}
+QPushButton#StepPill {
+    padding: 5px 6px;
+    border-radius: 5px;
+    font-size: 11.5px;
+}
+QPushButton#StepPill[active="true"] {
+    background-color: #0891B2;
+    color: #FFFFFF;
+    border-color: #22D3EE;
+}
+QPushButton#SidebarToggleBtn {
+    background-color: #1E293B;
+    color: #E2E8F0;
+    border: 1px solid #334155;
+    border-radius: 6px;
+    padding: 5px 10px;
+    font-size: 12px;
+    font-weight: 600;
+}
+QPushButton#SidebarToggleBtn:hover {
+    background-color: #164E63;
+    border-color: #22D3EE;
+    color: #FFFFFF;
+}
+QPushButton#EdgeCollapseBtn {
+    background-color: #0F172A;
+    color: #64748B;
+    border: none;
+    border-right: 1px solid #1E293B;
+    border-radius: 0px;
+    padding: 0px;
+    font-size: 13px;
+    font-weight: 700;
+}
+QPushButton#EdgeCollapseBtn:hover {
+    background-color: #164E63;
+    color: #22D3EE;
+}
+QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox, QPlainTextEdit, QTextEdit {
+    background-color: #0F172A;
+    color: #F8FAFC;
+    border: 1px solid #334155;
+    border-radius: 6px;
+    padding: 7px 10px;
+    selection-background-color: #0891B2;
+    selection-color: #FFFFFF;
+}
+QLineEdit:focus, QComboBox:focus, QSpinBox:focus, QDoubleSpinBox:focus, QPlainTextEdit:focus {
+    border: 1px solid #22D3EE;
+}
+QComboBox::drop-down {
+    border: none;
+    width: 24px;
+}
+QComboBox QAbstractItemView {
+    background-color: #0F172A;
+    color: #F8FAFC;
+    border: 1px solid #334155;
+    selection-background-color: #164E63;
+    selection-color: #FFFFFF;
+}
+QProgressBar {
+    background-color: #1E293B;
+    border: 1px solid #334155;
+    border-radius: 6px;
+    text-align: center;
+    color: #F8FAFC;
+    font-weight: 700;
+    min-height: 22px;
+}
+QProgressBar::chunk {
+    background-color: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #0891B2, stop:1 #10B981);
+    border-radius: 5px;
+}
+QTableWidget, QListWidget {
+    background-color: #0F172A;
+    alternate-background-color: #111827;
+    color: #F1F5F9;
+    gridline-color: #1E293B;
+    border: 1px solid #1E293B;
+    border-radius: 7px;
+}
+QTableWidget::item, QListWidget::item {
+    background-color: #0F172A;
+    color: #F1F5F9;
+    padding: 6px;
+}
+QTableWidget::item:alternate, QListWidget::item:alternate {
+    background-color: #111827;
+    color: #F1F5F9;
+}
+QTableWidget::item:selected, QListWidget::item:selected {
+    background-color: #164E63;
+    color: #FFFFFF;
+}
+QHeaderView::section {
+    background-color: #1E293B;
+    color: #E2E8F0;
+    padding: 7px;
+    border: none;
+    border-bottom: 1px solid #334155;
+    font-weight: 700;
+}
+QTabWidget::pane {
+    border: 1px solid #1E293B;
+    background-color: #111827;
+    border-radius: 7px;
+}
+QTabBar::tab {
+    background-color: #0F172A;
+    color: #94A3B8;
+    padding: 8px 16px;
+    border: 1px solid #1E293B;
+    border-bottom: none;
+    border-top-left-radius: 6px;
+    border-top-right-radius: 6px;
+    font-weight: 600;
+}
+QTabBar::tab:selected {
+    background-color: #164E63;
+    color: #22D3EE;
+}
+QSplitter::handle {
+    background-color: #1E293B;
+    width: 3px;
+}
+QScrollArea {
+    border: none;
+    background-color: transparent;
+}
+QCheckBox {
+    spacing: 8px;
+    color: #F1F5F9;
+    font-weight: 600;
+}
+"""
+
+
+def build_app_icon() -> QIcon:
+    icon = QIcon()
+    for p, sz in ((ICON_PNG_32, 32), (ICON_PNG_64, 64), (ICON_PNG_256, 256)):
+        if p.exists():
+            pm = QPixmap(str(p))
+            if not pm.isNull():
+                icon.addPixmap(pm, QIcon.Normal, QIcon.Off)
+                if sz == 256:
+                    for extra_sz in (16, 24, 48, 128):
+                        icon.addPixmap(pm.scaled(extra_sz, extra_sz, Qt.KeepAspectRatio, Qt.SmoothTransformation))
+    if icon.isNull() and ICON_SVG.exists():
+        icon = QIcon(str(ICON_SVG))
+    return icon
+
+
+def build_sidebar_toggle_icon(collapsed: bool) -> QIcon:
+    """Draws an Antigravity/VS Code-style sidebar panel icon."""
+    pm = QPixmap(18, 18)
+    pm.fill(Qt.transparent)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.Antialiasing, True)
+    pen_color = QColor("#22D3EE") if not collapsed else QColor("#94A3B8")
+    p.setPen(QPen(pen_color, 1.4))
+    p.drawRoundedRect(2, 3, 14, 12, 2.2, 2.2)
+    p.drawLine(7, 3, 7, 15)
+    if not collapsed:
+        p.fillRect(3, 4, 4, 10, QColor("#22D3EE"))
+    p.end()
+    return QIcon(pm)
+
+
+def apply_dark_palette(app: QApplication) -> None:
+    pal = QPalette()
+    pal.setColor(QPalette.Window, QColor("#0B1120"))
+    pal.setColor(QPalette.WindowText, QColor("#F1F5F9"))
+    pal.setColor(QPalette.Base, QColor("#0F172A"))
+    pal.setColor(QPalette.AlternateBase, QColor("#111827"))
+    pal.setColor(QPalette.ToolTipBase, QColor("#1E293B"))
+    pal.setColor(QPalette.ToolTipText, QColor("#F8FAFC"))
+    pal.setColor(QPalette.Text, QColor("#F1F5F9"))
+    pal.setColor(QPalette.Button, QColor("#1E293B"))
+    pal.setColor(QPalette.ButtonText, QColor("#F1F5F9"))
+    pal.setColor(QPalette.BrightText, QColor("#EF4444"))
+    pal.setColor(QPalette.Highlight, QColor("#0891B2"))
+    pal.setColor(QPalette.HighlightedText, QColor("#FFFFFF"))
+    app.setPalette(pal)
+
+
+def _make_card(style_name: str = "Card") -> QFrame:
+    frame = QFrame()
+    frame.setObjectName(style_name)
+    return frame
+
+
+def _wrap_vertical_scroll(inner: QWidget) -> QScrollArea:
+    """Wraps any page in a vertical-only scroll area so horizontal scrolling never occurs at any resolution."""
+    scroll = QScrollArea()
+    scroll.setWidgetResizable(True)
+    scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+    scroll.setWidget(inner)
+    return scroll
+
+
+def _open_local_path(path: Path) -> None:
+    QDesktopServices.openUrl(QUrl.fromLocalFile(str(path.resolve())))
+
+
+def show_structured_error(
+    parent: Optional[QWidget],
+    context: str,
+    error: Any,
+    exc: Optional[BaseException] = None,
+    open_logs_cb: Optional[Any] = None,
+) -> None:
+    log_path = diagnostics.log_developer_event("ERROR", context, str(error), exc=exc)
+    title, explanation, fix = diagnostics.explain_error_for_user(error, context=context)
+    safe_raw = launcher.redact_secrets(str(error)).strip()
+
+    dlg = QDialog(parent)
+    dlg.setWindowTitle(f"ALDET — {title}")
+    dlg.resize(620, 380)
+    lay = QVBoxLayout(dlg)
+    lay.setContentsMargins(22, 20, 22, 18)
+    lay.setSpacing(12)
+
+    hdr = QLabel(title)
+    hdr.setStyleSheet("font-size: 17px; font-weight: 700; color: #F87171;")
+    lay.addWidget(hdr)
+
+    what_lbl = QLabel(f"<b>What happened:</b><br>{explanation}")
+    what_lbl.setWordWrap(True)
+    lay.addWidget(what_lbl)
+
+    fix_lbl = QLabel(f"<b>How to resolve it:</b><br><span style='color:#38BDF8;'>{fix}</span>")
+    fix_lbl.setWordWrap(True)
+    lay.addWidget(fix_lbl)
+
+    tech_lbl = QLabel("Technical detail (saved to _internal/logs/aldet_error.log):")
+    tech_lbl.setObjectName("Muted")
+    lay.addWidget(tech_lbl)
+
+    box = QPlainTextEdit(f"[{context}] {safe_raw}")
+    box.setReadOnly(True)
+    box.setMaximumHeight(100)
+    box.setFont(QFont("Monospace", 9))
+    lay.addWidget(box)
+
+    btns = QHBoxLayout()
+    btn_copy = QPushButton("Copy Developer Diagnostic Report")
+    btn_copy.clicked.connect(lambda: QApplication.clipboard().setText(diagnostics.build_diagnostic_report()))
+    btns.addWidget(btn_copy)
+
+    if open_logs_cb:
+        btn_logs = QPushButton("View Developer Logs")
+        btn_logs.clicked.connect(lambda: (dlg.accept(), open_logs_cb()))
+        btns.addWidget(btn_logs)
+    else:
+        btn_open_f = QPushButton("Open Log File")
+        btn_open_f.clicked.connect(lambda: _open_local_path(log_path))
+        btns.addWidget(btn_open_f)
+
+    btns.addStretch(1)
+    btn_ok = QPushButton("Close")
+    btn_ok.setObjectName("PrimaryBtn")
+    btn_ok.clicked.connect(dlg.accept)
+    btns.addWidget(btn_ok)
+    lay.addLayout(btns)
+    dlg.exec()
+
+
+class ApiPingThread(QThread):
+    finished_ping = Signal(bool, str, float)
+
+    def __init__(self, settings: Dict[str, Any]):
+        super().__init__()
+        self.settings = dict(settings)
+
+    def run(self) -> None:
+        buf = io.StringIO()
+        t0 = time.time()
+        try:
+            with redirect_stdout(buf):
+                ok = launcher.test_api_connection(self.settings)
+        except Exception as e:
+            ok = False
+            buf.write(str(e))
+        dt = time.time() - t0
+        msg = " ".join(line.strip() for line in buf.getvalue().splitlines() if line.strip())
+        if not ok:
+            diagnostics.log_developer_event(
+                "API_PING_ERROR",
+                "Connection Test",
+                msg,
+                extra={"provider": self.settings.get("provider"), "model": self.settings.get("model")},
+            )
+        self.finished_ping.emit(ok, msg, dt)
+
+
+PAGE_OVERVIEW = 0
+PAGE_REQUIREMENTS = 1
+PAGE_SETTINGS = 2
+PAGE_DESIGNER = 3
+PAGE_EDITOR = 4
+PAGE_EXTRACTION = 5
+PAGE_AUDIT = 6
+PAGE_HOURS = 7
+PAGE_MANAGE = 8
+
+WORKFLOW_ORDER = [
+    (PAGE_OVERVIEW, "Overview"),
+    (PAGE_REQUIREMENTS, "Step 01 · System & Requirements"),
+    (PAGE_SETTINGS, "Step 02 · AI & API Configuration"),
+    (PAGE_DESIGNER, "Step 03 · Prompt Designer"),
+    (PAGE_EDITOR, "Step 04 · Prompt Text Editor"),
+    (PAGE_EXTRACTION, "Step 05 · Run Extraction"),
+    (PAGE_AUDIT, "Step 06 · Human Audit & Results"),
+]
+
+
+class MainWindow(QMainWindow):
+    def __init__(self, app_icon: Optional[QIcon] = None) -> None:
+        super().__init__()
+        os.chdir(launcher.BASE_DIR)
+        launcher.ensure_workspace_dirs()
+        diagnostics.ensure_logs_dir()
+        launcher.load_env_file()
+
+        self.setWindowTitle(f"ALDET {launcher.APP_VERSION_FULL} — Academic Literature Data Extractor")
+        self.resize(1180, 760)
+        self.setMinimumSize(820, 560)
+        if app_icon and not app_icon.isNull():
+            self.setWindowIcon(app_icon)
+
+        self.proc: Optional[QProcess] = None
+        self.pip_proc: Optional[QProcess] = None
+        self.ping_thread: Optional[ApiPingThread] = None
+        self.wizard_cfg: Dict[str, Any] = prompt_builder.get_default_config()
+        self.wizard_filename: str = "prompt_data_extraction_custom.docx"
+        self.wizard_step: int = 0
+        self.editor_current_docx: Optional[Path] = None
+        self._editor_dirty: bool = False
+        self.sidebar_collapsed: bool = False
+        self._ext_log_file_path: Optional[Path] = None
+        self._ext_last_eta: str = "calculating..."
+
+        self.editor_analyze_timer = QTimer(self)
+        self.editor_analyze_timer.setSingleShot(True)
+        self.editor_analyze_timer.setInterval(350)
+        self.editor_analyze_timer.timeout.connect(self._run_prompt_quality_analysis)
+
+        self.hours_timer = QTimer(self)
+        self.hours_timer.setInterval(60000)
+        self.hours_timer.timeout.connect(self.refresh_hours_page)
+
+        # Outer vertical layout: Persistent Top Header Bar + Body (Sidebar + Stack/Footer)
+        root = QWidget()
+        self.setCentralWidget(root)
+        outer_v = QVBoxLayout(root)
+        outer_v.setContentsMargins(0, 0, 0, 0)
+        outer_v.setSpacing(0)
+
+        # ------------------------------------------------------------------
+        # PERSISTENT TOP HEADER BAR (Small logo top-left on ALL steps)
+        # ------------------------------------------------------------------
+        topbar = QFrame()
+        topbar.setObjectName("TopBar")
+        topbar.setFixedHeight(48)
+        tb_h = QHBoxLayout(topbar)
+        tb_h.setContentsMargins(12, 6, 16, 6)
+        tb_h.setSpacing(10)
+
+        self.btn_toggle_sidebar = QPushButton("Sidebar")
+        self.btn_toggle_sidebar.setObjectName("SidebarToggleBtn")
+        self.btn_toggle_sidebar.setIcon(build_sidebar_toggle_icon(False))
+        self.btn_toggle_sidebar.setFixedHeight(30)
+        self.btn_toggle_sidebar.setCursor(Qt.PointingHandCursor)
+        self.btn_toggle_sidebar.setToolTip("Collapse / Expand Navigation Sidebar (Ctrl+B)")
+        self.btn_toggle_sidebar.clicked.connect(self.toggle_sidebar)
+        self.shortcut_sidebar = QShortcut(QKeySequence("Ctrl+B"), self)
+        self.shortcut_sidebar.activated.connect(self.toggle_sidebar)
+        tb_h.addWidget(self.btn_toggle_sidebar)
+
+        if ICON_PNG_32.exists():
+            logo_top = QLabel()
+            logo_top.setPixmap(QPixmap(str(ICON_PNG_32)).scaled(24, 24, Qt.KeepAspectRatio, Qt.SmoothTransformation))
+            logo_top.setFixedSize(24, 24)
+            tb_h.addWidget(logo_top)
+
+        top_brand = QLabel("<b>ALDET</b> <span style='color:#94A3B8;'>— Academic Literature Data Extractor</span>")
+        top_brand.setTextFormat(Qt.RichText)
+        tb_h.addWidget(top_brand)
+
+        stage_colors = {
+            "alpha": ("#78350F", "#FCD34D", "#B45309"),
+            "beta": ("#0C4A6E", "#38BDF8", "#0284C7"),
+            "rc": ("#312E81", "#A5B4FC", "#4F46E5"),
+            "stable": ("#064E3B", "#6EE7B7", "#059669"),
+        }
+        st_bg, st_fg, st_bd = stage_colors.get(launcher.APP_RELEASE_STAGE.lower(), ("#1E293B", "#E2E8F0", "#475569"))
+        self.lbl_top_version = QLabel(f"{launcher.APP_VERSION} · {launcher.APP_RELEASE_STAGE.upper()}")
+        self.lbl_top_version.setToolTip(
+            f"ALDET {launcher.APP_VERSION} — Software Release Life Cycle Stage: {launcher.APP_RELEASE_STAGE}"
+        )
+        self.lbl_top_version.setStyleSheet(
+            f"background-color: {st_bg}; color: {st_fg}; border: 1px solid {st_bd}; "
+            "border-radius: 5px; padding: 2px 8px; font-size: 11px; font-weight: 700;"
+        )
+        tb_h.addWidget(self.lbl_top_version)
+        tb_h.addStretch(1)
+
+        self.lbl_top_ai = QLabel("")
+        self.lbl_top_ai.setObjectName("Muted")
+        tb_h.addWidget(self.lbl_top_ai)
+
+        outer_v.addWidget(topbar)
+
+        # ------------------------------------------------------------------
+        # BODY: COLLAPSIBLE SIDEBAR + RIGHT CONTENT & CONSISTENT FOOTER BAR
+        # ------------------------------------------------------------------
+        body_h = QHBoxLayout()
+        body_h.setContentsMargins(0, 0, 0, 0)
+        body_h.setSpacing(0)
+
+        self.sidebar = QFrame()
+        self.sidebar.setObjectName("Sidebar")
+        self.sidebar.setFixedWidth(235)
+        sb = QVBoxLayout(self.sidebar)
+        sb.setContentsMargins(12, 14, 12, 14)
+        sb.setSpacing(4)
+
+        self.nav_buttons: Dict[int, QPushButton] = {}
+
+        def _add_nav_section(label_txt: str) -> None:
+            sb.addSpacing(8)
+            sec = QLabel(label_txt)
+            sec.setObjectName("SectionLabel")
+            sb.addWidget(sec)
+
+        def _add_nav_btn(title_txt: str, page_idx: int) -> None:
+            btn = QPushButton(title_txt)
+            btn.setObjectName("NavBtn")
+            btn.setCursor(Qt.PointingHandCursor)
+            btn.clicked.connect(lambda checked=False, i=page_idx: self.switch_page(i))
+            sb.addWidget(btn)
+            self.nav_buttons[page_idx] = btn
+
+        _add_nav_btn("Overview & Start Guide", PAGE_OVERVIEW)
+        _add_nav_section("GUIDED WORKFLOW")
+        _add_nav_btn("01 · System & Requirements", PAGE_REQUIREMENTS)
+        _add_nav_btn("02 · AI & API Configuration", PAGE_SETTINGS)
+        _add_nav_btn("03 · Prompt Designer", PAGE_DESIGNER)
+        _add_nav_btn("04 · Prompt Text Editor", PAGE_EDITOR)
+        _add_nav_btn("05 · Run Extraction", PAGE_EXTRACTION)
+        _add_nav_btn("06 · Human Audit & Results", PAGE_AUDIT)
+        _add_nav_section("UTILITIES & DIAGNOSTICS")
+        _add_nav_btn("Free API Schedule", PAGE_HOURS)
+        _add_nav_btn("Manage Files & Error Logs", PAGE_MANAGE)
+
+        sb.addStretch(1)
+        self.lbl_sb_health = QLabel("")
+        self.lbl_sb_health.setObjectName("Muted")
+        self.lbl_sb_health.setWordWrap(True)
+        sb.addWidget(self.lbl_sb_health)
+
+        body_h.addWidget(self.sidebar)
+
+        self.sidebar_edge_btn = QPushButton("‹")
+        self.sidebar_edge_btn.setObjectName("EdgeCollapseBtn")
+        self.sidebar_edge_btn.setFixedWidth(12)
+        self.sidebar_edge_btn.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Expanding)
+        self.sidebar_edge_btn.setCursor(Qt.PointingHandCursor)
+        self.sidebar_edge_btn.setToolTip("Collapse / Expand Sidebar (Ctrl+B)")
+        self.sidebar_edge_btn.clicked.connect(self.toggle_sidebar)
+        body_h.addWidget(self.sidebar_edge_btn)
+
+        # Right column: Stacked Pages + Fixed Bottom Workflow Bar
+        right_v = QVBoxLayout()
+        right_v.setContentsMargins(0, 0, 0, 0)
+        right_v.setSpacing(0)
+
+        self.stack = QStackedWidget()
+        right_v.addWidget(self.stack, 1)
+
+        self.stack.addWidget(self._build_overview_page())       # 0
+        self.stack.addWidget(self._build_requirements_page())   # 1
+        self.stack.addWidget(self._build_settings_page())       # 2
+        self.stack.addWidget(self._build_wizard_page())         # 3
+        self.stack.addWidget(self._build_editor_page())         # 4
+        self.stack.addWidget(self._build_extract_page())        # 5
+        self.stack.addWidget(self._build_audit_page())          # 6
+        self.stack.addWidget(self._build_hours_page())          # 7
+        self.stack.addWidget(self._build_manage_page())         # 8
+
+        # Consistent Bottom Footer Bar (ALWAYS in the same position)
+        footer = QFrame()
+        footer.setObjectName("FooterBar")
+        footer.setFixedHeight(52)
+        ft_h = QHBoxLayout(footer)
+        ft_h.setContentsMargins(20, 8, 20, 8)
+        ft_h.setSpacing(10)
+
+        self.lbl_footer_step = QLabel("")
+        self.lbl_footer_step.setObjectName("Muted")
+        ft_h.addWidget(self.lbl_footer_step, 1)
+
+        self.btn_footer_prev = QPushButton("← Previous Step")
+        self.btn_footer_prev.clicked.connect(self._on_footer_prev)
+        self.btn_footer_next = QPushButton("Next Step →")
+        self.btn_footer_next.setObjectName("PrimaryBtn")
+        self.btn_footer_next.setMinimumWidth(210)
+        self.btn_footer_next.clicked.connect(self._on_footer_next)
+
+        ft_h.addWidget(self.btn_footer_prev)
+        ft_h.addWidget(self.btn_footer_next)
+        right_v.addWidget(footer)
+
+        body_h.addLayout(right_v, 1)
+        outer_v.addLayout(body_h, 1)
+
+        self.switch_page(PAGE_OVERVIEW)
+
+    def toggle_sidebar(self) -> None:
+        self.sidebar_collapsed = not self.sidebar_collapsed
+        self.sidebar.setVisible(not self.sidebar_collapsed)
+        self.btn_toggle_sidebar.setIcon(build_sidebar_toggle_icon(self.sidebar_collapsed))
+        self.btn_toggle_sidebar.setText("Show Sidebar" if self.sidebar_collapsed else "Sidebar")
+        self.sidebar_edge_btn.setText("›" if self.sidebar_collapsed else "‹")
+
+    def open_developer_logs_tab(self) -> None:
+        self.switch_page(PAGE_MANAGE)
+        self.manage_tabs.setCurrentIndex(1)
+
+    def _update_footer_bar(self, idx: int) -> None:
+        wf_pages = [p for p, _ in WORKFLOW_ORDER]
+        if idx in wf_pages:
+            pos = wf_pages.index(idx)
+            self.lbl_footer_step.setText(f"Current: {WORKFLOW_ORDER[pos][1]}")
+            self.btn_footer_prev.setVisible(pos > 0)
+            if pos > 0:
+                self.btn_footer_prev.setText(f"← {WORKFLOW_ORDER[pos - 1][1]}")
+            if pos < len(WORKFLOW_ORDER) - 1:
+                self.btn_footer_next.setText(f"Next: {WORKFLOW_ORDER[pos + 1][1]} →")
+                self.btn_footer_next.setObjectName("PrimaryBtn")
+            else:
+                self.btn_footer_next.setText("Finish — Open Results Folder")
+                self.btn_footer_next.setObjectName("SuccessBtn")
+            self.btn_footer_next.style().unpolish(self.btn_footer_next)
+            self.btn_footer_next.style().polish(self.btn_footer_next)
+        else:
+            self.lbl_footer_step.setText("Utility View")
+            self.btn_footer_prev.setVisible(False)
+            self.btn_footer_next.setText("Return to Overview →")
+            self.btn_footer_next.setObjectName("PrimaryBtn")
+            self.btn_footer_next.style().unpolish(self.btn_footer_next)
+            self.btn_footer_next.style().polish(self.btn_footer_next)
+
+    def _on_footer_prev(self) -> None:
+        cur = self.stack.currentIndex()
+        wf_pages = [p for p, _ in WORKFLOW_ORDER]
+        if cur in wf_pages:
+            pos = wf_pages.index(cur)
+            if pos > 0:
+                self.switch_page(wf_pages[pos - 1])
+
+    def _on_footer_next(self) -> None:
+        cur = self.stack.currentIndex()
+        wf_pages = [p for p, _ in WORKFLOW_ORDER]
+        if cur in wf_pages:
+            pos = wf_pages.index(cur)
+            if pos < len(wf_pages) - 1:
+                self.switch_page(wf_pages[pos + 1])
+            else:
+                _open_local_path(launcher.RESULTS_DIR)
+        else:
+            self.switch_page(PAGE_OVERVIEW)
+
+    def _refresh_top_ai_badge(self) -> None:
+        s = launcher.load_settings()
+        pname = launcher.PROVIDERS.get(s.get("provider", "gemini"), {}).get("name", s.get("provider", ""))
+        usage = launcher.get_today_api_usage_summary(s)
+        req_n = usage["requests_today"]
+        rpd_n = usage["rpd_limit"]
+        tok_n = usage["tokens_today"]
+        pct = usage["pct"]
+        tok_str = f"{tok_n / 1000.0:.1f}k tok" if tok_n >= 1000 else f"{tok_n} tok"
+        if pct >= 95:
+            u_color = "#F87171"
+        elif pct >= 75:
+            u_color = "#FBBF24"
+        else:
+            u_color = "#22D3EE"
+        self.lbl_top_ai.setTextFormat(Qt.RichText)
+        self.lbl_top_ai.setText(
+            f"<b>Active AI:</b> {pname} ({s.get('model', '')}) &nbsp;·&nbsp; "
+            f"<span style='color:{u_color};font-weight:700;'>API Used Today: {req_n:,}/{rpd_n:,} req ({pct:.0f}%) · {tok_str}</span>"
+        )
+
+    def switch_page(self, idx: int) -> None:
+        self.stack.setCurrentIndex(idx)
+        for p_i, btn in self.nav_buttons.items():
+            btn.setProperty("active", "true" if p_i == idx else "false")
+            btn.style().unpolish(btn)
+            btn.style().polish(btn)
+
+        self._update_footer_bar(idx)
+        self._refresh_top_ai_badge()
+
+        if idx == PAGE_HOURS:
+            self.hours_timer.start()
+        else:
+            self.hours_timer.stop()
+
+        if idx == PAGE_OVERVIEW:
+            self.refresh_overview()
+        elif idx == PAGE_REQUIREMENTS:
+            self.refresh_requirements_page(force=False)
+        elif idx == PAGE_SETTINGS:
+            self.load_settings_into_form()
+        elif idx == PAGE_DESIGNER:
+            self.refresh_wizard_prompt_selector()
+        elif idx == PAGE_EDITOR:
+            self.refresh_editor_page()
+        elif idx == PAGE_EXTRACTION:
+            self.refresh_extract_page()
+        elif idx == PAGE_AUDIT:
+            self.refresh_audit_page()
+        elif idx == PAGE_HOURS:
+            self.refresh_hours_page()
+        elif idx == PAGE_MANAGE:
+            self.refresh_manage_page()
+
+    def closeEvent(self, event: QCloseEvent) -> None:
+        """Warns the user if extraction is still running and offers to save progress cleanly."""
+        if self.proc and self.proc.state() != QProcess.NotRunning:
+            box = QMessageBox(self)
+            box.setWindowTitle("Extraction In Progress")
+            box.setIcon(QMessageBox.Warning)
+            box.setText("An AI data extraction is currently running.")
+            box.setInformativeText(
+                "Do you want to save your progress safely (pause at the current checkpoint) before closing?"
+            )
+            btn_save_close = box.addButton("Save Progress && Close", QMessageBox.AcceptRole)
+            btn_force = box.addButton("Close Without Saving", QMessageBox.DestructiveRole)
+            btn_cancel = box.addButton("Keep Running", QMessageBox.RejectRole)
+            box.setDefaultButton(btn_save_close)
+            box.exec()
+
+            clicked = box.clickedButton()
+            if clicked == btn_cancel:
+                event.ignore()
+                return
+            if clicked == btn_save_close:
+                pid = self.proc.processId()
+                if pid > 0 and os.name != "nt":
+                    try:
+                        os.kill(pid, signal.SIGINT)
+                    except OSError:
+                        self.proc.terminate()
+                else:
+                    self.proc.terminate()
+                self.proc.waitForFinished(4000)
+                if self.proc.state() != QProcess.NotRunning:
+                    self.proc.kill()
+            elif clicked == btn_force:
+                self.proc.kill()
+                self.proc.waitForFinished(1500)
+        event.accept()
+
+    # ==========================================================================
+    # PAGE 0: OVERVIEW & START GUIDE
+    # ==========================================================================
+
+    def _build_overview_page(self) -> QWidget:
+        container = QWidget()
+        lay = QVBoxLayout(container)
+        lay.setContentsMargins(24, 18, 24, 18)
+        lay.setSpacing(14)
+
+        top_card = _make_card("AccentCard")
+        tc_l = QVBoxLayout(top_card)
+        tc_l.setContentsMargins(18, 14, 18, 14)
+        tc_l.setSpacing(8)
+        hdr_ov = QHBoxLayout()
+        t = QLabel("ALDET — Academic Literature Data Extractor")
+        t.setObjectName("PageTitle")
+        ver_lbl = QLabel(
+            f"<span style='color:#94A3B8;'>Version:</span> <b>{launcher.APP_VERSION}</b> &nbsp;·&nbsp; "
+            f"<span style='color:#94A3B8;'>Release Cycle:</span> <b style='color:#38BDF8;'>{launcher.APP_RELEASE_STAGE}</b>"
+        )
+        ver_lbl.setTextFormat(Qt.RichText)
+        hdr_ov.addWidget(t)
+        hdr_ov.addStretch(1)
+        hdr_ov.addWidget(ver_lbl)
+        self.lbl_ov_next_desc = QLabel("")
+        self.lbl_ov_next_desc.setWordWrap(True)
+        tc_l.addLayout(hdr_ov)
+        tc_l.addWidget(self.lbl_ov_next_desc)
+
+        tc_btns = QHBoxLayout()
+        self._ov_next_target_page: int = PAGE_REQUIREMENTS
+        self.btn_ov_next = QPushButton("Continue Next Step")
+        self.btn_ov_next.setObjectName("PrimaryBtn")
+        self.btn_ov_next.clicked.connect(lambda: self.switch_page(self._ov_next_target_page))
+        btn_ov_res = QPushButton("View Results (Excel / CSV)")
+        btn_ov_res.setObjectName("SuccessBtn")
+        btn_ov_res.clicked.connect(lambda: _open_local_path(launcher.RESULTS_DIR))
+        tc_btns.addWidget(self.btn_ov_next)
+        tc_btns.addWidget(btn_ov_res)
+        tc_btns.addStretch(1)
+        tc_l.addLayout(tc_btns)
+        lay.addWidget(top_card)
+
+        sec1 = QLabel("GUIDED WORKFLOW — STEPS 01 TO 06")
+        sec1.setObjectName("SectionLabel")
+        lay.addWidget(sec1)
+
+        steps_grid = QGridLayout()
+        steps_grid.setSpacing(10)
+        self.ov_step_badges: List[QLabel] = []
+        self.ov_step_details: List[QLabel] = []
+
+        step_defs = [
+            ("01 · System & Requirements", "Verify Python libraries for your chosen AI provider, or install missing packages.", PAGE_REQUIREMENTS),
+            ("02 · AI & API Configuration", "Choose your AI provider, model, Free-Tier fallback chain & API key.", PAGE_SETTINGS),
+            ("03 · Prompt Designer", "Configure research criteria, domain presets, rigor rules & Excel columns.", PAGE_DESIGNER),
+            ("04 · Prompt Text Editor", "Inspect or refine any prompt directly with live quality scoring & tips.", PAGE_EDITOR),
+            ("05 · Run Extraction", "Add PDFs to Articles/ and extract data into 6-sheet Excel + CSV.", PAGE_EXTRACTION),
+            ("06 · Human Audit & Results", "Generate a random verification Audit sheet and open your Excel results.", PAGE_AUDIT),
+        ]
+        for idx, (st_title, st_desc, target_p) in enumerate(step_defs):
+            sc = _make_card()
+            sl = QVBoxLayout(sc)
+            sl.setContentsMargins(14, 12, 14, 12)
+            sl.setSpacing(6)
+            hdr_h = QHBoxLayout()
+            st_lbl = QLabel(st_title)
+            st_lbl.setObjectName("CardTitle")
+            st_lbl.setWordWrap(True)
+            badge = QLabel("")
+            hdr_h.addWidget(st_lbl, 1)
+            hdr_h.addWidget(badge)
+            sl.addLayout(hdr_h)
+
+            d_lbl = QLabel(st_desc)
+            d_lbl.setObjectName("Muted")
+            d_lbl.setWordWrap(True)
+            sl.addWidget(d_lbl, 1)
+
+            stat_lbl = QLabel("")
+            stat_lbl.setWordWrap(True)
+            sl.addWidget(stat_lbl)
+
+            go_btn = QPushButton(f"Open Step 0{idx + 1}")
+            go_btn.clicked.connect(lambda checked=False, p=target_p: self.switch_page(p))
+            sl.addWidget(go_btn)
+
+            self.ov_step_badges.append(badge)
+            self.ov_step_details.append(stat_lbl)
+            steps_grid.addWidget(sc, idx // 2, idx % 2)
+
+        lay.addLayout(steps_grid)
+
+        sec2 = QLabel("WORKSPACE FOLDERS — WHAT YOU USE VS. SYSTEM FILES")
+        sec2.setObjectName("SectionLabel")
+        lay.addWidget(sec2)
+
+        folders_grid = QGridLayout()
+        folders_grid.setSpacing(12)
+
+        user_card = _make_card()
+        ul = QVBoxLayout(user_card)
+        ul.setContentsMargins(16, 14, 16, 14)
+        ul.setSpacing(10)
+        ut = QLabel("Folders You Use (Safe to Open)")
+        ut.setStyleSheet("font-size: 14px; font-weight: 700; color: #10B981;")
+        ul.addWidget(ut)
+
+        self.lbl_ov_user_folders = QLabel("")
+        self.lbl_ov_user_folders.setWordWrap(True)
+        self.lbl_ov_user_folders.setTextFormat(Qt.RichText)
+        ul.addWidget(self.lbl_ov_user_folders)
+
+        uf_grid = QGridLayout()
+        uf_grid.setSpacing(8)
+        b_add_art = QPushButton("Add Articles (PDFs)...")
+        b_add_art.setObjectName("PrimaryBtn")
+        b_add_art.clicked.connect(self.action_add_input_files)
+        b_o1 = QPushButton("Open Articles Folder")
+        b_o1.clicked.connect(lambda: _open_local_path(launcher.ARTICLES_DIR))
+        b_o2 = QPushButton("Open Prompts Folder")
+        b_o2.clicked.connect(lambda: _open_local_path(launcher.PROMPTS_DIR))
+        b_o3 = QPushButton("Open Results Folder")
+        b_o3.setObjectName("SuccessBtn")
+        b_o3.clicked.connect(lambda: _open_local_path(launcher.RESULTS_DIR))
+        uf_grid.addWidget(b_add_art, 0, 0)
+        uf_grid.addWidget(b_o1, 0, 1)
+        uf_grid.addWidget(b_o2, 1, 0)
+        uf_grid.addWidget(b_o3, 1, 1)
+        ul.addLayout(uf_grid)
+        folders_grid.addWidget(user_card, 0, 0)
+
+        sys_card = _make_card("WarnCard")
+        syl = QVBoxLayout(sys_card)
+        syl.setContentsMargins(16, 14, 16, 14)
+        syl.setSpacing(10)
+        syt = QLabel("System Folder — Do Not Edit Manually")
+        syt.setStyleSheet("font-size: 14px; font-weight: 700; color: #FBBF24;")
+        syl.addWidget(syt)
+        sys_desc = QLabel(
+            "<b><code>_internal/</code></b> is managed automatically by ALDET:<br><br>"
+            "• <code>_internal/bin/</code> — Internal OS startup scripts<br>"
+            "• <code>_internal/src/</code> — Core application code<br>"
+            "• <code>_internal/state/</code> — Resume checkpoints &amp; AI settings<br>"
+            "• <code>_internal/generated_scripts/</code> — Auto-built extractors<br>"
+            "• <code>_internal/logs/</code> — Developer diagnostic logs<br><br>"
+            "<span style='color:#94A3B8;'>You never need to edit files inside <code>_internal/</code>. "
+            "Your API key &amp; logs are protected with owner-only (0600) permissions.</span>"
+        )
+        sys_desc.setWordWrap(True)
+        sys_desc.setTextFormat(Qt.RichText)
+        syl.addWidget(sys_desc, 1)
+        b_logs = QPushButton("View Developer Error Logs")
+        b_logs.clicked.connect(self.open_developer_logs_tab)
+        syl.addWidget(b_logs)
+        folders_grid.addWidget(sys_card, 0, 1)
+
+        folders_grid.setColumnStretch(0, 3)
+        folders_grid.setColumnStretch(1, 2)
+        lay.addLayout(folders_grid)
+        lay.addStretch(1)
+        return _wrap_vertical_scroll(container)
+
+    def _set_badge(self, lbl: QLabel, ok: bool, text: str) -> None:
+        if ok:
+            lbl.setText(text)
+            lbl.setStyleSheet("background-color:#064E3B; color:#6EE7B7; padding:2px 8px; border-radius:4px; font-size:11px; font-weight:700;")
+        else:
+            lbl.setText(text)
+            lbl.setStyleSheet("background-color:#78350F; color:#FCD34D; padding:2px 8px; border-radius:4px; font-size:11px; font-weight:700;")
+
+    def refresh_overview(self) -> None:
+        launcher.ensure_workspace_dirs()
+        settings = launcher.load_settings()
+        reqs_ok, reqs = diagnostics.check_all_requirements(force_refresh=False, provider=settings["provider"])
+        missing_n = sum(1 for r in reqs if r["ok"] != "1")
+
+        pinfo = launcher.PROVIDERS.get(settings["provider"], launcher.PROVIDERS["gemini"])
+        is_local = settings["provider"] == "custom" and any(
+            h in (settings.get("base_url") or "").lower() for h in ("localhost", "127.0.0.1")
+        )
+        has_key = bool(launcher.get_saved_api_key(settings["provider"])) or is_local
+
+        arts = launcher._list_input_article_files(launcher.ARTICLES_DIR)
+        prms = launcher.find_existing_prompts()
+        ress = [
+            p for p in launcher.RESULTS_DIR.glob("*.xlsx")
+            if not p.name.startswith(".") and not p.name.startswith("~$") and not p.name.endswith(".tmp.xlsx")
+        ]
+
+        self._set_badge(self.ov_step_badges[0], reqs_ok, "READY" if reqs_ok else f"{missing_n} MISSING")
+        self.ov_step_details[0].setText(
+            f"All libraries for {pinfo['name']} verified." if reqs_ok else f"{missing_n} requirement(s) need installation."
+        )
+
+        self._set_badge(self.ov_step_badges[1], has_key, "READY" if has_key else "SETUP NEEDED")
+        fb_txt = f"{len(settings.get('fallback_models', []))} fallback(s)" if settings.get("fallback_models") else "No fallback"
+        self.ov_step_details[1].setText(f"{pinfo['name']} -> {settings['model']} ({fb_txt})")
+
+        self._set_badge(self.ov_step_badges[2], len(prms) > 0, f"{len(prms)} SAVED" if prms else "CREATE ONE")
+        self.ov_step_details[2].setText(f"{len(prms)} protocol(s) in Prompts/.")
+
+        self._set_badge(self.ov_step_badges[3], len(prms) > 0, "EDITOR READY")
+        self.ov_step_details[3].setText("Inspect quality score & refine prompt text.")
+
+        self._set_badge(self.ov_step_badges[4], len(arts) > 0, f"{len(arts)} ARTICLES" if arts else "ADD PDFS")
+        self.ov_step_details[4].setText(f"{len(arts)} input file(s) ready in Articles/.")
+
+        self._set_badge(self.ov_step_badges[5], len(ress) > 0, f"{len(ress)} WORKBOOKS" if ress else "PENDING")
+        self.ov_step_details[5].setText(f"{len(ress)} Excel workbook(s) in Results/.")
+
+        if not reqs_ok:
+            next_p, next_lbl = PAGE_REQUIREMENTS, "Go to Step 01 · Install Requirements"
+            next_desc = "Missing Python packages were detected. Click below to install them automatically."
+        elif not has_key:
+            next_p, next_lbl = PAGE_SETTINGS, "Go to Step 02 · Configure API Key"
+            next_desc = "Configure your AI Provider, Model, Fallback Chain, and API Key so ALDET can connect."
+        elif len(prms) == 0:
+            next_p, next_lbl = PAGE_DESIGNER, "Go to Step 03 · Create Prompt"
+            next_desc = "Design your 12-section data extraction protocol in the Prompt Designer."
+        else:
+            next_p, next_lbl = PAGE_EXTRACTION, "Go to Step 05 · Run Extraction"
+            next_desc = f"System ready: {len(arts)} article(s) in Articles/ and {len(prms)} prompt(s) in Prompts/."
+        self._ov_next_target_page = next_p
+        self.lbl_ov_next_desc.setText(next_desc)
+        self.btn_ov_next.setText(next_lbl)
+
+        self.lbl_ov_user_folders.setText(
+            f"<div style='margin-bottom:8px;'><b>1. <code>Articles/</code></b> ({len(arts)} file(s))<br>"
+            "<span style='color:#94A3B8;'>Place all PDFs and supplementary files (.docx, .xlsx, .csv, images) you want to extract here.</span></div>"
+            f"<div style='margin-bottom:8px;'><b>2. <code>Prompts/</code></b> ({len(prms)} protocol(s))<br>"
+            "<span style='color:#94A3B8;'>Stores your custom extraction protocols created in Step 03 or edited in Step 04.</span></div>"
+            f"<div><b>3. <code>Results/</code></b> ({len(ress)} workbook(s))<br>"
+            "<span style='color:#94A3B8;'>Collect your finished 6-sheet Excel (.xlsx) workbooks and UTF-8 (.csv) tables here.</span></div>"
+        )
+        self.lbl_sb_health.setText(
+            f"Release: {launcher.APP_VERSION_FULL}\n"
+            f"Environment: {'Ready' if reqs_ok else 'Needs Setup'}\n"
+            f"API Key: {'Saved' if has_key else 'Not Set'}\n"
+            f"Articles: {len(arts)} | Results: {len(ress)}"
+        )
+
+    def action_add_input_files(self) -> None:
+        try:
+            files, _ = QFileDialog.getOpenFileNames(
+                self,
+                "Select Articles & Supplementary Files for Articles/",
+                str(Path.home()),
+                "Supported Documents (*.pdf *.docx *.doc *.xlsx *.xls *.csv *.txt *.png *.jpg *.jpeg *.tif *.tiff);;All Files (*)",
+            )
+            if not files:
+                return
+            launcher.ensure_workspace_dirs()
+            copied = 0
+            for f in files:
+                src = Path(f)
+                if src.is_file():
+                    safe_name = Path(src.name).name
+                    dst = launcher.ARTICLES_DIR / safe_name
+                    if launcher._is_within_dir(dst, launcher.ARTICLES_DIR) and src.resolve() != dst.resolve():
+                        shutil.copy2(src, dst)
+                        copied += 1
+            self.refresh_overview()
+            QMessageBox.information(self, "Articles Added", f"Copied {copied} file(s) into Articles/.")
+        except Exception as e:
+            show_structured_error(self, "Add Input Articles", e, exc=e, open_logs_cb=self.open_developer_logs_tab)
+
+    # ==========================================================================
+    # PAGE 1: STEP 01 · PROVIDER-AWARE SYSTEM & REQUIREMENTS
+    # ==========================================================================
+
+    def _build_requirements_page(self) -> QWidget:
+        container = QWidget()
+        lay = QVBoxLayout(container)
+        lay.setContentsMargins(24, 18, 24, 18)
+        lay.setSpacing(12)
+
+        t = QLabel("Step 01 · System & Requirements Verification")
+        t.setObjectName("PageTitle")
+        s = QLabel("Checks only the packages needed for your active AI provider plus core Excel/PDF libraries.")
+        s.setObjectName("PageSubtitle")
+        s.setWordWrap(True)
+        lay.addWidget(t)
+        lay.addWidget(s)
+
+        banner_card = _make_card("AccentCard")
+        bl = QVBoxLayout(banner_card)
+        bl.setContentsMargins(16, 12, 16, 12)
+        bl.setSpacing(10)
+        self.lbl_req_summary = QLabel("")
+        self.lbl_req_summary.setWordWrap(True)
+        bl.addWidget(self.lbl_req_summary)
+
+        btn_row = QHBoxLayout()
+        btn_recheck = QPushButton("Re-check System")
+        btn_recheck.clicked.connect(lambda: self.refresh_requirements_page(force=True))
+        self.btn_install_reqs = QPushButton("Install / Update Required Packages")
+        self.btn_install_reqs.setObjectName("PrimaryBtn")
+        self.btn_install_reqs.clicked.connect(self.action_install_requirements)
+        btn_row.addWidget(btn_recheck)
+        btn_row.addWidget(self.btn_install_reqs)
+        btn_row.addStretch(1)
+        bl.addLayout(btn_row)
+        lay.addWidget(banner_card)
+
+        self.tbl_reqs = QTableWidget(0, 4)
+        self.tbl_reqs.setAlternatingRowColors(True)
+        self.tbl_reqs.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.tbl_reqs.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.tbl_reqs.setHorizontalHeaderLabels(["Component / Package", "Status", "Version", "Purpose"])
+        self.tbl_reqs.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeToContents)
+        self.tbl_reqs.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeToContents)
+        self.tbl_reqs.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeToContents)
+        self.tbl_reqs.horizontalHeader().setSectionResizeMode(3, QHeaderView.Stretch)
+        self.tbl_reqs.setMinimumHeight(210)
+        lay.addWidget(self.tbl_reqs, 2)
+
+        log_lbl = QLabel("Installer Output Console:")
+        log_lbl.setObjectName("Muted")
+        lay.addWidget(log_lbl)
+        self.req_console = QPlainTextEdit()
+        self.req_console.setReadOnly(True)
+        self.req_console.setFont(QFont("Monospace", 9))
+        self.req_console.setMinimumHeight(110)
+        self.req_console.setPlaceholderText("Click 'Install / Update Required Packages' above to install or update dependencies...")
+        lay.addWidget(self.req_console, 1)
+        return _wrap_vertical_scroll(container)
+
+    def refresh_requirements_page(self, force: bool = False, provider_override: Optional[str] = None) -> None:
+        if provider_override and provider_override in launcher.PROVIDERS:
+            prov = provider_override
+        elif hasattr(self, "cmb_prov") and self.cmb_prov.currentData() in launcher.PROVIDERS:
+            prov = str(self.cmb_prov.currentData())
+        else:
+            prov = launcher.load_settings().get("provider", "gemini")
+        pname = launcher.PROVIDERS.get(prov, {}).get("name", prov)
+        all_ok, items = diagnostics.check_all_requirements(force_refresh=force, provider=prov)
+
+        self.tbl_reqs.setRowCount(0)
+        for item in items:
+            r = self.tbl_reqs.rowCount()
+            self.tbl_reqs.insertRow(r)
+            it_name = QTableWidgetItem(item["name"])
+            it_stat = QTableWidgetItem(item["status"])
+            it_ver = QTableWidgetItem(item["version"])
+            it_purp = QTableWidgetItem(item["purpose"])
+            it_stat.setForeground(QColor("#10B981") if item["ok"] == "1" else QColor("#F87171"))
+            f_bold = it_stat.font()
+            f_bold.setBold(True)
+            it_stat.setFont(f_bold)
+            self.tbl_reqs.setItem(r, 0, it_name)
+            self.tbl_reqs.setItem(r, 1, it_stat)
+            self.tbl_reqs.setItem(r, 2, it_ver)
+            self.tbl_reqs.setItem(r, 3, it_purp)
+
+        if all_ok:
+            self.lbl_req_summary.setText(
+                f"<span style='color:#10B981;font-weight:700;'>ALL REQUIREMENTS VERIFIED ({pname})</span> — "
+                "Python runtime, required packages, and workspace folders are ready."
+            )
+        else:
+            self.lbl_req_summary.setText(
+                f"<span style='color:#F87171;font-weight:700;'>ACTION REQUIRED ({pname})</span> — "
+                "One or more required packages are missing. Click 'Install / Update Required Packages'."
+            )
+
+    def action_install_requirements(self) -> None:
+        if self.pip_proc and self.pip_proc.state() != QProcess.NotRunning:
+            return
+        self.req_console.clear()
+        prov = launcher.load_settings().get("provider", "gemini")
+        pkgs = [dist_name for dist_name, _, _ in diagnostics.get_packages_for_provider(prov)]
+        cmd_args = ["-m", "pip", "install", "--upgrade"] + pkgs
+
+        self.req_console.appendPlainText(f"Running: {sys.executable} {' '.join(cmd_args)}\n")
+        self.btn_install_reqs.setEnabled(False)
+
+        self.pip_proc = QProcess(self)
+        self.pip_proc.setWorkingDirectory(str(launcher.BASE_DIR))
+        self.pip_proc.setProcessChannelMode(QProcess.MergedChannels)
+        self.pip_proc.readyReadStandardOutput.connect(self._on_pip_output)
+        self.pip_proc.finished.connect(self._on_pip_finished)
+        self.pip_proc.start(sys.executable, cmd_args)
+
+    def _on_pip_output(self) -> None:
+        if not self.pip_proc:
+            return
+        txt = bytes(self.pip_proc.readAllStandardOutput()).decode("utf-8", errors="replace")
+        self.req_console.moveCursor(QTextCursor.End)
+        self.req_console.insertPlainText(txt)
+        self.req_console.moveCursor(QTextCursor.End)
+
+    def _on_pip_finished(self, exit_code: int, _status: Any) -> None:
+        self.btn_install_reqs.setEnabled(True)
+        self.refresh_requirements_page(force=True)
+        if exit_code == 0:
+            self.req_console.appendPlainText("\n[OK] All required packages installed successfully.")
+            QMessageBox.information(self, "Requirements Installed", "All required packages were installed and verified.")
+        else:
+            out_tail = self.req_console.toPlainText()[-600:]
+            show_structured_error(
+                self,
+                "Install Requirements (pip)",
+                f"pip exited with code {exit_code}: {out_tail}",
+                open_logs_cb=self.open_developer_logs_tab,
+            )
+
+    # ==========================================================================
+    # PAGE 2: STEP 02 · AI & API CONFIGURATION (RELIABLE MODEL DROPDOWN)
+    # ==========================================================================
+
+    def _build_settings_page(self) -> QWidget:
+        container = QWidget()
+        lay = QVBoxLayout(container)
+        lay.setContentsMargins(24, 18, 24, 18)
+        lay.setSpacing(12)
+
+        t = QLabel("Step 02 · AI Provider, Model, Fallback & API Key")
+        t.setObjectName("PageTitle")
+        s = QLabel("Configure your AI provider, primary model, automatic Free-Tier fallback chain, and local .env API key.")
+        s.setObjectName("PageSubtitle")
+        s.setWordWrap(True)
+        lay.addWidget(t)
+        lay.addWidget(s)
+
+        card = _make_card()
+        form = QFormLayout(card)
+        form.setContentsMargins(20, 18, 20, 18)
+        form.setSpacing(12)
+
+        self.cmb_prov = QComboBox()
+        for pk, pv in launcher.PROVIDERS.items():
+            self.cmb_prov.addItem(pv["name"], pk)
+        self.cmb_prov.currentIndexChanged.connect(self._on_provider_changed)
+
+        # Non-editable QComboBox guarantees clicking anywhere ALWAYS opens the dropdown on any OS!
+        self.cmb_model = QComboBox()
+        self.cmb_model.setEditable(False)
+        self.cmb_model.currentIndexChanged.connect(self._on_model_combo_changed)
+
+        self.inp_custom_model = QLineEdit()
+        self.inp_custom_model.setPlaceholderText("Type exact custom model ID (e.g., claude-sonnet-5-5)")
+        self.inp_custom_model.setVisible(False)
+
+        model_box = QVBoxLayout()
+        model_box.setSpacing(6)
+        model_box.addWidget(self.cmb_model)
+        model_box.addWidget(self.inp_custom_model)
+
+        self.inp_baseurl = QLineEdit()
+        self.inp_baseurl.setPlaceholderText("http://localhost:11434/v1")
+
+        fb_h = QHBoxLayout()
+        self.inp_fallbacks = QLineEdit()
+        self.inp_fallbacks.setPlaceholderText("Comma-separated backup model IDs (leave blank to disable)")
+        btn_auto_fb = QPushButton("Fill Auto Free-Tier Chain")
+        btn_auto_fb.clicked.connect(self.action_fill_free_fallback_chain)
+        fb_h.addWidget(self.inp_fallbacks, 1)
+        fb_h.addWidget(btn_auto_fb)
+
+        self.cmb_plan = QComboBox()
+        self.cmb_plan.currentIndexChanged.connect(self._on_plan_or_model_changed)
+
+        caps_h = QHBoxLayout()
+        self.spn_rpm = QSpinBox()
+        self.spn_rpm.setRange(1, 5000)
+        self.spn_tpm = QSpinBox()
+        self.spn_tpm.setRange(1000, 50000000)
+        self.spn_tpm.setSingleStep(10000)
+        self.spn_rpd = QSpinBox()
+        self.spn_rpd.setRange(1, 1000000)
+        caps_h.addWidget(QLabel("RPM:"))
+        caps_h.addWidget(self.spn_rpm)
+        caps_h.addWidget(QLabel("TPM:"))
+        caps_h.addWidget(self.spn_tpm)
+        caps_h.addWidget(QLabel("RPD:"))
+        caps_h.addWidget(self.spn_rpd)
+        caps_h.addStretch(1)
+
+        key_h = QHBoxLayout()
+        self.inp_apikey = QLineEdit()
+        self.inp_apikey.setEchoMode(QLineEdit.Password)
+        self.inp_apikey.setPlaceholderText("Paste your API key here...")
+        self.btn_toggle_key = QPushButton("Show")
+        self.btn_toggle_key.setCheckable(True)
+        self.btn_toggle_key.toggled.connect(self._on_toggle_apikey_visibility)
+        btn_get_k = QPushButton("Get API Key Online")
+        btn_get_k.clicked.connect(self.action_open_key_url)
+        key_h.addWidget(self.inp_apikey, 1)
+        key_h.addWidget(self.btn_toggle_key)
+        key_h.addWidget(btn_get_k)
+
+        self.lbl_key_status = QLabel("")
+        self.lbl_key_status.setWordWrap(True)
+
+        form.addRow("AI Provider:", self.cmb_prov)
+        form.addRow("Primary Model:", model_box)
+        form.addRow("Custom Base URL:", self.inp_baseurl)
+        form.addRow("Fallback Models:", fb_h)
+        form.addRow("API Plan Preset:", self.cmb_plan)
+        form.addRow("Rate Limits:", caps_h)
+        form.addRow("API Key (.env):", key_h)
+        form.addRow("", self.lbl_key_status)
+        lay.addWidget(card)
+
+        btns_h = QHBoxLayout()
+        btn_save_s = QPushButton("Save AI Settings")
+        btn_save_s.setObjectName("SuccessBtn")
+        btn_save_s.clicked.connect(self.action_save_settings)
+        self.btn_ping = QPushButton("Save & Test Live Connection")
+        self.btn_ping.setObjectName("PrimaryBtn")
+        self.btn_ping.clicked.connect(self.action_test_connection)
+        self.lbl_ping_res = QLabel("")
+        self.lbl_ping_res.setWordWrap(True)
+        btns_h.addWidget(btn_save_s)
+        btns_h.addWidget(self.btn_ping)
+        btns_h.addWidget(self.lbl_ping_res, 1)
+        lay.addLayout(btns_h)
+        lay.addStretch(1)
+        return _wrap_vertical_scroll(container)
+
+    def _on_toggle_apikey_visibility(self, checked: bool) -> None:
+        self.inp_apikey.setEchoMode(QLineEdit.Normal if checked else QLineEdit.Password)
+        self.btn_toggle_key.setText("Hide" if checked else "Show")
+        if checked and not self.inp_apikey.text().strip():
+            self.lbl_key_status.setText(
+                "<span style='color:#FBBF24;font-weight:700;'>API key field is empty — paste your key above and click Save.</span>"
+            )
+
+    def _current_model_id_clean(self) -> str:
+        data = self.cmb_model.currentData()
+        if data == "__custom__":
+            return self.inp_custom_model.text().strip()
+        return str(data or "").strip()
+
+    def _on_model_combo_changed(self) -> None:
+        is_custom = (self.cmb_model.currentData() == "__custom__")
+        self.inp_custom_model.setVisible(is_custom)
+        self._on_plan_or_model_changed()
+
+    def _on_provider_changed(self) -> None:
+        pkey = self.cmb_prov.currentData() or "gemini"
+        pinfo = launcher.PROVIDERS[pkey]
+        self.cmb_model.blockSignals(True)
+        self.cmb_model.clear()
+        for mid, desc in pinfo["models"]:
+            self.cmb_model.addItem(f"{mid}  —  {desc}", mid)
+        self.cmb_model.addItem("Custom model ID (type manually)...", "__custom__")
+        self.cmb_model.blockSignals(False)
+        self.inp_custom_model.setVisible(False)
+        self.inp_custom_model.clear()
+
+        self.inp_baseurl.setEnabled(pkey == "custom")
+        self.inp_baseurl.setText(pinfo.get("base_url", ""))
+
+        self.cmb_plan.blockSignals(True)
+        self.cmb_plan.clear()
+        for pl_k, pl_v in pinfo["plans"].items():
+            self.cmb_plan.addItem(pl_v["label"], pl_k)
+        self.cmb_plan.addItem("Custom rate limits", "custom")
+        self.cmb_plan.blockSignals(False)
+
+        saved_k = launcher.get_saved_api_key(pkey)
+        self.inp_apikey.setText(saved_k)
+        self.btn_toggle_key.setChecked(False)
+        self.inp_apikey.setEchoMode(QLineEdit.Password)
+        self.btn_toggle_key.setText("Show")
+
+        self._on_plan_or_model_changed()
+        self._refresh_key_badge(pkey)
+        self.refresh_requirements_page(force=True, provider_override=pkey)
+
+    def _refresh_key_badge(self, pkey: str) -> None:
+        pinfo = launcher.PROVIDERS[pkey]
+        has_k = bool(launcher.get_saved_api_key(pkey))
+        if has_k:
+            self.lbl_key_status.setText(
+                f"<span style='color:#10B981;font-weight:700;'>{pinfo['env_key']} is saved in .env (click 'Show' to view or paste a new key to replace it)</span>"
+            )
+        else:
+            self.lbl_key_status.setText(
+                f"<span style='color:#FBBF24;font-weight:700;'>No {pinfo['env_key']} saved in .env yet</span>"
+            )
+
+    def _on_plan_or_model_changed(self) -> None:
+        pkey = self.cmb_prov.currentData() or "gemini"
+        pl_k = self.cmb_plan.currentData()
+        if not pl_k or pl_k == "custom" or pl_k not in launcher.PROVIDERS[pkey]["plans"]:
+            return
+        rates_map = launcher.PROVIDERS[pkey]["plans"][pl_k]["rates"]
+        mid = self._current_model_id_clean()
+        preset = rates_map.get(mid, rates_map["_default"])
+        self.spn_rpm.setValue(preset["rpm"])
+        self.spn_tpm.setValue(preset["tpm"])
+        self.spn_rpd.setValue(preset["rpd"])
+
+    def load_settings_into_form(self) -> None:
+        s = launcher.load_settings()
+        prov = s["provider"] if s.get("provider") in launcher.PROVIDERS else "gemini"
+        pi = self.cmb_prov.findData(prov)
+        self.cmb_prov.blockSignals(True)
+        self.cmb_prov.setCurrentIndex(max(0, pi))
+        self.cmb_prov.blockSignals(False)
+        self._on_provider_changed()
+
+        mi = self.cmb_model.findData(s["model"])
+        if mi >= 0:
+            self.cmb_model.setCurrentIndex(mi)
+            self.inp_custom_model.setVisible(False)
+        else:
+            ci = self.cmb_model.findData("__custom__")
+            self.cmb_model.setCurrentIndex(max(0, ci))
+            self.inp_custom_model.setVisible(True)
+            self.inp_custom_model.setText(s["model"])
+
+        if s.get("base_url"):
+            self.inp_baseurl.setText(s["base_url"])
+        self.inp_fallbacks.setText(", ".join(s.get("fallback_models", [])))
+
+        pli = self.cmb_plan.findData(s.get("plan", "free"))
+        self.cmb_plan.setCurrentIndex(pli if pli >= 0 else self.cmb_plan.count() - 1)
+        self.spn_rpm.setValue(int(s.get("rpm", 6)))
+        self.spn_tpm.setValue(int(s.get("tpm", 180000)))
+        self.spn_rpd.setValue(int(s.get("rpd", 450)))
+
+    def action_fill_free_fallback_chain(self) -> None:
+        pkey = self.cmb_prov.currentData() or "gemini"
+        chain = launcher.PROVIDERS[pkey].get("free_fallback_chain", [])
+        primary = self._current_model_id_clean()
+        filtered = [m for m in chain if m != primary]
+        if not filtered:
+            filtered = [m for m, _ in launcher.PROVIDERS[pkey]["models"] if m != primary]
+        self.inp_fallbacks.setText(", ".join(filtered))
+
+    def action_open_key_url(self) -> None:
+        pkey = self.cmb_prov.currentData() or "gemini"
+        url = launcher.PROVIDERS[pkey].get("key_url", "")
+        if url.startswith("http"):
+            QDesktopServices.openUrl(QUrl(url))
+
+    def _gather_and_persist_settings(self) -> Optional[Dict[str, Any]]:
+        try:
+            pkey = self.cmb_prov.currentData() or "gemini"
+            mid = self._current_model_id_clean()
+            if not mid:
+                raise ValueError("Primary Model ID cannot be empty.")
+            burl = self.inp_baseurl.text().strip()
+            if pkey == "custom" and burl and not launcher._validate_http_url(burl):
+                raise ValueError("Custom Base URL must start with http:// or https://")
+            fbs = [x.strip() for x in self.inp_fallbacks.text().split(",") if x.strip() and x.strip() != mid]
+            pl_k = self.cmb_plan.currentData() or "custom"
+            settings = {
+                "provider": pkey,
+                "model": mid,
+                "fallback_models": fbs,
+                "base_url": burl if pkey == "custom" else launcher.PROVIDERS[pkey].get("base_url", ""),
+                "plan": pl_k,
+                "plan_label": self.cmb_plan.currentText(),
+                "rpm": self.spn_rpm.value(),
+                "tpm": self.spn_tpm.value(),
+                "rpd": self.spn_rpd.value(),
+            }
+            launcher.save_settings(settings)
+            entered_k = self.inp_apikey.text().strip()
+            if entered_k:
+                launcher.save_api_key_to_env(pkey, entered_k)
+            self._refresh_key_badge(pkey)
+            self._refresh_top_ai_badge()
+            self.refresh_requirements_page(force=True, provider_override=pkey)
+            self.refresh_overview()
+            return settings
+        except Exception as e:
+            show_structured_error(self, "Save AI Settings", e, exc=e, open_logs_cb=self.open_developer_logs_tab)
+            return None
+
+    def action_save_settings(self) -> None:
+        s = self._gather_and_persist_settings()
+        if s:
+            self.lbl_ping_res.setText("<span style='color:#10B981;font-weight:700;'>Settings saved successfully.</span>")
+
+    def action_test_connection(self) -> None:
+        s = self._gather_and_persist_settings()
+        if not s:
+            return
+        self.btn_ping.setEnabled(False)
+        self.lbl_ping_res.setText("<span style='color:#22D3EE;'>Testing live API connection...</span>")
+        self.ping_thread = ApiPingThread(s)
+        self.ping_thread.finished_ping.connect(self._on_ping_done)
+        self.ping_thread.start()
+
+    def _on_ping_done(self, ok: bool, msg: str, dt: float) -> None:
+        self.btn_ping.setEnabled(True)
+        self._refresh_top_ai_badge()
+        if ok:
+            self.lbl_ping_res.setText(f"<span style='color:#10B981;font-weight:700;'>Connection OK ({dt:.1f}s) — {msg}</span>")
+        else:
+            self.lbl_ping_res.setText("<span style='color:#F87171;font-weight:700;'>Connection test failed.</span>")
+            show_structured_error(self, "API Connection Test", msg, open_logs_cb=self.open_developer_logs_tab)
+
+    # ==========================================================================
+    # PAGE 3: STEP 03 · PROMPT DESIGNER (ZERO HORIZONTAL OVERFLOW)
+    # ==========================================================================
+
+    def _build_wizard_page(self) -> QWidget:
+        container = QWidget()
+        lay = QVBoxLayout(container)
+        lay.setContentsMargins(24, 16, 24, 16)
+        lay.setSpacing(10)
+
+        t = QLabel("Step 03 · Prompt Designer (Researcher Protocol Builder)")
+        t.setObjectName("PageTitle")
+        s = QLabel("Apply a discipline preset, customize methodological rigor & columns, and generate an evidence-grounded AI prompt.")
+        s.setObjectName("PageSubtitle")
+        s.setWordWrap(True)
+        lay.addWidget(t)
+        lay.addWidget(s)
+
+        bar_card = _make_card()
+        bar_grid = QGridLayout(bar_card)
+        bar_grid.setContentsMargins(12, 8, 12, 8)
+        bar_grid.setSpacing(8)
+        self.cmb_domain_preset = QComboBox()
+        for pk, pdata in prompt_builder.DOMAIN_PRESETS.items():
+            self.cmb_domain_preset.addItem(pdata["label"], pk)
+        btn_apply_preset = QPushButton("Apply Discipline Preset")
+        btn_apply_preset.setObjectName("PrimaryBtn")
+        btn_apply_preset.clicked.connect(self.action_apply_domain_preset)
+
+        self.cmb_load_prompt = QComboBox()
+        btn_load_p = QPushButton("Load Saved (.json)")
+        btn_load_p.clicked.connect(self.action_load_prompt_into_wizard)
+        btn_reset_p = QPushButton("Reset Blank")
+        btn_reset_p.clicked.connect(self.action_reset_wizard)
+
+        bar_grid.addWidget(QLabel("Template:"), 0, 0)
+        bar_grid.addWidget(self.cmb_domain_preset, 0, 1)
+        bar_grid.addWidget(btn_apply_preset, 0, 2)
+        bar_grid.addWidget(QLabel("Saved:"), 1, 0)
+        bar_grid.addWidget(self.cmb_load_prompt, 1, 1)
+        hb_s = QHBoxLayout()
+        hb_s.addWidget(btn_load_p)
+        hb_s.addWidget(btn_reset_p)
+        bar_grid.addLayout(hb_s, 1, 2)
+        bar_grid.setColumnStretch(1, 1)
+        lay.addWidget(bar_card)
+
+        self.wiz_progress = QProgressBar()
+        self.wiz_progress.setRange(1, 12)
+        self.wiz_progress.setValue(1)
+        lay.addWidget(self.wiz_progress)
+
+        # 2x6 Grid of step pills (never overflows horizontally even at 820px!)
+        pills_grid = QGridLayout()
+        pills_grid.setSpacing(4)
+        self.step_pills: List[QPushButton] = []
+        step_short = [
+            "1. Field", "2. Goal", "3. Include", "4. Exclude", "5. Granularity", "6. Focus",
+            "7. Columns", "8. Rigor", "9. Units & Terms", "10. Sources", "11. Calibration", "12. Save",
+        ]
+        for idx, slbl in enumerate(step_short):
+            b = QPushButton(slbl)
+            b.setObjectName("StepPill")
+            b.setCursor(Qt.PointingHandCursor)
+            b.clicked.connect(lambda checked=False, i=idx: self._goto_wizard_step(i))
+            pills_grid.addWidget(b, idx // 6, idx % 6)
+            self.step_pills.append(b)
+        lay.addLayout(pills_grid)
+
+        self.wiz_stack = QStackedWidget()
+        lay.addWidget(self.wiz_stack, 1)
+        self._populate_wizard_cards()
+
+        nav_h = QHBoxLayout()
+        self.btn_wiz_prev = QPushButton("Previous Question")
+        self.btn_wiz_prev.clicked.connect(lambda: self._goto_wizard_step(max(0, self.wizard_step - 1)))
+        self.btn_wiz_next = QPushButton("Next Question")
+        self.btn_wiz_next.setObjectName("PrimaryBtn")
+        self.btn_wiz_next.clicked.connect(lambda: self._goto_wizard_step(min(11, self.wizard_step + 1)))
+        btn_preview = QPushButton("Preview Prompt")
+        btn_preview.clicked.connect(self.action_preview_prompt)
+        btn_save_edit = QPushButton("Save & Open in Editor")
+        btn_save_edit.clicked.connect(lambda: self.action_save_wizard_prompt(open_in_editor=True))
+        btn_save = QPushButton("Save Protocol to Prompts/")
+        btn_save.setObjectName("SuccessBtn")
+        btn_save.clicked.connect(lambda: self.action_save_wizard_prompt(open_in_editor=False))
+
+        nav_h.addWidget(self.btn_wiz_prev)
+        nav_h.addWidget(self.btn_wiz_next)
+        nav_h.addStretch(1)
+        nav_h.addWidget(btn_preview)
+        nav_h.addWidget(btn_save_edit)
+        nav_h.addWidget(btn_save)
+        lay.addLayout(nav_h)
+
+        self._load_cfg_into_wizard_widgets()
+        self._goto_wizard_step(0)
+        return _wrap_vertical_scroll(container)
+
+    def _make_step_card(self, step_num: int, title: str, desc: str, examples: List[str]) -> Tuple[QWidget, QVBoxLayout]:
+        outer = QWidget()
+        ol = QVBoxLayout(outer)
+        ol.setContentsMargins(0, 4, 0, 4)
+        card = _make_card()
+        cl = QVBoxLayout(card)
+        cl.setContentsMargins(20, 16, 20, 16)
+        cl.setSpacing(10)
+
+        hdr = QLabel(f"Question {step_num} of 12  ·  {title}")
+        hdr.setStyleSheet("font-size: 16px; font-weight: 700; color: #22D3EE;")
+        hdr.setWordWrap(True)
+        d_lbl = QLabel(desc)
+        d_lbl.setWordWrap(True)
+        cl.addWidget(hdr)
+        cl.addWidget(d_lbl)
+
+        if examples:
+            ex_html = "<b>Examples across disciplines:</b><ul>" + "".join(f"<li>{e}</li>" for e in examples) + "</ul>"
+            ex_lbl = QLabel(ex_html)
+            ex_lbl.setObjectName("Muted")
+            ex_lbl.setWordWrap(True)
+            cl.addWidget(ex_lbl)
+
+        ol.addWidget(card, 1)
+        return outer, cl
+
+    def _populate_wizard_cards(self) -> None:
+        w1, l1 = self._make_step_card(
+            1, "Research Field & Specific Topic",
+            "Tell the AI what academic field you work in and the exact subject of your systematic review or synthesis.",
+            [
+                "Clinical Psychology — CBT interventions for adolescent anxiety",
+                "History — 19th-century labor movements in Latin America",
+                "Materials Science — Lignin-stabilized Pickering emulsions",
+            ],
+        )
+        self.inp_field = QLineEdit()
+        self.inp_domain = QLineEdit()
+        f1 = QFormLayout()
+        f1.setSpacing(10)
+        f1.addRow("Academic Field:", self.inp_field)
+        f1.addRow("Specific Research Topic:", self.inp_domain)
+        l1.addLayout(f1)
+        l1.addStretch(1)
+        self.wiz_stack.addWidget(w1)
+
+        w2, l2 = self._make_step_card(
+            2, "Main Research Goal",
+            "State what analytical question or comparison your extracted Excel table must answer.",
+            [
+                "Compare treatment effectiveness, dosage, and dropout rates across randomized trials.",
+                "Compare droplet size, stability, and synthesis conditions across experimental formulations.",
+            ],
+        )
+        self.inp_goal = QPlainTextEdit()
+        self.inp_goal.setMaximumHeight(110)
+        l2.addWidget(QLabel("Research Goal:"))
+        l2.addWidget(self.inp_goal)
+        l2.addStretch(1)
+        self.wiz_stack.addWidget(w2)
+
+        w3, l3 = self._make_step_card(
+            3, "Inclusion Criteria (Which Articles to INCLUDE)",
+            "Define objective eligibility rules (PICOS / study design / empirical scope) required to enter Database.",
+            [
+                "Original clinical studies reporting quantitative patient outcomes published after 2015.",
+                "Primary experimental studies reporting at least one measurable formulation and characterization metric.",
+            ],
+        )
+        self.inp_inc = QPlainTextEdit()
+        self.inp_inc.setMaximumHeight(120)
+        l3.addWidget(QLabel("Inclusion Criteria:"))
+        l3.addWidget(self.inp_inc)
+        l3.addStretch(1)
+        self.wiz_stack.addWidget(w3)
+
+        w4, l4 = self._make_step_card(
+            4, "Exclusion Criteria (Which Articles to SKIP)",
+            "Define studies to exclude (logged transparently in Screening, zero rows added to Database).",
+            [
+                "Narrative/systematic reviews without original primary data, editorials, patents, or abstracts.",
+                "Purely theoretical/simulation studies without empirical or archival verification.",
+            ],
+        )
+        self.inp_exc = QPlainTextEdit()
+        self.inp_exc.setMaximumHeight(120)
+        l4.addWidget(QLabel("Exclusion Criteria:"))
+        l4.addWidget(self.inp_exc)
+        l4.addStretch(1)
+        self.wiz_stack.addWidget(w4)
+
+        w5, l5 = self._make_step_card(
+            5, "Row Granularity & Multi-Arm Splitting Policy",
+            "Specify what ONE ROW represents and how the AI should split studies that test multiple arms, dosages, or conditions.",
+            [
+                "One treatment arm or patient cohort  (Prefix: ARM -> ARM-001, ARM-002)",
+                "One tested formulation or experimental run  (Prefix: EXP -> EXP-001, EXP-002)",
+            ],
+        )
+        self.inp_unit = QLineEdit()
+        self.inp_prefix = QLineEdit()
+        self.inp_prefix.setMaximumWidth(160)
+        self.cmb_arm_split = QComboBox()
+        self.cmb_arm_split.addItem("Disaggregate ALL subgroups, dosages & conditions (Recommended)", "disaggregate_all")
+        self.cmb_arm_split.addItem("Extract primary target arms + control/baseline only", "primary_and_control")
+        self.cmb_arm_split.addItem("Aggregate into one study-level summary row per article", "study_level_summary")
+        f5 = QFormLayout()
+        f5.setSpacing(10)
+        f5.addRow("Each Row Represents:", self.inp_unit)
+        f5.addRow("Row ID Prefix (3–4 letters):", self.inp_prefix)
+        f5.addRow("Multi-Arm Policy:", self.cmb_arm_split)
+        l5.addLayout(f5)
+        l5.addStretch(1)
+        self.wiz_stack.addWidget(w5)
+
+        w6, l6 = self._make_step_card(
+            6, "Data Modality & Statistical Dispersion Policy",
+            "Choose your primary data focus and how statistical spread (SD, SE, 95% CI, IQR) should be structured.",
+            [],
+        )
+        self.cmb_focus = QComboBox()
+        self.cmb_focus.addItems([
+            "Mixed (both quantitative and qualitative)",
+            "Quantitative",
+            "Qualitative",
+        ])
+        self.cmb_dispersion = QComboBox()
+        self.cmb_dispersion.addItem("Separate point estimate + typed Dispersion (SD / SE / 95% CI / IQR)", "explicit_typed")
+        self.cmb_dispersion.addItem("Pure point estimate in Database; log spread in Evidence & Notes", "point_only")
+        f6 = QFormLayout()
+        f6.setSpacing(10)
+        f6.addRow("Primary Data Focus:", self.cmb_focus)
+        f6.addRow("Dispersion Handling:", self.cmb_dispersion)
+        l6.addLayout(f6)
+        l6.addStretch(1)
+        self.wiz_stack.addWidget(w6)
+
+        w7, l7 = self._make_step_card(
+            7, "Database Variables (Columns & Extraction Instructions)",
+            "Bibliographic & provenance columns (Title, Authors, Year, DOI, Summary, Source_File, Extraction_Model) are included automatically. Put target units in parentheses on numeric variables, e.g., 'Droplet_Size (um)'.",
+            [],
+        )
+        self.tbl_cols = QTableWidget(0, 2)
+        self.tbl_cols.setAlternatingRowColors(True)
+        self.tbl_cols.setHorizontalHeaderLabels(["Column Name(s) ('; ' to group)", "Exact Extraction Instruction / Edge-Case Rule"])
+        self.tbl_cols.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeToContents)
+        self.tbl_cols.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
+        self.tbl_cols.setSelectionBehavior(QAbstractItemView.SelectRows)
+        col_btns = QHBoxLayout()
+        b_add_c = QPushButton("Add Column")
+        b_add_c.setObjectName("PrimaryBtn")
+        b_add_c.clicked.connect(lambda: self._add_col_row("", "Extract strictly as reported in the article or supplement; write NaN if unavailable."))
+        b_rem_c = QPushButton("Remove Selected")
+        b_rem_c.clicked.connect(self._remove_selected_col_rows)
+        b_starter_c = QPushButton("Load Starter Columns")
+        b_starter_c.clicked.connect(self._load_starter_cols)
+        b_clear_c = QPushButton("Clear All")
+        b_clear_c.clicked.connect(lambda: self.tbl_cols.setRowCount(0))
+        col_btns.addWidget(b_add_c)
+        col_btns.addWidget(b_rem_c)
+        col_btns.addWidget(b_starter_c)
+        col_btns.addWidget(b_clear_c)
+        col_btns.addStretch(1)
+        l7.addLayout(col_btns)
+        l7.addWidget(self.tbl_cols, 1)
+        self.wiz_stack.addWidget(w7)
+
+        w8, l8 = self._make_step_card(
+            8, "Extraction Rigor (Inference Policy) & Dynamic Columns",
+            "Control whether the AI must extract strictly literal printed values only or may perform deterministic calculations.",
+            [],
+        )
+        self.cmb_rigor = QComboBox()
+        self.cmb_rigor.addItem("Strict Literal Only — Zero inference (Recommended)", "strict_literal")
+        self.cmb_rigor.addItem("Allow Exact Deterministic Math (formula logged in Evidence)", "deterministic_math")
+        self.cmb_rigor.addItem("Anchored Qualitative Synthesis (anchored to verbatim quotes)", "qualitative_synthesis")
+        self.chk_autocol = QCheckBox("Allow AI to create new columns automatically if extra crucial variables appear")
+        f8 = QFormLayout()
+        f8.setSpacing(12)
+        f8.addRow("Inference & Rigor Level:", self.cmb_rigor)
+        l8.addLayout(f8)
+        l8.addWidget(self.chk_autocol)
+        l8.addStretch(1)
+        self.wiz_stack.addWidget(w8)
+
+        w9, l9 = self._make_step_card(
+            9, "Unit Standardization & Terminology Normalization",
+            "Control how units/scales and synonymous author terms are standardized across different papers.",
+            [],
+        )
+        self.chk_units = QCheckBox("Convert compatible units automatically when exact (e.g., hours -> days, nm -> um)")
+        self.cmb_vocab = QComboBox()
+        self.cmb_vocab.addItem("Standardize synonymous terms in Database (keep original in Dictionary)", "controlled_synonyms")
+        self.cmb_vocab.addItem("Preserve exact verbatim terminology used by each study's authors", "verbatim_terms")
+        l9.addWidget(self.chk_units)
+        f9 = QFormLayout()
+        f9.addRow("Terminology Policy:", self.cmb_vocab)
+        l9.addLayout(f9)
+        l9.addStretch(1)
+        self.wiz_stack.addWidget(w9)
+
+        w10, l10 = self._make_step_card(
+            10, "Figures, Supplements & Internal Discrepancy Handling",
+            "Configure how the AI prioritizes supplementary tables, visual figures/charts, and internal contradictions.",
+            [],
+        )
+        self.chk_figs = QCheckBox("Extract explicit numbers/labels printed on figures, diagrams, or maps")
+        self.chk_charts = QCheckBox("Estimate/digitize values from plotted bar or line graphs (flagged DIGITIZED)")
+        self.cmb_supp = QComboBox()
+        self.cmb_supp.addItem("Cross-check Main Text + Supplements (prefer exact tables over prose)", "cross_check_prefer_tables")
+        self.cmb_supp.addItem("Main article primary; consult supplements only to fill missing values", "main_primary_supp_fill")
+        self.cmb_conflict = QComboBox()
+        self.cmb_conflict.addItem("Flag contradictions as CONFLICT and quote both sources in Evidence", "flag_never_guess")
+        self.cmb_conflict.addItem("Prioritize formal Results tables over rounded Abstract/Discussion", "prefer_results_table")
+        l10.addWidget(self.chk_figs)
+        l10.addWidget(self.chk_charts)
+        f10 = QFormLayout()
+        f10.setSpacing(10)
+        f10.addRow("Supplements Priority:", self.cmb_supp)
+        f10.addRow("Conflict Handling:", self.cmb_conflict)
+        l10.addLayout(f10)
+        l10.addStretch(1)
+        self.wiz_stack.addWidget(w10)
+
+        w11, l11 = self._make_step_card(
+            11, "Domain Pitfalls & Optional Calibration Example (Few-Shot Boost)",
+            "List domain traps to avoid (one per line) and optionally give 1 concrete example of an ideal extraction.",
+            [],
+        )
+        l11.addWidget(QLabel("Domain-Specific Pitfalls to Avoid (one rule per line):"))
+        self.inp_pitfalls = QPlainTextEdit()
+        self.inp_pitfalls.setMaximumHeight(110)
+        l11.addWidget(self.inp_pitfalls)
+        l11.addWidget(QLabel("Optional Gold-Standard Calibration Example:"))
+        self.inp_fewshot = QPlainTextEdit()
+        self.inp_fewshot.setPlaceholderText(
+            "Example: If Table 2 reports 'Formulation L1 (2 wt% lignin, pH 7): droplet diameter 1.4 ± 0.2 um', "
+            "extract Lignin_Conc_wt_pct = 2, pH = 7, Droplet_Size_um = 1.4, Result_Dispersion = 0.2, Dispersion_Type = 'SD'."
+        )
+        l11.addWidget(self.inp_fewshot, 1)
+        self.wiz_stack.addWidget(w11)
+
+        w12, l12 = self._make_step_card(
+            12, "Human Audit Sample (%) & Output Filenames",
+            "Choose what percentage of rows ALDET should sample into the 'Audit' tab after extraction (recommended: 10–20%) and name your output files.",
+            [],
+        )
+        self.spn_audit = QSpinBox()
+        self.spn_audit.setRange(1, 100)
+        self.spn_audit.setSuffix(" %")
+        self.inp_xlsx_name = QLineEdit()
+        self.inp_docx_name = QLineEdit()
+        f12 = QFormLayout()
+        f12.setSpacing(12)
+        f12.addRow("Human Audit Percentage:", self.spn_audit)
+        f12.addRow("Excel Filename (in Results/):", self.inp_xlsx_name)
+        f12.addRow("Prompt Filename (in Prompts/):", self.inp_docx_name)
+        l12.addLayout(f12)
+        l12.addStretch(1)
+        self.wiz_stack.addWidget(w12)
+
+    def action_apply_domain_preset(self) -> None:
+        pkey = self.cmb_domain_preset.currentData() or "universal"
+        preset = prompt_builder.DOMAIN_PRESETS.get(pkey, prompt_builder.DOMAIN_PRESETS["universal"])
+        self.inp_unit.setText(preset["unit_of_observation"])
+        self.inp_prefix.setText(preset["record_id_prefix"])
+        fi = self.cmb_focus.findText(preset["data_focus"])
+        if fi >= 0:
+            self.cmb_focus.setCurrentIndex(fi)
+        cols = preset["columns"] if preset["columns"] else prompt_builder.get_default_config()["custom_columns"]
+        self.tbl_cols.setRowCount(0)
+        for cn, cd in cols:
+            self._add_col_row(cn, cd)
+        self.inp_pitfalls.setPlainText("\n".join(preset["pitfalls"]))
+        QMessageBox.information(
+            self,
+            "Preset Applied",
+            f"Applied '{preset['label']}' row granularity, columns, and domain pitfalls.",
+        )
+
+    def _add_col_row(self, name: str, desc: str) -> None:
+        r = self.tbl_cols.rowCount()
+        self.tbl_cols.insertRow(r)
+        self.tbl_cols.setItem(r, 0, QTableWidgetItem(name))
+        self.tbl_cols.setItem(r, 1, QTableWidgetItem(desc))
+
+    def _remove_selected_col_rows(self) -> None:
+        rows = sorted({idx.row() for idx in self.tbl_cols.selectedIndexes()}, reverse=True)
+        for r in rows:
+            self.tbl_cols.removeRow(r)
+
+    def _load_starter_cols(self) -> None:
+        self.tbl_cols.setRowCount(0)
+        for cname, cdesc in prompt_builder.get_default_config()["custom_columns"]:
+            self._add_col_row(cname, cdesc)
+
+    def _goto_wizard_step(self, idx: int) -> None:
+        self.wizard_step = idx
+        self.wiz_stack.setCurrentIndex(idx)
+        self.wiz_progress.setValue(idx + 1)
+        self.wiz_progress.setFormat(f"Question {idx + 1} of 12  ({int(round((idx + 1) / 12 * 100))}%)")
+        self.btn_wiz_prev.setEnabled(idx > 0)
+        self.btn_wiz_next.setEnabled(idx < 11)
+        if idx == 11 and self.inp_xlsx_name.text().strip() in ("", "Extracted_Research_Database.xlsx"):
+            slug = re.sub(r"[^a-z0-9]+", "_", self.inp_domain.text().lower()).strip("_")[:35] or "research"
+            self.inp_xlsx_name.setText(f"Database_{slug}.xlsx")
+        for i, b in enumerate(self.step_pills):
+            b.setProperty("active", "true" if i == idx else "false")
+            b.style().unpolish(b)
+            b.style().polish(b)
+
+    def refresh_wizard_prompt_selector(self) -> None:
+        self.cmb_load_prompt.clear()
+        editable = [
+            (p, p.with_suffix(".config.json"), ed)
+            for p, _, ed in launcher.find_existing_prompts()
+            if p.with_suffix(".config.json").exists()
+        ]
+        for p, cfg_p, ed in editable:
+            self.cmb_load_prompt.addItem(f"{p.name}  ({ed})", str(cfg_p))
+
+    def _set_combo_by_data(self, cmb: QComboBox, val: str) -> None:
+        idx = cmb.findData(val)
+        if idx >= 0:
+            cmb.setCurrentIndex(idx)
+
+    def _load_cfg_into_wizard_widgets(self) -> None:
+        cfg = self.wizard_cfg
+        self.inp_field.setText(cfg.get("research_field", ""))
+        self.inp_domain.setText(cfg.get("research_domain", ""))
+        self.inp_goal.setPlainText(cfg.get("research_goal", ""))
+        self.inp_inc.setPlainText(cfg.get("inclusion_criteria", ""))
+        self.inp_exc.setPlainText(cfg.get("exclusion_criteria", ""))
+        self.inp_unit.setText(cfg.get("unit_of_observation", ""))
+        self.inp_prefix.setText(cfg.get("record_id_prefix", "REC"))
+        self._set_combo_by_data(self.cmb_arm_split, cfg.get("arm_splitting_policy", "disaggregate_all"))
+
+        focus = cfg.get("data_focus", "Mixed (both quantitative and qualitative)")
+        fi = self.cmb_focus.findText(focus)
+        self.cmb_focus.setCurrentIndex(max(0, fi))
+        self._set_combo_by_data(self.cmb_dispersion, cfg.get("dispersion_handling", "explicit_typed"))
+
+        self.tbl_cols.setRowCount(0)
+        for cname, cdesc in prompt_builder._get_all_user_columns(cfg):
+            self._add_col_row(cname, cdesc)
+
+        self._set_combo_by_data(self.cmb_rigor, cfg.get("extraction_rigor", "strict_literal"))
+        self.chk_autocol.setChecked(bool(cfg.get("auto_create_new_columns", True)))
+        self.chk_units.setChecked(bool(cfg.get("auto_convert_units", True)))
+        self._set_combo_by_data(self.cmb_vocab, cfg.get("vocabulary_normalization", "controlled_synonyms"))
+        self.chk_figs.setChecked(bool(cfg.get("extract_from_figures", True)))
+        self.chk_charts.setChecked(bool(cfg.get("extract_from_charts", False)))
+        self._set_combo_by_data(self.cmb_supp, cfg.get("supplement_priority", "cross_check_prefer_tables"))
+        self._set_combo_by_data(self.cmb_conflict, cfg.get("conflict_resolution", "flag_never_guess"))
+
+        self.inp_pitfalls.setPlainText("\n".join(cfg.get("custom_pitfalls", [])))
+        self.inp_fewshot.setPlainText(cfg.get("few_shot_example", ""))
+        self.spn_audit.setValue(int(cfg.get("audit_sample_percent", 20)))
+        self.inp_xlsx_name.setText(cfg.get("excel_filename", "Extracted_Research_Database.xlsx"))
+        self.inp_docx_name.setText(self.wizard_filename)
+
+    def _collect_cfg_from_wizard_widgets(self) -> Tuple[Dict[str, Any], str]:
+        cfg = prompt_builder.get_default_config()
+        cfg["research_field"] = self.inp_field.text().strip() or cfg["research_field"]
+        cfg["research_domain"] = self.inp_domain.text().strip() or cfg["research_domain"]
+        cfg["project_title"] = f"Data Extraction Protocol: {cfg['research_domain']}"
+        cfg["research_goal"] = self.inp_goal.toPlainText().strip() or cfg["research_goal"]
+        cfg["inclusion_criteria"] = self.inp_inc.toPlainText().strip() or cfg["inclusion_criteria"]
+        cfg["exclusion_criteria"] = self.inp_exc.toPlainText().strip() or cfg["exclusion_criteria"]
+        cfg["unit_of_observation"] = self.inp_unit.text().strip() or cfg["unit_of_observation"]
+        rp = re.sub(r"[^A-Za-z0-9]", "", self.inp_prefix.text()).upper() or "REC"
+        cfg["record_id_prefix"] = rp
+        cfg["arm_splitting_policy"] = self.cmb_arm_split.currentData() or "disaggregate_all"
+        cfg["data_focus"] = self.cmb_focus.currentText()
+        cfg["dispersion_handling"] = self.cmb_dispersion.currentData() or "explicit_typed"
+
+        cols: List[Tuple[str, str]] = []
+        for r in range(self.tbl_cols.rowCount()):
+            n_it = self.tbl_cols.item(r, 0)
+            d_it = self.tbl_cols.item(r, 1)
+            cn = (n_it.text() if n_it else "").strip()
+            cd = (d_it.text() if d_it else "").strip() or "Extract strictly as reported; write NaN if unavailable."
+            if cn:
+                cols.append((cn, cd))
+        cfg["custom_columns"] = cols if cols else prompt_builder.get_default_config()["custom_columns"]
+        cfg["extraction_rigor"] = self.cmb_rigor.currentData() or "strict_literal"
+        cfg["auto_create_new_columns"] = self.chk_autocol.isChecked()
+        cfg["auto_convert_units"] = self.chk_units.isChecked()
+        cfg["vocabulary_normalization"] = self.cmb_vocab.currentData() or "controlled_synonyms"
+        cfg["extract_from_figures"] = self.chk_figs.isChecked()
+        cfg["extract_from_charts"] = self.chk_charts.isChecked()
+        cfg["supplement_priority"] = self.cmb_supp.currentData() or "cross_check_prefer_tables"
+        cfg["conflict_resolution"] = self.cmb_conflict.currentData() or "flag_never_guess"
+        cfg["custom_pitfalls"] = [ln.strip() for ln in self.inp_pitfalls.toPlainText().splitlines() if ln.strip()]
+        cfg["few_shot_example"] = self.inp_fewshot.toPlainText().strip()
+        cfg["audit_sample_percent"] = self.spn_audit.value()
+        cfg["excel_filename"] = prompt_builder._sanitize_filename(
+            self.inp_xlsx_name.text(), ".xlsx", "Extracted_Research_Database.xlsx"
+        )
+        safe_docx = prompt_builder._sanitize_filename(
+            self.inp_docx_name.text(), ".docx", "prompt_data_extraction_custom.docx"
+        )
+        return cfg, safe_docx
+
+    def action_load_prompt_into_wizard(self) -> None:
+        try:
+            cfg_path_str = self.cmb_load_prompt.currentData()
+            if not cfg_path_str:
+                QMessageBox.information(self, "No Editable Prompt", "No saved .config.json prompt found in Prompts/ yet.")
+                return
+            cfg_p = Path(cfg_path_str)
+            if not cfg_p.exists():
+                return
+            cfg = prompt_builder.get_default_config()
+            cfg.update(json.loads(cfg_p.read_text(encoding="utf-8")))
+            self.wizard_cfg = cfg
+            self.wizard_filename = cfg_p.with_suffix(".docx").name
+            self._load_cfg_into_wizard_widgets()
+            self._goto_wizard_step(0)
+            QMessageBox.information(self, "Protocol Loaded", f"Loaded '{self.wizard_filename}' into the Designer.")
+        except Exception as e:
+            show_structured_error(self, "Load Existing Prompt", e, exc=e, open_logs_cb=self.open_developer_logs_tab)
+
+    def action_reset_wizard(self) -> None:
+        self.wizard_cfg = prompt_builder.get_default_config()
+        self.wizard_filename = "prompt_data_extraction_custom.docx"
+        self._load_cfg_into_wizard_widgets()
+        self._goto_wizard_step(0)
+
+    def action_preview_prompt(self) -> None:
+        try:
+            cfg, fname = self._collect_cfg_from_wizard_widgets()
+            text = prompt_builder.render_plain_text(prompt_builder.build_prompt_blocks(cfg))
+            dlg = QDialog(self)
+            dlg.setWindowTitle(f"Full Prompt Preview — {fname}")
+            dlg.resize(820, 620)
+            dl = QVBoxLayout(dlg)
+            viewer = QPlainTextEdit(text)
+            viewer.setReadOnly(True)
+            viewer.setFont(QFont("Monospace", 10))
+            btn_c = QPushButton("Close Preview")
+            btn_c.clicked.connect(dlg.accept)
+            dl.addWidget(viewer, 1)
+            dl.addWidget(btn_c)
+            dlg.exec()
+        except Exception as e:
+            show_structured_error(self, "Preview Prompt", e, exc=e, open_logs_cb=self.open_developer_logs_tab)
+
+    def action_save_wizard_prompt(self, open_in_editor: bool = False) -> None:
+        try:
+            cfg, fname = self._collect_cfg_from_wizard_widgets()
+            launcher.ensure_workspace_dirs()
+            out_docx = launcher.PROMPTS_DIR / fname
+            if not launcher._is_within_dir(out_docx, launcher.PROMPTS_DIR):
+                raise ValueError("Invalid target prompt filename.")
+            saved_docx, saved_txt, _ = prompt_builder.save_prompt_artifacts(cfg, out_docx)
+            settings = launcher.load_settings()
+            script_path = launcher.GENERATED_SCRIPTS_DIR / f"extract_{saved_docx.stem}.py"
+            if not launcher.generate_script_from_prompt(saved_docx, script_path, settings):
+                raise RuntimeError(f"Failed to compile extraction script from '{saved_docx.name}'.")
+            self.refresh_wizard_prompt_selector()
+            if open_in_editor:
+                self.editor_current_docx = saved_docx
+                self.switch_page(PAGE_EDITOR)
+                return
+            ans = QMessageBox.question(
+                self,
+                "Protocol Saved",
+                f"Saved protocol to Prompts/{saved_docx.name} (and {saved_txt.name}).\n\n"
+                "Continue to Step 05 (Run Extraction) now?",
+                QMessageBox.Yes | QMessageBox.No,
+            )
+            if ans == QMessageBox.Yes:
+                self.switch_page(PAGE_EXTRACTION)
+        except Exception as e:
+            show_structured_error(self, "Save Protocol", e, exc=e, open_logs_cb=self.open_developer_logs_tab)
+
+    # ==========================================================================
+    # PAGE 4: STEP 04 · PROMPT TEXT EDITOR & QUALITY COACH (NO SNIPPET BUTTONS)
+    # ==========================================================================
+
+    def _build_editor_page(self) -> QWidget:
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        lay.setContentsMargins(24, 16, 24, 16)
+        lay.setSpacing(10)
+
+        t = QLabel("Step 04 · Prompt Text Editor & Quality Diagnostics")
+        t.setObjectName("PageTitle")
+        s = QLabel("Directly inspect and edit any prompt in Prompts/, and review real-time recommendations to improve extraction accuracy.")
+        s.setObjectName("PageSubtitle")
+        s.setWordWrap(True)
+        lay.addWidget(t)
+        lay.addWidget(s)
+
+        tbar = _make_card()
+        tl = QGridLayout(tbar)
+        tl.setContentsMargins(12, 8, 12, 8)
+        tl.setSpacing(8)
+        self.cmb_editor_file = QComboBox()
+        self.cmb_editor_file.currentIndexChanged.connect(self.action_editor_load_selected)
+
+        self.cmb_editor_sec = QComboBox()
+        self.cmb_editor_sec.addItem("Jump to Section...", "")
+        self.cmb_editor_sec.currentIndexChanged.connect(self._editor_jump_to_section)
+
+        btn_save_ed = QPushButton("Save Changes (.docx + .txt)")
+        btn_save_ed.setObjectName("SuccessBtn")
+        btn_save_ed.clicked.connect(self.action_editor_save)
+
+        btn_save_as = QPushButton("Save As Copy...")
+        btn_save_as.clicked.connect(self.action_editor_save_as)
+
+        btn_open_ext = QPushButton("Open in External Editor (.docx)")
+        btn_open_ext.setObjectName("PrimaryBtn")
+        btn_open_ext.setToolTip("Open this prompt in LibreOffice Writer, Microsoft Word, or your OS default .docx editor")
+        btn_open_ext.clicked.connect(self.action_editor_open_external)
+
+        btn_reload_ext = QPushButton("Reload from Disk")
+        btn_reload_ext.setToolTip("Reload the .docx file after editing it in an external application")
+        btn_reload_ext.clicked.connect(self.action_editor_reload_from_disk)
+
+        tl.addWidget(QLabel("Prompt File:"), 0, 0)
+        tl.addWidget(self.cmb_editor_file, 0, 1)
+        tl.addWidget(self.cmb_editor_sec, 0, 2)
+        hb_ed = QHBoxLayout()
+        hb_ed.setSpacing(6)
+        hb_ed.addWidget(btn_save_ed)
+        hb_ed.addWidget(btn_save_as)
+        hb_ed.addWidget(btn_open_ext)
+        hb_ed.addWidget(btn_reload_ext)
+        tl.addLayout(hb_ed, 1, 0, 1, 3)
+        tl.setColumnStretch(1, 2)
+        tl.setColumnStretch(2, 1)
+        lay.addWidget(tbar)
+
+        fbar = QHBoxLayout()
+        self.inp_find = QLineEdit()
+        self.inp_find.setPlaceholderText("Find text in prompt...")
+        btn_find = QPushButton("Find Next")
+        btn_find.clicked.connect(self._editor_find_next)
+        self.inp_replace = QLineEdit()
+        self.inp_replace.setPlaceholderText("Replace with...")
+        btn_rep = QPushButton("Replace All")
+        btn_rep.clicked.connect(self._editor_replace_all)
+        self.lbl_editor_stats = QLabel("0 chars  ·  ~0 tokens")
+        self.lbl_editor_stats.setObjectName("Muted")
+        fbar.addWidget(self.inp_find, 2)
+        fbar.addWidget(btn_find)
+        fbar.addWidget(self.inp_replace, 2)
+        fbar.addWidget(btn_rep)
+        fbar.addWidget(self.lbl_editor_stats)
+        lay.addLayout(fbar)
+
+        splitter = QSplitter(Qt.Horizontal)
+
+        self.txt_prompt_editor = QPlainTextEdit()
+        self.txt_prompt_editor.setFont(QFont("Monospace", 10))
+        self.txt_prompt_editor.setLineWrapMode(QPlainTextEdit.WidgetWidth)
+        self.txt_prompt_editor.textChanged.connect(self._on_editor_text_changed)
+        splitter.addWidget(self.txt_prompt_editor)
+
+        coach_card = _make_card()
+        cl = QVBoxLayout(coach_card)
+        cl.setContentsMargins(14, 14, 14, 14)
+        cl.setSpacing(10)
+
+        ct = QLabel("Prompt Quality & Improvement Tips")
+        ct.setObjectName("CardTitle")
+        cl.addWidget(ct)
+
+        self.bar_prompt_score = QProgressBar()
+        self.bar_prompt_score.setRange(0, 100)
+        self.bar_prompt_score.setValue(0)
+        cl.addWidget(self.bar_prompt_score)
+
+        coach_scroll = QScrollArea()
+        coach_scroll.setWidgetResizable(True)
+        coach_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        coach_inner = QWidget()
+        ci_l = QVBoxLayout(coach_inner)
+        ci_l.setContentsMargins(0, 0, 4, 0)
+        ci_l.setSpacing(8)
+        self.lbl_coach_tips = QLabel("")
+        self.lbl_coach_tips.setWordWrap(True)
+        self.lbl_coach_tips.setTextFormat(Qt.RichText)
+        ci_l.addWidget(self.lbl_coach_tips)
+        ci_l.addStretch(1)
+        coach_scroll.setWidget(coach_inner)
+        cl.addWidget(coach_scroll, 1)
+
+        splitter.addWidget(coach_card)
+        splitter.setStretchFactor(0, 3)
+        splitter.setStretchFactor(1, 2)
+        lay.addWidget(splitter, 1)
+        return page
+
+    def refresh_editor_page(self) -> None:
+        self.cmb_editor_file.blockSignals(True)
+        self.cmb_editor_file.clear()
+        prompts = launcher.find_existing_prompts()
+        sel_idx = 0
+        for idx, (p, origin, ed) in enumerate(prompts):
+            self.cmb_editor_file.addItem(f"{p.name}  [{origin} · {ed}]", str(p))
+            if self.editor_current_docx and p.resolve() == self.editor_current_docx.resolve():
+                sel_idx = idx
+        self.cmb_editor_file.blockSignals(False)
+        if prompts:
+            self.cmb_editor_file.setCurrentIndex(sel_idx)
+            self.action_editor_load_selected()
+
+    def _on_editor_text_changed(self) -> None:
+        self._editor_dirty = True
+        self.editor_analyze_timer.start()
+
+    def action_editor_load_selected(self, force_docx: bool = False) -> None:
+        p_str = self.cmb_editor_file.currentData()
+        if not p_str:
+            self.txt_prompt_editor.blockSignals(True)
+            self.txt_prompt_editor.clear()
+            self.txt_prompt_editor.blockSignals(False)
+            self._editor_dirty = False
+            return
+        p = Path(p_str)
+        if not p.exists():
+            return
+        try:
+            txt_candidate = p.with_suffix(".txt")
+            use_txt = (
+                not force_docx
+                and txt_candidate.exists()
+                and 0 < txt_candidate.stat().st_size <= MAX_PROMPT_EDIT_BYTES
+                and (not p.exists() or txt_candidate.stat().st_mtime >= p.stat().st_mtime - 1.0)
+            )
+            if use_txt:
+                raw = txt_candidate.read_text(encoding="utf-8", errors="replace")
+            else:
+                if p.stat().st_size > MAX_PROMPT_EDIT_BYTES:
+                    raise ValueError(f"File '{p.name}' exceeds 5 MB editor safety limit.")
+                import generate_extractor
+                _, raw = generate_extractor.read_prompt_elements(p)
+            self.editor_current_docx = p if p.suffix.lower() == ".docx" else p.with_suffix(".docx")
+            self.txt_prompt_editor.blockSignals(True)
+            self.txt_prompt_editor.setPlainText(raw)
+            self.txt_prompt_editor.blockSignals(False)
+            self._editor_dirty = False
+            self._populate_section_jump(raw)
+            self._run_prompt_quality_analysis()
+        except Exception as e:
+            show_structured_error(self, "Load Prompt in Editor", e, exc=e, open_logs_cb=self.open_developer_logs_tab)
+
+    def _populate_section_jump(self, text: str) -> None:
+        self.cmb_editor_sec.blockSignals(True)
+        self.cmb_editor_sec.clear()
+        self.cmb_editor_sec.addItem("Jump to Section...", "")
+        for ln in text.splitlines():
+            s = ln.strip()
+            if re.match(r"^\d+\s+[A-Z]", s) and len(s) < 90:
+                self.cmb_editor_sec.addItem(s, s)
+        self.cmb_editor_sec.blockSignals(False)
+
+    def _editor_jump_to_section(self) -> None:
+        target = self.cmb_editor_sec.currentData()
+        if not target:
+            return
+        cursor = self.txt_prompt_editor.textCursor()
+        cursor.movePosition(QTextCursor.Start)
+        self.txt_prompt_editor.setTextCursor(cursor)
+        self.txt_prompt_editor.find(str(target))
+        self.txt_prompt_editor.setFocus()
+
+    def _editor_find_next(self) -> None:
+        q = self.inp_find.text()
+        if not q:
+            return
+        if not self.txt_prompt_editor.find(q):
+            c = self.txt_prompt_editor.textCursor()
+            c.movePosition(QTextCursor.Start)
+            self.txt_prompt_editor.setTextCursor(c)
+            self.txt_prompt_editor.find(q)
+
+    def _editor_replace_all(self) -> None:
+        q = self.inp_find.text()
+        r = self.inp_replace.text()
+        if not q:
+            return
+        cur = self.txt_prompt_editor.toPlainText()
+        cnt = cur.count(q)
+        if cnt == 0:
+            QMessageBox.information(self, "Replace All", f"'{q}' was not found in the prompt.")
+            return
+        self.txt_prompt_editor.setPlainText(cur.replace(q, r))
+        QMessageBox.information(self, "Replace All", f"Replaced {cnt} occurrence(s).")
+
+    def _run_prompt_quality_analysis(self) -> None:
+        raw = self.txt_prompt_editor.toPlainText()
+        est_tok = len(raw) // 4
+        self.lbl_editor_stats.setText(f"{len(raw):,} chars · ~{est_tok:,} tok")
+
+        score, checks = prompt_builder.analyze_prompt_quality(raw)
+        self.bar_prompt_score.setValue(score)
+        self.bar_prompt_score.setFormat(f"Prompt Quality Score: {score}%")
+
+        parts: List[str] = []
+        for passed, title, tip in checks:
+            if passed:
+                parts.append(
+                    f"<div style='margin-bottom:7px;'><span style='color:#10B981;font-weight:700;'>✓ {title}</span></div>"
+                )
+            else:
+                parts.append(
+                    f"<div style='margin-bottom:9px;'><span style='color:#FBBF24;font-weight:700;'>Tip — {title}</span><br>"
+                    f"<span style='color:#94A3B8;'>{tip}</span></div>"
+                )
+        self.lbl_coach_tips.setText("".join(parts))
+
+    def _persist_editor_to_path(self, target_docx: Path) -> None:
+        if not launcher._is_within_dir(target_docx, launcher.PROMPTS_DIR):
+            raise ValueError("Prompts must be saved inside Prompts/.")
+        raw = self.txt_prompt_editor.toPlainText().strip()
+        if len(raw) < 40:
+            raise ValueError("Prompt text is too short to build an extraction protocol.")
+        saved_docx, saved_txt = prompt_builder.save_edited_prompt_text(raw, target_docx)
+        settings = launcher.load_settings()
+        script_path = launcher.GENERATED_SCRIPTS_DIR / f"extract_{saved_docx.stem}.py"
+        if not launcher.generate_script_from_prompt(saved_docx, script_path, settings):
+            raise RuntimeError(f"Saved text, but failed to compile extractor script from '{saved_docx.name}'.")
+        self.editor_current_docx = saved_docx
+        self._editor_dirty = False
+        self._populate_section_jump(raw)
+        QMessageBox.information(
+            self,
+            "Prompt Saved & Compiled",
+            f"Synchronized both files in Prompts/:\n"
+            f"• {saved_docx.name}\n"
+            f"• {saved_txt.name}\n\n"
+            f"And updated extraction script '{script_path.name}'.",
+        )
+
+    def action_editor_save(self) -> None:
+        try:
+            target = self.editor_current_docx or (launcher.PROMPTS_DIR / "prompt_data_extraction_custom.docx")
+            if target.stem.lower() == "prompt_data_extraction_guide":
+                self.action_editor_save_as()
+                return
+            self._persist_editor_to_path(target)
+            self.refresh_editor_page()
+        except Exception as e:
+            show_structured_error(self, "Save Edited Prompt", e, exc=e, open_logs_cb=self.open_developer_logs_tab)
+
+    def action_editor_save_as(self) -> None:
+        try:
+            suggested = (
+                "prompt_custom_edited.docx"
+                if not self.editor_current_docx or self.editor_current_docx.stem.lower() == "prompt_data_extraction_guide"
+                else f"{self.editor_current_docx.stem}_v2.docx"
+            )
+            name, ok = QInputDialog.getText(
+                self,
+                "Save Prompt Copy in Prompts/",
+                "Enter new prompt filename (.docx):",
+                QLineEdit.Normal,
+                suggested,
+            )
+            if not ok or not name.strip():
+                return
+            safe_docx = prompt_builder._sanitize_filename(name, ".docx", "prompt_custom_edited.docx")
+            target = launcher.PROMPTS_DIR / safe_docx
+            self._persist_editor_to_path(target)
+            self.refresh_editor_page()
+        except Exception as e:
+            show_structured_error(self, "Save Prompt As Copy", e, exc=e, open_logs_cb=self.open_developer_logs_tab)
+
+    def action_editor_open_external(self) -> None:
+        p_str = self.cmb_editor_file.currentData()
+        target = Path(p_str) if p_str else self.editor_current_docx
+        if not target or not target.exists():
+            QMessageBox.warning(self, "No Prompt File", "Select or create a prompt file first.")
+            return
+        if self._editor_dirty:
+            ans = QMessageBox.question(
+                self,
+                "Unsaved Changes",
+                "You have unsaved edits in the internal text editor.\n\n"
+                "Save changes to disk before opening in the external editor?",
+                QMessageBox.Yes | QMessageBox.No | QMessageBox.Cancel,
+            )
+            if ans == QMessageBox.Cancel:
+                return
+            if ans == QMessageBox.Yes:
+                self.action_editor_save()
+        _open_local_path(target)
+        QMessageBox.information(
+            self,
+            "Opened in External Editor",
+            f"Opened '{target.name}' in your system's default document editor (e.g., LibreOffice Writer / Word).\n\n"
+            "When you finish editing and save the .docx file externally, click 'Reload from Disk' to refresh ALDET.",
+        )
+
+    def action_editor_reload_from_disk(self) -> None:
+        p_str = self.cmb_editor_file.currentData()
+        if not p_str or not Path(p_str).exists():
+            return
+        self.action_editor_load_selected(force_docx=True)
+        QMessageBox.information(
+            self,
+            "Prompt Reloaded",
+            f"Reloaded '{Path(p_str).name}' directly from disk.",
+        )
+
+    # ==========================================================================
+    # PAGE 5: STEP 05 · RUN EXTRACTION (LIVE MONITOR)
+    # ==========================================================================
+
+    def _build_extract_page(self) -> QWidget:
+        container = QWidget()
+        lay = QVBoxLayout(container)
+        lay.setContentsMargins(24, 16, 24, 16)
+        lay.setSpacing(12)
+
+        t = QLabel("Step 05 · Run Literature Data Extraction")
+        t.setObjectName("PageTitle")
+        s = QLabel("Real-time multi-batch AI extraction with automatic checkpoint saving, model fallback, and clear error diagnostics.")
+        s.setObjectName("PageSubtitle")
+        s.setWordWrap(True)
+        lay.addWidget(t)
+        lay.addWidget(s)
+
+        cfg_card = _make_card()
+        grid = QGridLayout(cfg_card)
+        grid.setContentsMargins(16, 14, 16, 14)
+        grid.setHorizontalSpacing(14)
+        grid.setVerticalSpacing(10)
+
+        self.cmb_ext_prompt = QComboBox()
+        self.cmb_ext_prompt.currentIndexChanged.connect(self._update_extract_output_preview)
+        self.lbl_ext_output_file = QLabel("")
+        self.lbl_ext_output_file.setTextFormat(Qt.RichText)
+        self.lbl_ext_output_file.setWordWrap(True)
+
+        self.cmb_ext_mode = QComboBox()
+        self.cmb_ext_mode.addItems([
+            "Resume from where you left off (Recommended)",
+            "Reset progress & re-extract from scratch",
+        ])
+        self.cmb_ext_scope = QComboBox()
+        self.cmb_ext_scope.addItems([
+            "Extract ALL remaining articles",
+            "Pilot Test (first N articles)",
+            "Retry ONLY previously failed articles",
+        ])
+        self.spn_pilot_n = QSpinBox()
+        self.spn_pilot_n.setRange(1, 50)
+        self.spn_pilot_n.setValue(2)
+        self.spn_pilot_n.setEnabled(False)
+        self.cmb_ext_scope.currentIndexChanged.connect(lambda idx: self.spn_pilot_n.setEnabled(idx == 1))
+
+        self.cmb_ext_sched = QComboBox()
+        self.cmb_ext_sched.addItems([
+            "Start NOW and run until finished",
+            "Start NOW, stop automatically after X hours",
+            "Schedule specific date & time to start",
+            "Start automatically at next Best / Off-Peak API hour",
+            "Run OVERNIGHT (23:00 -> 06:00)",
+            "Start at next Free-Tier Quota Reset (+5m)",
+        ])
+        self.spn_sched_hrs = QDoubleSpinBox()
+        self.spn_sched_hrs.setRange(0.5, 48.0)
+        self.spn_sched_hrs.setSingleStep(0.5)
+        self.spn_sched_hrs.setValue(2.0)
+        self.spn_sched_hrs.setSuffix(" h")
+        self.spn_sched_hrs.setVisible(False)
+
+        self.dt_sched_start = QDateTimeEdit()
+        self.dt_sched_start.setCalendarPopup(True)
+        self.dt_sched_start.setDisplayFormat("dd/MM/yyyy HH:mm")
+        self.dt_sched_start.setDateTime(QDateTime.currentDateTime().addSecs(3600))
+        self.dt_sched_start.setVisible(False)
+
+        self.lbl_sched_best_preview = QLabel("")
+        self.lbl_sched_best_preview.setObjectName("Muted")
+        self.lbl_sched_best_preview.setVisible(False)
+
+        self.cmb_ext_sched.currentIndexChanged.connect(self._on_extract_schedule_changed)
+
+        grid.addWidget(QLabel("Protocol:"), 0, 0)
+        grid.addWidget(self.cmb_ext_prompt, 0, 1, 1, 3)
+        grid.addWidget(QLabel("Output Files:"), 1, 0)
+        grid.addWidget(self.lbl_ext_output_file, 1, 1, 1, 3)
+        grid.addWidget(QLabel("Checkpoint:"), 2, 0)
+        grid.addWidget(self.cmb_ext_mode, 2, 1)
+        grid.addWidget(QLabel("Scope:"), 2, 2)
+        scope_h = QHBoxLayout()
+        scope_h.addWidget(self.cmb_ext_scope, 1)
+        scope_h.addWidget(self.spn_pilot_n)
+        grid.addLayout(scope_h, 2, 3)
+
+        grid.addWidget(QLabel("Schedule:"), 3, 0)
+        sched_h = QHBoxLayout()
+        sched_h.addWidget(self.cmb_ext_sched, 1)
+        sched_h.addWidget(self.spn_sched_hrs)
+        sched_h.addWidget(self.dt_sched_start)
+        sched_h.addWidget(self.lbl_sched_best_preview)
+        grid.addLayout(sched_h, 3, 1, 1, 3)
+
+        self.chk_trim_refs = QCheckBox(
+            "Trim trailing References, Bibliography & Acknowledgments from PDFs before sending (Recommended)"
+        )
+        self.chk_trim_refs.setChecked(True)
+        grid.addWidget(self.chk_trim_refs, 4, 0, 1, 4)
+
+        grid.setColumnStretch(1, 1)
+        grid.setColumnStretch(3, 1)
+        lay.addWidget(cfg_card)
+
+        ctrl_h = QHBoxLayout()
+        self.btn_start_ext = QPushButton("Start Extraction")
+        self.btn_start_ext.setObjectName("SuccessBtn")
+        self.btn_start_ext.clicked.connect(self.action_start_extraction)
+        self.btn_pause_ext = QPushButton("Pause Safely")
+        self.btn_pause_ext.setObjectName("DangerBtn")
+        self.btn_pause_ext.setEnabled(False)
+        self.btn_pause_ext.clicked.connect(self.action_pause_extraction)
+        self.lbl_ext_articles_badge = QLabel("")
+        self.lbl_ext_articles_badge.setObjectName("Muted")
+        btn_add_f = QPushButton("Add Articles (PDFs)...")
+        btn_add_f.clicked.connect(self.action_add_input_files_from_extract)
+        btn_open_r = QPushButton("View Results (Excel / CSV)")
+        btn_open_r.setObjectName("PrimaryBtn")
+        btn_open_r.clicked.connect(lambda: _open_local_path(launcher.RESULTS_DIR))
+        ctrl_h.addWidget(self.btn_start_ext)
+        ctrl_h.addWidget(self.btn_pause_ext)
+        ctrl_h.addWidget(self.lbl_ext_articles_badge)
+        ctrl_h.addStretch(1)
+        ctrl_h.addWidget(btn_add_f)
+        ctrl_h.addWidget(btn_open_r)
+        lay.addLayout(ctrl_h)
+
+        status_card = _make_card("AccentCard")
+        st_l = QVBoxLayout(status_card)
+        st_l.setContentsMargins(14, 10, 14, 10)
+        st_l.setSpacing(6)
+        st_top = QHBoxLayout()
+        self.lbl_ext_action = QLabel("Ready to start extraction.")
+        self.lbl_ext_action.setStyleSheet("font-size: 13.5px; font-weight: 700; color: #F8FAFC;")
+        self.lbl_ext_action.setWordWrap(True)
+        self.lbl_ext_eta = QLabel("")
+        self.lbl_ext_eta.setStyleSheet("font-size: 12px; font-weight: 600; color: #22D3EE;")
+        st_top.addWidget(self.lbl_ext_action, 1)
+        st_top.addWidget(self.lbl_ext_eta)
+        st_l.addLayout(st_top)
+
+        self.ext_progress = QProgressBar()
+        self.ext_progress.setRange(0, 100)
+        self.ext_progress.setValue(0)
+        self.ext_progress.setFormat("Idle — 0 / 0 articles (0.0%)")
+        st_l.addWidget(self.ext_progress)
+        lay.addWidget(status_card)
+
+        log_hdr = QHBoxLayout()
+        self.btn_toggle_ext_log = QPushButton("▸ Show Detailed Log (0 lines)")
+        self.btn_toggle_ext_log.clicked.connect(self._toggle_extract_detailed_log)
+        self.btn_open_ext_log_file = QPushButton("Open Full .log File")
+        self.btn_open_ext_log_file.setEnabled(False)
+        self.btn_open_ext_log_file.clicked.connect(self._open_current_extract_log_file)
+        self.lbl_ext_log_path = QLabel("")
+        self.lbl_ext_log_path.setObjectName("Muted")
+        log_hdr.addWidget(self.btn_toggle_ext_log)
+        log_hdr.addWidget(self.btn_open_ext_log_file)
+        log_hdr.addWidget(self.lbl_ext_log_path, 1)
+        lay.addLayout(log_hdr)
+
+        self.ext_log = QPlainTextEdit()
+        self.ext_log.setReadOnly(True)
+        self.ext_log.setFont(QFont("Monospace", 9.5))
+        self.ext_log.setLineWrapMode(QPlainTextEdit.WidgetWidth)
+        self.ext_log.setMaximumBlockCount(1000)
+        self.ext_log.setMinimumHeight(210)
+        self.ext_log.setVisible(False)
+        lay.addWidget(self.ext_log, 1)
+        return _wrap_vertical_scroll(container)
+
+    def _on_extract_schedule_changed(self, idx: int) -> None:
+        self.spn_sched_hrs.setVisible(idx == 1)
+        self.dt_sched_start.setVisible(idx == 2)
+        self.lbl_sched_best_preview.setVisible(idx == 3)
+        if idx == 3:
+            best_dt = launcher.get_next_best_api_window_local()
+            self.lbl_sched_best_preview.setText(f"Next best window: {best_dt.strftime('%d/%m/%Y at %H:%M')}")
+
+    def _toggle_extract_detailed_log(self) -> None:
+        vis = not self.ext_log.isVisible()
+        self.ext_log.setVisible(vis)
+        n_lines = self.ext_log.document().blockCount()
+        self.btn_toggle_ext_log.setText(
+            f"{'▾ Hide' if vis else '▸ Show'} Detailed Log ({n_lines} lines)"
+        )
+
+    def _open_current_extract_log_file(self) -> None:
+        if self._ext_log_file_path and self._ext_log_file_path.exists():
+            _open_local_path(self._ext_log_file_path)
+
+    def _update_extract_output_preview(self) -> None:
+        p_str = self.cmb_ext_prompt.currentData()
+        if not p_str:
+            self.lbl_ext_output_file.setText("<span style='color:#94A3B8;'>No protocol selected.</span>")
+            return
+        p = Path(p_str)
+        xlsx_n, csv_n = launcher.get_expected_output_filenames(p)
+        self.lbl_ext_output_file.setText(
+            f"<b style='color:#10B981;'>Results/{xlsx_n}</b> &nbsp;+&nbsp; "
+            f"<code style='color:#22D3EE;'>Results/{csv_n}</code>"
+        )
+
+    def action_add_input_files_from_extract(self) -> None:
+        self.action_add_input_files()
+        self.refresh_extract_page()
+
+    def refresh_extract_page(self) -> None:
+        n_art = len(launcher._list_input_article_files(launcher.ARTICLES_DIR))
+        self.lbl_ext_articles_badge.setText(f"  Queue: {n_art} file(s) in Articles/")
+
+        cur_data = self.cmb_ext_prompt.currentData()
+        self.cmb_ext_prompt.blockSignals(True)
+        self.cmb_ext_prompt.clear()
+        for p, origin, ed in launcher.find_existing_prompts():
+            done_n = launcher.get_resume_count(launcher.get_prompt_state_file(p))
+            fail_n = launcher.get_failed_count(launcher.get_prompt_failed_file(p))
+            tags = []
+            if done_n:
+                tags.append(f"{done_n} done")
+            if fail_n:
+                tags.append(f"{fail_n} failed")
+            tag_str = f" · {' · '.join(tags)}" if tags else ""
+            self.cmb_ext_prompt.addItem(f"{p.name}  [{origin} · {ed}{tag_str}]", str(p))
+        if cur_data:
+            idx = self.cmb_ext_prompt.findData(cur_data)
+            if idx >= 0:
+                self.cmb_ext_prompt.setCurrentIndex(idx)
+        self.cmb_ext_prompt.blockSignals(False)
+        self._update_extract_output_preview()
+
+    def _write_full_extract_log_line(self, clean_line: str) -> None:
+        if not self._ext_log_file_path:
+            return
+        try:
+            safe_line = launcher.redact_secrets(clean_line)
+            fd = os.open(str(self._ext_log_file_path), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+            with os.fdopen(fd, "a", encoding="utf-8") as lf:
+                lf.write(safe_line + "\n")
+        except OSError:
+            pass
+
+    def _update_simplified_action_status(self, clean: str) -> None:
+        low = clean.lower()
+        if "[schedule]" in low and "starts in" in low:
+            self.lbl_ext_action.setText(clean.strip().lstrip("-> "))
+        elif "step 1/3" in low:
+            self.lbl_ext_action.setText("Preparing and reading article files (using local PDF cache)...")
+        elif "step 2/3" in low:
+            self.lbl_ext_action.setText("Sending article batch to AI for structured data extraction...")
+        elif "step 3/3" in low:
+            self.lbl_ext_action.setText("Saving extracted records to Excel (.xlsx) & CSV...")
+        elif "saved '" in low:
+            self.lbl_ext_action.setText(clean.strip())
+        elif "[rpm sync]" in low or "[tpm sync]" in low or "exponential backoff" in low:
+            self.lbl_ext_action.setText(f"Rate-limit / retry pacing: {clean.strip()}")
+        elif "using backup model" in low:
+            self.lbl_ext_action.setText(clean.strip())
+        elif "extraction session complete" in low:
+            self.lbl_ext_action.setText("Extraction complete — all queued articles finished.")
+        elif "extraction paused safely" in low:
+            self.lbl_ext_action.setText("Extraction paused safely at the latest article checkpoint.")
+
+    def _append_log_line(self, raw_line: str) -> None:
+        clean = _ANSI_RE.sub("", raw_line).rstrip("\r\n")
+        self._write_full_extract_log_line(clean)
+        if not clean.strip():
+            self.ext_log.appendPlainText("")
+            return
+
+        self._update_simplified_action_status(clean)
+
+        m = _PROG_RE.search(clean)
+        if m:
+            done_v, tot_v = int(m.group(2)), int(m.group(3))
+            m_eta = _ETA_RE.search(clean)
+            if m_eta:
+                self._ext_last_eta = m_eta.group(1).strip()
+            if tot_v > 0:
+                self.ext_progress.setRange(0, tot_v)
+                self.ext_progress.setValue(done_v)
+                pct = (done_v / tot_v) * 100.0
+                self.ext_progress.setFormat(
+                    f"Total Progress: {done_v} / {tot_v} articles ({pct:.1f}%) · ETA: {self._ext_last_eta}"
+                )
+                self.lbl_ext_eta.setText(f"ETA: {self._ext_last_eta}")
+
+        self.ext_log.appendPlainText(launcher.redact_secrets(clean))
+        self.ext_log.moveCursor(QTextCursor.End)
+        n_lines = self.ext_log.document().blockCount()
+        self.btn_toggle_ext_log.setText(
+            f"{'▾ Hide' if self.ext_log.isVisible() else '▸ Show'} Detailed Log ({n_lines} lines)"
+        )
+
+    def action_start_extraction(self) -> None:
+        if self.proc and self.proc.state() != QProcess.NotRunning:
+            return
+        try:
+            settings = launcher.load_settings()
+            reqs_ok, reqs = diagnostics.check_all_requirements(force_refresh=False, provider=settings["provider"])
+            if not reqs_ok:
+                missing_names = ", ".join(r["name"] for r in reqs if r["ok"] != "1")
+                show_structured_error(
+                    self,
+                    "Pre-Extraction Environment Check",
+                    f"Missing required components: {missing_names}",
+                    open_logs_cb=self.open_developer_logs_tab,
+                )
+                self.switch_page(PAGE_REQUIREMENTS)
+                return
+
+            prompt_str = self.cmb_ext_prompt.currentData()
+            if not prompt_str:
+                QMessageBox.warning(self, "No Protocol Selected", "Please create or select an extraction protocol in Step 03 first.")
+                self.switch_page(PAGE_DESIGNER)
+                return
+            prompt_path = Path(prompt_str)
+            is_local = settings["provider"] == "custom" and any(
+                h in (settings.get("base_url") or "").lower() for h in ("localhost", "127.0.0.1")
+            )
+            if not launcher.get_saved_api_key(settings["provider"]) and not is_local:
+                show_structured_error(
+                    self,
+                    "Start Extraction",
+                    f"No API key configured for {launcher.PROVIDERS[settings['provider']]['name']}.",
+                    open_logs_cb=self.open_developer_logs_tab,
+                )
+                self.switch_page(PAGE_SETTINGS)
+                return
+            if not launcher._list_input_article_files(launcher.ARTICLES_DIR):
+                QMessageBox.warning(
+                    self,
+                    "No Input Articles",
+                    "Articles/ has no supported files yet.\n\nClick 'Add Articles (PDFs)...' to add your PDFs.",
+                )
+                return
+
+            self.ext_log.clear()
+            diagnostics.ensure_logs_dir()
+            ts_log = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+            self._ext_log_file_path = diagnostics.LOGS_DIR / f"extraction_{prompt_path.stem}_{ts_log}.log"
+            self.btn_open_ext_log_file.setEnabled(True)
+            self.lbl_ext_log_path.setText(f"Full log: _internal/logs/{self._ext_log_file_path.name}")
+            self._ext_last_eta = "calculating..."
+            self.lbl_ext_action.setText(f"Building extraction script for '{prompt_path.name}'...")
+            self.lbl_ext_eta.setText("ETA: calculating...")
+
+            script_path = launcher.GENERATED_SCRIPTS_DIR / f"extract_{prompt_path.stem}.py"
+            self._append_log_line(f"▸ Building extraction script from '{prompt_path.name}' ({settings['provider']} / {settings['model']})...")
+            QApplication.processEvents()
+            if not launcher.generate_script_from_prompt(prompt_path, script_path, settings):
+                raise RuntimeError(f"Could not generate extraction script from '{prompt_path.name}'.")
+
+            state_file = launcher.get_prompt_state_file(prompt_path)
+            failed_file = launcher.get_prompt_failed_file(prompt_path)
+            total_articles = len(launcher._list_input_article_files(launcher.ARTICLES_DIR))
+            done_already = 0 if self.cmb_ext_mode.currentIndex() == 1 else launcher.get_resume_count(state_file)
+            if total_articles > 0:
+                self.ext_progress.setRange(0, total_articles)
+                self.ext_progress.setValue(min(done_already, total_articles))
+                pct0 = (min(done_already, total_articles) / total_articles) * 100.0
+                self.ext_progress.setFormat(
+                    f"Total Progress: {done_already} / {total_articles} articles ({pct0:.1f}%) · ETA: calculating..."
+                )
+            args = [
+                "-u",
+                str(script_path),
+                "--input-dir", str(launcher.ARTICLES_DIR),
+                "--state-file", str(state_file),
+                "--failed-file", str(failed_file),
+                "--provider", str(settings["provider"]),
+                "--model", str(settings["model"]),
+                "--fallback-models", ",".join(settings.get("fallback_models", [])),
+                "--rpm", str(settings["rpm"]),
+                "--tpm", str(settings["tpm"]),
+                "--daily-limit", str(settings["rpd"]),
+            ]
+            if settings.get("base_url"):
+                args.extend(["--base-url", str(settings["base_url"])])
+            args.append("--trim-references" if self.chk_trim_refs.isChecked() else "--no-trim-references")
+            if self.cmb_ext_mode.currentIndex() == 1:
+                args.append("--reset-state")
+            scope_idx = self.cmb_ext_scope.currentIndex()
+            if scope_idx == 1:
+                args.extend(["--max-articles", str(self.spn_pilot_n.value())])
+            elif scope_idx == 2:
+                args.append("--retry-failed-only")
+
+            sched_idx = self.cmb_ext_sched.currentIndex()
+            now = datetime.datetime.now()
+            if sched_idx == 1:
+                stop_dt = now + datetime.timedelta(hours=self.spn_sched_hrs.value())
+                args.extend(["--stop-at", stop_dt.strftime("%Y-%m-%d %H:%M")])
+            elif sched_idx == 2:
+                chosen_dt = self.dt_sched_start.dateTime().toPython()
+                if chosen_dt > now:
+                    args.extend(["--start-at", chosen_dt.strftime("%Y-%m-%d %H:%M")])
+            elif sched_idx == 3:
+                best_dt = launcher.get_next_best_api_window_local().replace(tzinfo=None)
+                if best_dt > now:
+                    args.extend(["--start-at", best_dt.strftime("%Y-%m-%d %H:%M")])
+            elif sched_idx == 4:
+                t23 = datetime.datetime.combine(now.date(), datetime.time(23, 0))
+                if t23 > now:
+                    args.extend(["--start-at", t23.strftime("%Y-%m-%d %H:%M")])
+                s06 = datetime.datetime.combine(now.date() + datetime.timedelta(days=1), datetime.time(6, 0))
+                args.extend(["--stop-at", s06.strftime("%Y-%m-%d %H:%M")])
+            elif sched_idx == 5:
+                r_dt, _ = launcher._next_quota_reset_local(settings["provider"])
+                r_start = (r_dt + datetime.timedelta(minutes=5)).replace(tzinfo=None)
+                args.extend(["--start-at", r_start.strftime("%Y-%m-%d %H:%M")])
+
+            launcher.load_env_file()
+            self.proc = QProcess(self)
+            self.proc.setWorkingDirectory(str(launcher.BASE_DIR))
+            env = QProcessEnvironment.systemEnvironment()
+            for k, v in os.environ.items():
+                env.insert(k, v)
+            env.insert("PYTHONUNBUFFERED", "1")
+            self.proc.setProcessEnvironment(env)
+            self.proc.setProcessChannelMode(QProcess.MergedChannels)
+            self.proc.readyReadStandardOutput.connect(self._on_proc_output)
+            self.proc.finished.connect(self._on_proc_finished)
+
+            self.btn_start_ext.setEnabled(False)
+            self.btn_pause_ext.setEnabled(True)
+            self.lbl_ext_action.setText("Extraction running...")
+            self.proc.start(sys.executable, args)
+        except Exception as e:
+            show_structured_error(self, "Start Extraction", e, exc=e, open_logs_cb=self.open_developer_logs_tab)
+
+    def _on_proc_output(self) -> None:
+        if not self.proc:
+            return
+        data = bytes(self.proc.readAllStandardOutput()).decode("utf-8", errors="replace")
+        should_refresh_usage = False
+        for line in data.splitlines():
+            self._append_log_line(line)
+            if "AI response received" in line or "Saved '" in line or "Daily Quota" in line:
+                should_refresh_usage = True
+        if should_refresh_usage:
+            self._refresh_top_ai_badge()
+
+    def action_pause_extraction(self) -> None:
+        if self.proc and self.proc.state() != QProcess.NotRunning:
+            pid = self.proc.processId()
+            if pid > 0 and os.name != "nt":
+                try:
+                    os.kill(pid, signal.SIGINT)
+                    self._append_log_line("! Sent safe pause signal — finishing current article checkpoint...")
+                    return
+                except OSError:
+                    pass
+            self.proc.terminate()
+
+    def _on_proc_finished(self, exit_code: int, _status: Any) -> None:
+        self.btn_start_ext.setEnabled(True)
+        self.btn_pause_ext.setEnabled(False)
+        if self.ext_progress.maximum() == 0:
+            self.ext_progress.setRange(0, 100)
+            self.ext_progress.setValue(100 if exit_code == 0 else 0)
+        self.ext_progress.setFormat("Finished" if exit_code == 0 else f"Stopped (code {exit_code})")
+        self.refresh_extract_page()
+        self._refresh_top_ai_badge()
+        if exit_code not in (0, 130):
+            tail = self.ext_log.toPlainText()[-600:]
+            show_structured_error(
+                self,
+                f"Extraction Process (Exit Code {exit_code})",
+                tail or f"Extraction process exited with code {exit_code}.",
+                open_logs_cb=self.open_developer_logs_tab,
+            )
+
+    # ==========================================================================
+    # PAGE 6: STEP 06 · HUMAN AUDIT & RESULTS
+    # ==========================================================================
+
+    def _build_audit_page(self) -> QWidget:
+        container = QWidget()
+        lay = QVBoxLayout(container)
+        lay.setContentsMargins(24, 16, 24, 16)
+        lay.setSpacing(12)
+
+        t = QLabel("Step 06 · Human Audit Sampling & Results Viewer")
+        t.setObjectName("PageTitle")
+        s = QLabel("Inspect your finished Excel workbooks in Results/, generate a random 'Audit' sheet, and open your final tables.")
+        s.setObjectName("PageSubtitle")
+        s.setWordWrap(True)
+        lay.addWidget(t)
+        lay.addWidget(s)
+
+        card = _make_card()
+        cg = QGridLayout(card)
+        cg.setContentsMargins(16, 14, 16, 14)
+        cg.setSpacing(10)
+        self.cmb_audit_xlsx = QComboBox()
+        self.cmb_audit_xlsx.currentIndexChanged.connect(self._preview_selected_workbook_summary)
+        btn_browse_x = QPushButton("Browse...")
+        btn_browse_x.clicked.connect(self.action_browse_audit_xlsx)
+        self.spn_audit_pct = QSpinBox()
+        self.spn_audit_pct.setRange(1, 100)
+        self.spn_audit_pct.setValue(20)
+        self.spn_audit_pct.setSuffix(" %")
+        self.spn_audit_seed = QSpinBox()
+        self.spn_audit_seed.setRange(1, 999999)
+        self.spn_audit_seed.setValue(42)
+
+        btn_run_aud = QPushButton("Generate Audit Sheet")
+        btn_run_aud.setObjectName("PrimaryBtn")
+        btn_run_aud.clicked.connect(self.action_run_audit)
+        btn_open_wb = QPushButton("Open Selected Excel Workbook")
+        btn_open_wb.setObjectName("SuccessBtn")
+        btn_open_wb.clicked.connect(self.action_open_selected_audit_wb)
+        btn_open_res = QPushButton("Open Results Folder")
+        btn_open_res.clicked.connect(lambda: _open_local_path(launcher.RESULTS_DIR))
+
+        cg.addWidget(QLabel("Excel Workbook:"), 0, 0)
+        cg.addWidget(self.cmb_audit_xlsx, 0, 1, 1, 3)
+        cg.addWidget(btn_browse_x, 0, 4)
+
+        hb_aud = QHBoxLayout()
+        hb_aud.addWidget(QLabel("Sample %:"))
+        hb_aud.addWidget(self.spn_audit_pct)
+        hb_aud.addWidget(QLabel("Seed:"))
+        hb_aud.addWidget(self.spn_audit_seed)
+        hb_aud.addWidget(btn_run_aud)
+        hb_aud.addWidget(btn_open_wb)
+        hb_aud.addWidget(btn_open_res)
+        hb_aud.addStretch(1)
+        cg.addLayout(hb_aud, 1, 0, 1, 5)
+        cg.setColumnStretch(1, 1)
+        lay.addWidget(card)
+
+        self.tbl_summary_preview = QTableWidget(0, 4)
+        self.tbl_summary_preview.setAlternatingRowColors(True)
+        self.tbl_summary_preview.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.tbl_summary_preview.setHorizontalHeaderLabels(["Metric / Column", "Value / Filled", "Notes / Missing", "Details / %"])
+        self.tbl_summary_preview.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        self.tbl_summary_preview.setMinimumHeight(260)
+        lay.addWidget(self.tbl_summary_preview, 1)
+        return _wrap_vertical_scroll(container)
+
+    def refresh_audit_page(self) -> None:
+        self.cmb_audit_xlsx.clear()
+        xlsx_files = sorted(
+            [p for p in launcher.RESULTS_DIR.glob("*.xlsx") if not p.name.startswith(".") and not p.name.startswith("~$") and not p.name.endswith(".tmp.xlsx")],
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )
+        for p in xlsx_files:
+            kb = p.stat().st_size / 1024.0
+            self.cmb_audit_xlsx.addItem(f"{p.name}  ({kb:.1f} KB)", str(p))
+        self._preview_selected_workbook_summary()
+
+    def action_browse_audit_xlsx(self) -> None:
+        f, _ = QFileDialog.getOpenFileName(self, "Select Excel Workbook", str(launcher.RESULTS_DIR), "Excel (*.xlsx)")
+        if f:
+            self.cmb_audit_xlsx.addItem(Path(f).name, f)
+            self.cmb_audit_xlsx.setCurrentIndex(self.cmb_audit_xlsx.count() - 1)
+
+    def _preview_selected_workbook_summary(self) -> None:
+        self.tbl_summary_preview.setRowCount(0)
+        p_str = self.cmb_audit_xlsx.currentData()
+        if not p_str or not Path(p_str).exists():
+            return
+        try:
+            import openpyxl
+            wb = openpyxl.load_workbook(p_str, read_only=True, data_only=True)
+            try:
+                if "Summary" not in wb.sheetnames:
+                    return
+                ws = wb["Summary"]
+                for row in ws.iter_rows(min_row=2, values_only=True):
+                    vals = [str(v) if v is not None else "" for v in (list(row) + ["", "", "", ""])[:4]]
+                    if not any(vals):
+                        continue
+                    r = self.tbl_summary_preview.rowCount()
+                    self.tbl_summary_preview.insertRow(r)
+                    for c_i, txt in enumerate(vals):
+                        self.tbl_summary_preview.setItem(r, c_i, QTableWidgetItem(txt))
+            finally:
+                wb.close()
+        except Exception as e:
+            show_structured_error(self, "Read Workbook Summary", e, exc=e, open_logs_cb=self.open_developer_logs_tab)
+
+    def action_run_audit(self) -> None:
+        try:
+            p_str = self.cmb_audit_xlsx.currentData()
+            if not p_str or not Path(p_str).exists():
+                QMessageBox.warning(self, "No Workbook Selected", "Select an existing .xlsx workbook first.")
+                return
+            ok = launcher.run_standalone_excel_audit(Path(p_str), percent=self.spn_audit_pct.value(), seed=self.spn_audit_seed.value())
+            self._preview_selected_workbook_summary()
+            if ok:
+                QMessageBox.information(self, "Audit Sheet Ready", f"Generated {self.spn_audit_pct.value()}% Human Audit sheet in '{Path(p_str).name}'.")
+            else:
+                QMessageBox.warning(self, "Audit Notice", "Could not generate Audit sheet — verify that 'Database' contains extracted rows and the file is closed in Excel.")
+        except Exception as e:
+            show_structured_error(self, "Generate Human Audit Sheet", e, exc=e, open_logs_cb=self.open_developer_logs_tab)
+
+    def action_open_selected_audit_wb(self) -> None:
+        p_str = self.cmb_audit_xlsx.currentData()
+        if p_str and Path(p_str).exists():
+            _open_local_path(Path(p_str))
+
+    # ==========================================================================
+    # PAGE 7: FREE API BEST HOURS & QUOTA RESET HEATMAP
+    # ==========================================================================
+
+    def _build_hours_page(self) -> QWidget:
+        container = QWidget()
+        lay = QVBoxLayout(container)
+        lay.setContentsMargins(24, 18, 24, 18)
+        lay.setSpacing(14)
+
+        t = QLabel("Free API Availability & Best Run Times")
+        t.setObjectName("PageTitle")
+        self.lbl_hrs_sub = QLabel("")
+        self.lbl_hrs_sub.setObjectName("PageSubtitle")
+        self.lbl_hrs_sub.setWordWrap(True)
+        lay.addWidget(t)
+        lay.addWidget(self.lbl_hrs_sub)
+
+        res_grid = QGridLayout()
+        res_grid.setSpacing(12)
+        c_gem = _make_card("AccentCard")
+        cg_l = QVBoxLayout(c_gem)
+        cg_t = QLabel("Google Gemini Free Tier Reset (00:00 Pacific Time)")
+        cg_t.setObjectName("CardTitle")
+        cg_t.setWordWrap(True)
+        self.lbl_gem_reset = QLabel("")
+        self.lbl_gem_reset.setObjectName("BigMetric")
+        self.lbl_gem_sweet = QLabel("")
+        self.lbl_gem_sweet.setObjectName("Muted")
+        self.lbl_gem_sweet.setWordWrap(True)
+        cg_l.addWidget(cg_t)
+        cg_l.addWidget(self.lbl_gem_reset)
+        cg_l.addWidget(self.lbl_gem_sweet)
+        res_grid.addWidget(c_gem, 0, 0)
+
+        c_or = _make_card("AccentCard")
+        co_l = QVBoxLayout(c_or)
+        co_t = QLabel("OpenRouter :free Reset (00:00 UTC)")
+        co_t.setObjectName("CardTitle")
+        co_t.setWordWrap(True)
+        self.lbl_or_reset = QLabel("")
+        self.lbl_or_reset.setObjectName("BigMetric")
+        self.lbl_or_sweet = QLabel("")
+        self.lbl_or_sweet.setObjectName("Muted")
+        self.lbl_or_sweet.setWordWrap(True)
+        co_l.addWidget(co_t)
+        co_l.addWidget(self.lbl_or_reset)
+        co_l.addWidget(self.lbl_or_sweet)
+        res_grid.addWidget(c_or, 0, 1)
+        lay.addLayout(res_grid)
+
+        hm_card = _make_card()
+        hm_l = QVBoxLayout(hm_card)
+        hm_l.setContentsMargins(18, 16, 18, 16)
+        hm_t = QLabel("24-Hour Global Traffic Forecast (Converted to Your Local Clock)")
+        hm_t.setObjectName("CardTitle")
+        hm_l.addWidget(hm_t)
+
+        self.hour_tiles: List[QLabel] = []
+        grid = QGridLayout()
+        grid.setSpacing(6)
+        for h in range(24):
+            tile = QLabel(f"{h:02d}:00")
+            tile.setAlignment(Qt.AlignCenter)
+            tile.setMinimumHeight(48)
+            self.hour_tiles.append(tile)
+            grid.addWidget(tile, h // 6, h % 6)
+        hm_l.addLayout(grid)
+
+        self.lbl_hrs_legend = QLabel("")
+        self.lbl_hrs_legend.setWordWrap(True)
+        hm_l.addWidget(self.lbl_hrs_legend)
+        lay.addWidget(hm_card)
+
+        ping_h = QHBoxLayout()
+        self.btn_hrs_ping = QPushButton("Ping Active Model Right Now")
+        self.btn_hrs_ping.setObjectName("PrimaryBtn")
+        self.btn_hrs_ping.clicked.connect(self.action_hours_ping)
+        self.lbl_hrs_ping = QLabel("")
+        self.lbl_hrs_ping.setWordWrap(True)
+        ping_h.addWidget(self.btn_hrs_ping)
+        ping_h.addWidget(self.lbl_hrs_ping, 1)
+        lay.addLayout(ping_h)
+        lay.addStretch(1)
+        return _wrap_vertical_scroll(container)
+
+    def refresh_hours_page(self) -> None:
+        now_local = datetime.datetime.now().astimezone()
+        local_tz = now_local.tzinfo or datetime.timezone.utc
+        utc_off = now_local.strftime("%z")
+        utc_fmt = f"UTC{utc_off[:3]}:{utc_off[3:]}" if len(utc_off) == 5 else "Local"
+        cur_h = now_local.hour
+        cur_load = launcher._local_hour_load(cur_h, local_tz)
+        status_txt = {
+            "best": "OFF-PEAK NOW — Ideal low-traffic window",
+            "moderate": "MODERATE TRAFFIC NOW — Usually smooth",
+            "peak": "PEAK GLOBAL TRAFFIC NOW — Higher chance of 503/429 on Free Tier",
+        }[cur_load]
+        self.lbl_hrs_sub.setText(f"Local clock ({utc_fmt}): {now_local.strftime('%a %d/%m %H:%M')}  ·  {status_txt}")
+
+        gem_r, _ = launcher._next_quota_reset_local("gemini")
+        or_r, _ = launcher._next_quota_reset_local("openrouter")
+        self.lbl_gem_reset.setText(f"{gem_r.strftime('%H:%M')}  (in {launcher._format_countdown(gem_r - now_local)})")
+        self.lbl_gem_sweet.setText(
+            f"Next reset: {gem_r.strftime('%a %d/%m at %H:%M')}  ·  Best post-reset window: "
+            f"{gem_r.strftime('%H:%M')}–{(gem_r + datetime.timedelta(hours=4)).strftime('%H:%M')}"
+        )
+        self.lbl_or_reset.setText(f"{or_r.strftime('%H:%M')}  (in {launcher._format_countdown(or_r - now_local)})")
+        self.lbl_or_sweet.setText(
+            f"Next reset: {or_r.strftime('%a %d/%m at %H:%M')}  ·  Best post-reset window: "
+            f"{or_r.strftime('%H:%M')}–{(or_r + datetime.timedelta(hours=5)).strftime('%H:%M')}"
+        )
+
+        best_h, mod_h, peak_h = [], [], []
+        for h, tile in enumerate(self.hour_tiles):
+            ld = launcher._local_hour_load(h, local_tz)
+            if ld == "best":
+                best_h.append(h)
+                bg, fg, tag = "#064E3B", "#6EE7B7", "Best"
+            elif ld == "moderate":
+                mod_h.append(h)
+                bg, fg, tag = "#78350F", "#FCD34D", "Moderate"
+            else:
+                peak_h.append(h)
+                bg, fg, tag = "#7F1D1D", "#FCA5A5", "Peak"
+            border = "2px solid #22D3EE" if h == cur_h else "1px solid #1E293B"
+            now_tag = " (NOW)" if h == cur_h else ""
+            tile.setText(f"{h:02d}:00{now_tag}\n{tag}")
+            tile.setStyleSheet(
+                f"background-color:{bg}; color:{fg}; border:{border}; border-radius:6px; font-weight:700; font-size:12px;"
+            )
+
+        self.lbl_hrs_legend.setText(
+            f"<span style='color:#10B981;font-weight:700;'>Best / Off-Peak:</span> {launcher._summarize_hour_ranges(best_h)} &nbsp;&nbsp;|&nbsp;&nbsp; "
+            f"<span style='color:#F59E0B;font-weight:700;'>Moderate:</span> {launcher._summarize_hour_ranges(mod_h)} &nbsp;&nbsp;|&nbsp;&nbsp; "
+            f"<span style='color:#EF4444;font-weight:700;'>Peak (Avoid):</span> {launcher._summarize_hour_ranges(peak_h)}"
+        )
+
+    def action_hours_ping(self) -> None:
+        s = launcher.load_settings()
+        self.btn_hrs_ping.setEnabled(False)
+        self.lbl_hrs_ping.setText("<span style='color:#22D3EE;'>Pinging...</span>")
+        self.ping_thread = ApiPingThread(s)
+        self.ping_thread.finished_ping.connect(self._on_hours_ping_done)
+        self.ping_thread.start()
+
+    def _on_hours_ping_done(self, ok: bool, msg: str, dt: float) -> None:
+        self.btn_hrs_ping.setEnabled(True)
+        if ok:
+            self.lbl_hrs_ping.setText(f"<span style='color:#10B981;font-weight:700;'>Available now ({dt:.1f}s) — {msg}</span>")
+        else:
+            self.lbl_hrs_ping.setText("<span style='color:#F87171;font-weight:700;'>Unavailable / Error</span>")
+            show_structured_error(self, "Live Availability Ping", msg, open_logs_cb=self.open_developer_logs_tab)
+
+    # ==========================================================================
+    # PAGE 8: MANAGE FILES & DEVELOPER ERROR LOGS
+    # ==========================================================================
+
+    def _build_manage_page(self) -> QWidget:
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        lay.setContentsMargins(24, 18, 24, 18)
+        lay.setSpacing(12)
+
+        t = QLabel("Manage Workspace Files & Developer Error Logs")
+        t.setObjectName("PageTitle")
+        s = QLabel("Clean up old test runs safely or inspect/export diagnostic logs for developer troubleshooting.")
+        s.setObjectName("PageSubtitle")
+        s.setWordWrap(True)
+        lay.addWidget(t)
+        lay.addWidget(s)
+
+        self.manage_tabs = QTabWidget()
+        lay.addWidget(self.manage_tabs, 1)
+
+        tab_files = QWidget()
+        fl = QVBoxLayout(tab_files)
+        fl.setContentsMargins(14, 14, 14, 14)
+        fl.setSpacing(10)
+
+        f_note = QLabel("Input articles in Articles/ and the starter guide are protected and never listed for deletion.")
+        f_note.setObjectName("Muted")
+        f_note.setWordWrap(True)
+        fl.addWidget(f_note)
+
+        self.tbl_manage = QTableWidget(0, 5)
+        self.tbl_manage.setAlternatingRowColors(True)
+        self.tbl_manage.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.tbl_manage.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.tbl_manage.setHorizontalHeaderLabels(["Select", "Folder", "Filename", "Size", "Last Modified"])
+        self.tbl_manage.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeToContents)
+        self.tbl_manage.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeToContents)
+        self.tbl_manage.horizontalHeader().setSectionResizeMode(2, QHeaderView.Stretch)
+        self.tbl_manage.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeToContents)
+        self.tbl_manage.horizontalHeader().setSectionResizeMode(4, QHeaderView.ResizeToContents)
+        fl.addWidget(self.tbl_manage, 1)
+
+        f_btns = QHBoxLayout()
+        b_sel_all = QPushButton("Select All")
+        b_sel_all.clicked.connect(lambda: self._set_all_manage_checks(Qt.Checked))
+        b_unsel = QPushButton("Clear Selection")
+        b_unsel.clicked.connect(lambda: self._set_all_manage_checks(Qt.Unchecked))
+        b_ref = QPushButton("Refresh List")
+        b_ref.clicked.connect(self.refresh_manage_page)
+        self.btn_clear_pdf_cache = QPushButton("Clear Cached PDF Texts (0)")
+        self.btn_clear_pdf_cache.setToolTip("Delete locally cached cleaned PDF texts stored in _internal/state/.pdf_cache/")
+        self.btn_clear_pdf_cache.clicked.connect(self.action_clear_pdf_cache)
+        b_del = QPushButton("Delete Selected Files")
+        b_del.setObjectName("DangerBtn")
+        b_del.clicked.connect(self.action_delete_checked_files)
+        f_btns.addWidget(b_sel_all)
+        f_btns.addWidget(b_unsel)
+        f_btns.addWidget(b_ref)
+        f_btns.addWidget(self.btn_clear_pdf_cache)
+        f_btns.addStretch(1)
+        f_btns.addWidget(b_del)
+        fl.addLayout(f_btns)
+        self.manage_tabs.addTab(tab_files, "Workspace File Cleanup")
+
+        tab_logs = QWidget()
+        ll = QVBoxLayout(tab_logs)
+        ll.setContentsMargins(14, 14, 14, 14)
+        ll.setSpacing(10)
+
+        l_note = QLabel(
+            "All application & extraction errors are automatically logged to _internal/logs/aldet_error.log "
+            "with owner-only (0600) permissions and API keys redacted."
+        )
+        l_note.setObjectName("Muted")
+        l_note.setWordWrap(True)
+        ll.addWidget(l_note)
+
+        self.txt_dev_log = QPlainTextEdit()
+        self.txt_dev_log.setReadOnly(True)
+        self.txt_dev_log.setFont(QFont("Monospace", 9.5))
+        ll.addWidget(self.txt_dev_log, 1)
+
+        l_btns = QHBoxLayout()
+        b_lref = QPushButton("Refresh Log")
+        b_lref.clicked.connect(self.refresh_manage_page)
+        b_lcopy = QPushButton("Copy Full Diagnostic Report")
+        b_lcopy.setObjectName("PrimaryBtn")
+        b_lcopy.clicked.connect(self.action_copy_diag_report)
+        b_lexp = QPushButton("Export Report (.txt)...")
+        b_lexp.clicked.connect(self.action_export_diag_report)
+        b_lopen = QPushButton("Open Logs Folder")
+        b_lopen.clicked.connect(lambda: _open_local_path(diagnostics.LOGS_DIR))
+        b_lclr = QPushButton("Clear Log")
+        b_lclr.clicked.connect(self.action_clear_dev_log)
+        l_btns.addWidget(b_lref)
+        l_btns.addWidget(b_lcopy)
+        l_btns.addWidget(b_lexp)
+        l_btns.addWidget(b_lopen)
+        l_btns.addStretch(1)
+        l_btns.addWidget(b_lclr)
+        ll.addLayout(l_btns)
+        self.manage_tabs.addTab(tab_logs, "Developer Error Logs")
+
+        return page
+
+    def _set_all_manage_checks(self, state: Qt.CheckState) -> None:
+        for r in range(self.tbl_manage.rowCount()):
+            it = self.tbl_manage.item(r, 0)
+            if it:
+                it.setCheckState(state)
+
+    def refresh_manage_page(self) -> None:
+        self.tbl_manage.setRowCount(0)
+        folders = [
+            ("Prompts/", launcher.PROMPTS_DIR, ("*.docx", "*.txt", "*.json")),
+            ("Results/", launcher.RESULTS_DIR, ("*.xlsx", "*.csv")),
+            ("_internal/state/", launcher.STATE_DIR, ("state_*.json", "failed_*.json")),
+            ("_internal/state/.pdf_cache/", launcher.STATE_DIR / ".pdf_cache", ("*.txt",)),
+            ("_internal/generated_scripts/", launcher.GENERATED_SCRIPTS_DIR, ("*.py",)),
+        ]
+        for label, folder_p, pats in folders:
+            if not folder_p.exists():
+                continue
+            for pat in pats:
+                for p in sorted(folder_p.glob(pat)):
+                    if p.name.startswith(".") or p.name.startswith("~$") or p.stem.lower() == "prompt_data_extraction_guide":
+                        continue
+                    r = self.tbl_manage.rowCount()
+                    self.tbl_manage.insertRow(r)
+                    chk = QTableWidgetItem("")
+                    chk.setFlags(Qt.ItemIsUserCheckable | Qt.ItemIsEnabled | Qt.ItemIsSelectable)
+                    chk.setCheckState(Qt.Unchecked)
+                    chk.setData(Qt.UserRole, str(p))
+
+                    mtime = datetime.datetime.fromtimestamp(p.stat().st_mtime).strftime("%d/%m/%Y %H:%M")
+                    kb = p.stat().st_size / 1024.0
+                    self.tbl_manage.setItem(r, 0, chk)
+                    self.tbl_manage.setItem(r, 1, QTableWidgetItem(label))
+                    self.tbl_manage.setItem(r, 2, QTableWidgetItem(p.name))
+                    self.tbl_manage.setItem(r, 3, QTableWidgetItem(f"{kb:.1f} KB"))
+                    self.tbl_manage.setItem(r, 4, QTableWidgetItem(mtime))
+
+        pdf_cache_dir = launcher.STATE_DIR / ".pdf_cache"
+        cached_files = [f for f in pdf_cache_dir.glob("*.txt") if f.is_file()] if pdf_cache_dir.exists() else []
+        cache_kb = sum(f.stat().st_size for f in cached_files) / 1024.0
+        self.btn_clear_pdf_cache.setEnabled(len(cached_files) > 0)
+        self.btn_clear_pdf_cache.setText(f"Clear Cached PDF Texts ({len(cached_files)} · {cache_kb:.1f} KB)")
+
+        self.txt_dev_log.setPlainText(diagnostics.read_recent_error_log())
+
+    def action_clear_pdf_cache(self) -> None:
+        pdf_cache_dir = launcher.STATE_DIR / ".pdf_cache"
+        cached_files = [f for f in pdf_cache_dir.glob("*.txt") if f.is_file()] if pdf_cache_dir.exists() else []
+        if not cached_files:
+            QMessageBox.information(self, "PDF Cache Empty", "No cached PDF article texts found.")
+            return
+        ans = QMessageBox.question(
+            self,
+            "Clear Cached PDF Texts",
+            f"Delete {len(cached_files)} cached PDF text file(s) from _internal/state/.pdf_cache/?\n\n"
+            "Your original PDFs in Articles/ will NOT be touched (only the local text cache is cleared).",
+            QMessageBox.Yes | QMessageBox.No,
+        )
+        if ans == QMessageBox.Yes:
+            for f in cached_files:
+                try:
+                    if launcher._is_within_dir(f, launcher.STATE_DIR):
+                        f.unlink()
+                except OSError as e:
+                    diagnostics.log_developer_event("CACHE_CLEAR_ERROR", "Clear PDF Cache", str(e), exc=e)
+            self.refresh_manage_page()
+
+    def action_delete_checked_files(self) -> None:
+        to_del: List[Path] = []
+        for r in range(self.tbl_manage.rowCount()):
+            it = self.tbl_manage.item(r, 0)
+            if it and it.checkState() == Qt.Checked:
+                p = Path(it.data(Qt.UserRole))
+                if p.exists() and launcher._is_within_dir(p, launcher.BASE_DIR):
+                    to_del.append(p)
+        if not to_del:
+            QMessageBox.information(self, "No Files Selected", "Check one or more files in the 'Select' column first.")
+            return
+        ans = QMessageBox.question(
+            self,
+            "Confirm Permanent Deletion",
+            f"Permanently delete {len(to_del)} selected file(s)?",
+            QMessageBox.Yes | QMessageBox.No,
+        )
+        if ans == QMessageBox.Yes:
+            for p in to_del:
+                try:
+                    p.unlink()
+                except OSError as e:
+                    diagnostics.log_developer_event("DELETE_ERROR", "Manage Files", str(e), exc=e)
+            self.refresh_manage_page()
+
+    def action_copy_diag_report(self) -> None:
+        QApplication.clipboard().setText(diagnostics.build_diagnostic_report())
+        QMessageBox.information(self, "Copied", "Full Developer Diagnostic Report (with API keys redacted) copied to clipboard.")
+
+    def action_export_diag_report(self) -> None:
+        default_name = f"aldet_diagnostic_{datetime.datetime.now().strftime('%Y%m%d_%H%M%S')}.txt"
+        out_f, _ = QFileDialog.getSaveFileName(self, "Save Diagnostic Report", str(Path.home() / default_name), "Text Files (*.txt)")
+        if out_f:
+            try:
+                Path(out_f).write_text(diagnostics.build_diagnostic_report(), encoding="utf-8")
+                QMessageBox.information(self, "Report Exported", f"Saved diagnostic report to:\n{out_f}")
+            except Exception as e:
+                show_structured_error(self, "Export Diagnostic Report", e, exc=e)
+
+    def action_clear_dev_log(self) -> None:
+        diagnostics.clear_error_log()
+        self.refresh_manage_page()
+
+
+def main() -> None:
+    app = QApplication(sys.argv)
+    # Fusion style guarantees identical look & feel across Windows, Linux, and macOS
+    app.setStyle("Fusion")
+    app.setApplicationName("aldet")
+    app.setApplicationDisplayName("ALDET — Academic Literature Data Extractor")
+    QGuiApplication.setDesktopFileName("aldet")
+    apply_dark_palette(app)
+    app.setStyleSheet(DARK_STYLESHEET)
+
+    app_icon = build_app_icon()
+    if not app_icon.isNull():
+        app.setWindowIcon(app_icon)
+
+    win = MainWindow(app_icon=app_icon)
+
+    def _global_exception_hook(exc_type, exc_value, exc_tb) -> None:
+        if issubclass(exc_type, KeyboardInterrupt):
+            sys.__excepthook__(exc_type, exc_value, exc_tb)
+            return
+        diagnostics.log_developer_event("UNHANDLED_EXCEPTION", "Global GUI Hook", str(exc_value), exc=exc_value)
+        show_structured_error(win, "Unhandled Application Error", exc_value, exc=exc_value, open_logs_cb=win.open_developer_logs_tab)
+
+    sys.excepthook = _global_exception_hook
+    win.show()
+    sys.exit(app.exec())
+
+
+if __name__ == "__main__":
+    main()
