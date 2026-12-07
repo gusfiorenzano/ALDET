@@ -98,287 +98,207 @@ _ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 _PROG_RE = re.compile(r"(\d+(?:\.\d+)?)%\s*\((\d+)/(\d+)\)")
 _ETA_RE = re.compile(r"ETA:\s*(.+?)\s*$")
 
-DARK_STYLESHEET = """
+# --------------------------------------------------------------------------
+# DESIGN TOKENS — every colour, size and radius used by the app comes from here.
+# Colours meet WCAG AA on the dark surfaces: text >= 4.5:1, control borders >= 3:1.
+# --------------------------------------------------------------------------
+COLORS = {
+    "bg": "#0B1120",            # window background
+    "surface": "#111827",       # cards
+    "surface_alt": "#0F172A",   # bars, sidebar, inputs
+    "raised": "#1E293B",        # secondary buttons, table headers
+    "raised_hover": "#273449",
+    "border": "#1E293B",        # card / divider lines (decorative)
+    "border_control": "#5B6B82",  # input & checkbox outlines (3.3:1)
+    "text": "#F1F5F9",
+    "text_strong": "#F8FAFC",
+    "text_muted": "#94A3B8",    # secondary text (6.9:1)
+    "text_subtle": "#8896AB",   # section labels (6.0:1)
+    "text_disabled": "#64748B",
+    "accent": "#22D3EE",        # highlights, focus ring, active step
+    "accent_bg": "#164E63",     # selected rows / active nav
+    "primary": "#0E7490",       # primary button (white text 5.4:1)
+    "primary_hover": "#0B6A84",
+    "link": "#38BDF8",
+    "success": "#34D399",
+    "success_bg": "#064E3B",
+    "warning": "#FBBF24",
+    "warning_bg": "#78350F",
+    "danger": "#F87171",
+    "danger_bg": "#7F1D1D",
+}
+FONT = {"caption": 12, "body": 13, "title": 15, "page": 20, "metric": 24}
+RADIUS = {"control": 6, "card": 8}
+SPACE = {"page_x": 24, "page_y": 20, "card": 16, "gap": 12}
+
+
+def _asset_url(name: str) -> str:
+    return (ASSETS_DIR / name).resolve().as_posix()
+
+
+_STYLE_TEMPLATE = """
 QMainWindow, QDialog {
-    background-color: #0B1120;
-    color: #F1F5F9;
+    background-color: $bg;
+    color: $text;
     font-family: 'Segoe UI', 'Ubuntu', 'Noto Sans', sans-serif;
-    font-size: 13px;
+    font-size: ${body}px;
 }
-QWidget {
-    color: #F1F5F9;
-    font-size: 13px;
+QWidget { color: $text; font-size: ${body}px; }
+QToolTip {
+    background-color: $raised; color: $text_strong;
+    border: 1px solid $border_control; padding: 5px 8px; border-radius: 4px;
 }
-QMessageBox {
-    background-color: #111827;
-    color: #F1F5F9;
-}
-QMessageBox QLabel {
-    color: #F1F5F9;
-}
-QFrame#TopBar {
-    background-color: #0F172A;
-    border-bottom: 1px solid #1E293B;
-}
-QFrame#FooterBar {
-    background-color: #0F172A;
-    border-top: 1px solid #1E293B;
-}
-QFrame#Sidebar {
-    background-color: #0F172A;
-    border-right: 1px solid #1E293B;
-}
-QFrame#Card {
-    background-color: #111827;
-    border: 1px solid #1E293B;
-    border-radius: 9px;
-}
-QFrame#AccentCard {
-    background-color: #0F172A;
-    border: 1px solid #0E7490;
-    border-radius: 9px;
-}
-QFrame#WarnCard {
-    background-color: #1C1917;
-    border: 1px solid #B45309;
-    border-radius: 9px;
-}
-QLabel#PageTitle {
-    font-size: 19px;
-    font-weight: 700;
-    color: #F8FAFC;
-}
-QLabel#PageSubtitle {
-    font-size: 13px;
-    color: #94A3B8;
-}
-QLabel#SectionLabel {
-    font-size: 11px;
-    font-weight: 700;
-    color: #64748B;
-    letter-spacing: 1px;
-}
-QLabel#CardTitle {
-    font-size: 14px;
-    font-weight: 700;
-    color: #E2E8F0;
-}
-QLabel#BigMetric {
-    font-size: 23px;
-    font-weight: 700;
-    color: #22D3EE;
-}
-QLabel#Muted {
-    color: #94A3B8;
-    font-size: 12px;
-}
+QMessageBox { background-color: $surface; }
+QMessageBox QLabel { color: $text; }
+
+QFrame#TopBar { background-color: $surface_alt; border-bottom: 1px solid $border; }
+QFrame#FooterBar { background-color: $surface_alt; border-top: 1px solid $border; }
+QFrame#Sidebar { background-color: $surface_alt; border-right: 1px solid $border; }
+QFrame#Card { background-color: $surface; border: 1px solid $border; border-radius: ${card_r}px; }
+QFrame#AccentCard { background-color: $surface_alt; border: 1px solid $primary; border-radius: ${card_r}px; }
+QFrame#StepRow { background-color: $surface; border: 1px solid $border; border-radius: ${card_r}px; }
+QFrame#StepRow:hover { background-color: #162033; border-color: $primary; }
+QFrame#DropZone { background-color: $surface_alt; border: 2px dashed $border_control; border-radius: ${card_r}px; }
+QFrame#DropZone[hover="true"] { border-color: $accent; background-color: #0F2A35; }
+
+QLabel#PageTitle { font-size: ${page}px; font-weight: 700; color: $text_strong; }
+QLabel#PageSubtitle { font-size: ${body}px; color: $text_muted; }
+QLabel#SectionLabel { font-size: ${caption}px; font-weight: 700; color: $text_subtle; letter-spacing: 1px; }
+QLabel#CardTitle { font-size: ${title}px; font-weight: 700; color: $text; }
+QLabel#BigMetric { font-size: ${metric}px; font-weight: 700; color: $accent; }
+QLabel#Muted { color: $text_muted; font-size: ${caption}px; }
+
+/* Buttons: three roles only. Secondary (default), Primary (one main action per area), Danger (deletes). */
 QPushButton {
-    background-color: #1E293B;
-    color: #F1F5F9;
-    border: 1px solid #334155;
-    border-radius: 6px;
-    padding: 7px 13px;
-    font-weight: 600;
+    background-color: $raised; color: $text;
+    border: 1px solid $border_control; border-radius: ${control_r}px;
+    padding: 7px 14px; font-weight: 600; min-height: 18px;
 }
-QPushButton:hover {
-    background-color: #334155;
-    border-color: #475569;
-}
-QPushButton:disabled {
-    background-color: #0F172A;
-    color: #475569;
-    border-color: #1E293B;
-}
-QPushButton#PrimaryBtn {
-    background-color: #0891B2;
-    color: #FFFFFF;
-    border: 1px solid #06B6D4;
-}
-QPushButton#PrimaryBtn:hover {
-    background-color: #06B6D4;
-}
-QPushButton#PrimaryBtn:disabled {
-    background-color: #0F172A;
-    color: #475569;
-    border-color: #1E293B;
-}
-QPushButton#DangerBtn {
-    background-color: transparent;
-    color: #FCA5A5;
-    border: 1px solid #B91C1C;
-}
-QPushButton#DangerBtn:hover {
-    background-color: #7F1D1D;
-    color: #FFFFFF;
-}
-QPushButton::menu-indicator {
-    subcontrol-position: right center;
-    right: 8px;
-}
-QMenu {
-    background-color: #111827;
-    color: #F1F5F9;
-    border: 1px solid #334155;
-    padding: 4px;
-}
-QMenu::item {
-    padding: 6px 22px 6px 14px;
-    border-radius: 4px;
-}
-QMenu::item:selected {
-    background-color: #164E63;
-}
-QMenu::item:disabled {
-    color: #475569;
-}
-QFrame#StepRow {
-    background-color: #111827;
-    border: 1px solid #1E293B;
-    border-radius: 8px;
-}
-QFrame#StepRow:hover {
-    background-color: #162033;
-    border-color: #0E7490;
-}
-QFrame#DropZone {
-    background-color: #0F172A;
-    border: 2px dashed #334155;
-    border-radius: 9px;
-}
-QFrame#DropZone[hover="true"] {
-    border-color: #22D3EE;
-    background-color: #0F2A35;
-}
+QPushButton:hover { background-color: $raised_hover; }
+QPushButton:pressed { background-color: $surface_alt; }
+QPushButton:focus { border: 2px solid $accent; padding: 6px 13px; }
+QPushButton:disabled { background-color: $surface_alt; color: $text_disabled; border-color: $border; }
+QPushButton#PrimaryBtn { background-color: $primary; color: #FFFFFF; border: 1px solid $primary; }
+QPushButton#PrimaryBtn:hover { background-color: $primary_hover; }
+QPushButton#PrimaryBtn:focus { border: 2px solid $accent; }
+QPushButton#PrimaryBtn:disabled { background-color: $surface_alt; color: $text_disabled; border-color: $border; }
+QPushButton#DangerBtn { background-color: transparent; color: $danger; border: 1px solid $danger; }
+QPushButton#DangerBtn:hover { background-color: $danger_bg; color: #FFFFFF; }
+QPushButton::menu-indicator { image: url("$chevron_down"); subcontrol-position: right center; right: 8px; width: 10px; }
 QPushButton#NavBtn {
-    text-align: left;
-    padding: 8px 11px;
-    border-radius: 6px;
-    border: none;
-    background-color: transparent;
-    color: #94A3B8;
-    font-size: 13px;
-    font-weight: 600;
+    text-align: left; padding: 8px 12px; border-radius: ${control_r}px; border: none;
+    background-color: transparent; color: $text_muted; font-weight: 600;
 }
-QPushButton#NavBtn:hover {
-    background-color: #1E293B;
-    color: #F1F5F9;
+QPushButton#NavBtn:hover { background-color: $raised; color: $text; }
+QPushButton#NavBtn:focus { border: 2px solid $accent; padding: 6px 10px; }
+QPushButton#NavBtn[active="true"] { background-color: $accent_bg; color: $accent; border-left: 3px solid $accent; }
+QPushButton#StepPill { padding: 5px 6px; border-radius: ${control_r}px; font-size: ${caption}px; }
+QPushButton#StepPill[active="true"] { background-color: $primary; color: #FFFFFF; border-color: $accent; }
+QPushButton#IconBtn { padding: 4px; }
+
+QMenu { background-color: $surface; color: $text; border: 1px solid $border_control; padding: 4px; }
+QMenu::item { padding: 6px 22px 6px 14px; border-radius: 4px; }
+QMenu::item:selected { background-color: $accent_bg; }
+QMenu::item:disabled { color: $text_disabled; }
+QMenu::separator { height: 1px; background: $border; margin: 4px 6px; }
+
+/* Inputs */
+QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox, QDateTimeEdit, QPlainTextEdit, QTextEdit {
+    background-color: $surface_alt; color: $text_strong;
+    border: 1px solid $border_control; border-radius: ${control_r}px; padding: 6px 10px;
+    selection-background-color: $primary; selection-color: #FFFFFF;
 }
-QPushButton#NavBtn[active="true"] {
-    background-color: #164E63;
-    color: #22D3EE;
-    border-left: 3px solid #22D3EE;
+QLineEdit:focus, QComboBox:focus, QSpinBox:focus, QDoubleSpinBox:focus, QDateTimeEdit:focus,
+QPlainTextEdit:focus, QTextEdit:focus { border: 1px solid $accent; }
+QLineEdit:disabled, QComboBox:disabled, QSpinBox:disabled, QDoubleSpinBox:disabled {
+    color: $text_disabled; border-color: $border;
 }
-QPushButton#StepPill {
-    padding: 5px 6px;
-    border-radius: 5px;
-    font-size: 11.5px;
-}
-QPushButton#StepPill[active="true"] {
-    background-color: #0891B2;
-    color: #FFFFFF;
-    border-color: #22D3EE;
-}
-QPushButton#IconBtn {
-    padding: 4px;
-}
-QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox, QPlainTextEdit, QTextEdit {
-    background-color: #0F172A;
-    color: #F8FAFC;
-    border: 1px solid #334155;
-    border-radius: 6px;
-    padding: 7px 10px;
-    selection-background-color: #0891B2;
-    selection-color: #FFFFFF;
-}
-QLineEdit:focus, QComboBox:focus, QSpinBox:focus, QDoubleSpinBox:focus, QPlainTextEdit:focus {
-    border: 1px solid #22D3EE;
-}
-QComboBox::drop-down {
-    border: none;
-    width: 24px;
-}
+QComboBox { padding-right: 28px; }
+QComboBox::drop-down { subcontrol-origin: padding; subcontrol-position: center right; width: 26px; border: none; }
+QComboBox::down-arrow { image: url("$chevron_down"); width: 12px; height: 12px; }
 QComboBox QAbstractItemView {
-    background-color: #0F172A;
-    color: #F8FAFC;
-    border: 1px solid #334155;
-    selection-background-color: #164E63;
-    selection-color: #FFFFFF;
+    background-color: $surface_alt; color: $text_strong; border: 1px solid $border_control;
+    selection-background-color: $accent_bg; selection-color: #FFFFFF; outline: 0;
 }
+QSpinBox, QDoubleSpinBox, QDateTimeEdit { padding-right: 24px; }
+QSpinBox::up-button, QDoubleSpinBox::up-button, QDateTimeEdit::up-button {
+    subcontrol-origin: border; subcontrol-position: top right; width: 22px; border: none;
+    border-left: 1px solid $border; border-top-right-radius: ${control_r}px;
+}
+QSpinBox::down-button, QDoubleSpinBox::down-button, QDateTimeEdit::down-button {
+    subcontrol-origin: border; subcontrol-position: bottom right; width: 22px; border: none;
+    border-left: 1px solid $border; border-bottom-right-radius: ${control_r}px;
+}
+QSpinBox::up-button:hover, QDoubleSpinBox::up-button:hover, QSpinBox::down-button:hover,
+QDoubleSpinBox::down-button:hover { background-color: $raised; }
+QSpinBox::up-arrow, QDoubleSpinBox::up-arrow, QDateTimeEdit::up-arrow { image: url("$chevron_up"); width: 10px; height: 10px; }
+QSpinBox::down-arrow, QDoubleSpinBox::down-arrow, QDateTimeEdit::down-arrow { image: url("$chevron_down"); width: 10px; height: 10px; }
+
+QCheckBox { spacing: 8px; color: $text; font-weight: 600; }
+QCheckBox::indicator {
+    width: 16px; height: 16px; border-radius: 4px;
+    border: 1px solid $border_control; background-color: $surface_alt;
+}
+QCheckBox::indicator:hover { border-color: $accent; }
+QCheckBox::indicator:checked { background-color: $primary; border-color: $primary; image: url("$check"); }
+QCheckBox:focus { color: $accent; }
+
 QProgressBar {
-    background-color: #1E293B;
-    border: 1px solid #334155;
-    border-radius: 6px;
-    text-align: center;
-    color: #F8FAFC;
-    font-weight: 700;
-    min-height: 22px;
+    background-color: $raised; border: 1px solid $border_control; border-radius: ${control_r}px;
+    text-align: center; color: $text_strong; font-weight: 700; min-height: 22px;
 }
 QProgressBar::chunk {
-    background-color: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #0891B2, stop:1 #10B981);
+    background-color: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 $primary, stop:1 #10B981);
     border-radius: 5px;
 }
+
 QTableWidget, QListWidget {
-    background-color: #0F172A;
-    alternate-background-color: #111827;
-    color: #F1F5F9;
-    gridline-color: #1E293B;
-    border: 1px solid #1E293B;
-    border-radius: 7px;
+    background-color: $surface_alt; alternate-background-color: $surface; color: $text;
+    gridline-color: $border; border: 1px solid $border; border-radius: ${card_r}px;
 }
-QTableWidget::item, QListWidget::item {
-    background-color: #0F172A;
-    color: #F1F5F9;
-    padding: 6px;
-}
-QTableWidget::item:alternate, QListWidget::item:alternate {
-    background-color: #111827;
-    color: #F1F5F9;
-}
-QTableWidget::item:selected, QListWidget::item:selected {
-    background-color: #164E63;
-    color: #FFFFFF;
-}
+QTableWidget::item, QListWidget::item { padding: 6px; }
+QTableWidget::item:selected, QListWidget::item:selected { background-color: $accent_bg; color: #FFFFFF; }
 QHeaderView::section {
-    background-color: #1E293B;
-    color: #E2E8F0;
-    padding: 7px;
-    border: none;
-    border-bottom: 1px solid #334155;
-    font-weight: 700;
+    background-color: $raised; color: $text; padding: 7px; border: none;
+    border-bottom: 1px solid $border_control; font-weight: 700;
 }
-QTabWidget::pane {
-    border: 1px solid #1E293B;
-    background-color: #111827;
-    border-radius: 7px;
-}
+QTableCornerButton::section { background-color: $raised; border: none; }
+
+QTabWidget::pane { border: 1px solid $border; background-color: $surface; border-radius: ${card_r}px; }
 QTabBar::tab {
-    background-color: #0F172A;
-    color: #94A3B8;
-    padding: 8px 16px;
-    border: 1px solid #1E293B;
-    border-bottom: none;
-    border-top-left-radius: 6px;
-    border-top-right-radius: 6px;
-    font-weight: 600;
+    background-color: $surface_alt; color: $text_muted; padding: 8px 16px;
+    border: 1px solid $border; border-bottom: none;
+    border-top-left-radius: ${control_r}px; border-top-right-radius: ${control_r}px; font-weight: 600;
 }
-QTabBar::tab:selected {
-    background-color: #164E63;
-    color: #22D3EE;
-}
-QSplitter::handle {
-    background-color: #1E293B;
-    width: 3px;
-}
-QScrollArea {
-    border: none;
-    background-color: transparent;
-}
-QCheckBox {
-    spacing: 8px;
-    color: #F1F5F9;
-    font-weight: 600;
-}
+QTabBar::tab:selected { background-color: $accent_bg; color: $accent; }
+QTabBar::tab:hover { color: $text; }
+
+QSplitter::handle { background-color: $border; width: 3px; }
+QScrollArea { border: none; background-color: transparent; }
+QScrollBar:vertical { background: transparent; width: 12px; margin: 2px; }
+QScrollBar::handle:vertical { background: $raised_hover; border-radius: 4px; min-height: 32px; }
+QScrollBar::handle:vertical:hover { background: $border_control; }
+QScrollBar:horizontal { background: transparent; height: 12px; margin: 2px; }
+QScrollBar::handle:horizontal { background: $raised_hover; border-radius: 4px; min-width: 32px; }
+QScrollBar::add-line, QScrollBar::sub-line { width: 0; height: 0; }
+QScrollBar::add-page, QScrollBar::sub-page { background: none; }
 """
+
+
+def build_stylesheet() -> str:
+    from string import Template
+    values = dict(COLORS)
+    values.update(FONT)
+    values.update({"control_r": RADIUS["control"], "card_r": RADIUS["card"]})
+    values.update({
+        "chevron_down": _asset_url("ui_chevron_down.svg"),
+        "chevron_up": _asset_url("ui_chevron_up.svg"),
+        "check": _asset_url("ui_check.svg"),
+    })
+    return Template(_STYLE_TEMPLATE).substitute(values)
+
+
+DARK_STYLESHEET = build_stylesheet()
 
 
 def build_app_icon() -> QIcon:
@@ -423,9 +343,11 @@ def apply_dark_palette(app: QApplication) -> None:
     pal.setColor(QPalette.Text, QColor("#F1F5F9"))
     pal.setColor(QPalette.Button, QColor("#1E293B"))
     pal.setColor(QPalette.ButtonText, QColor("#F1F5F9"))
-    pal.setColor(QPalette.BrightText, QColor("#EF4444"))
-    pal.setColor(QPalette.Highlight, QColor("#0891B2"))
+    pal.setColor(QPalette.BrightText, QColor("#F87171"))
+    pal.setColor(QPalette.Highlight, QColor("#0E7490"))
     pal.setColor(QPalette.HighlightedText, QColor("#FFFFFF"))
+    # Placeholder text ("Paste your API key here...") must stay readable: 6:1 instead of Qt's faint default.
+    pal.setColor(QPalette.PlaceholderText, QColor(COLORS["text_subtle"]))
     app.setPalette(pal)
 
 
@@ -467,7 +389,7 @@ def show_structured_error(
     lay.setSpacing(12)
 
     hdr = QLabel(title)
-    hdr.setStyleSheet("font-size: 17px; font-weight: 700; color: #F87171;")
+    hdr.setStyleSheet("font-size:20px; font-weight: 700; color: #F87171;")
     lay.addWidget(hdr)
 
     what_lbl = QLabel(f"<b>What happened:</b><br>{explanation}")
@@ -508,6 +430,7 @@ def show_structured_error(
     btn_ok.clicked.connect(dlg.accept)
     btns.addWidget(btn_ok)
     lay.addLayout(btns)
+    MainWindow._polish_interaction(dlg)
     dlg.exec()
 
 
@@ -715,6 +638,7 @@ class MainWindow(QMainWindow):
         self.btn_toggle_sidebar.setFixedSize(32, 30)
         self.btn_toggle_sidebar.setCursor(Qt.PointingHandCursor)
         self.btn_toggle_sidebar.setToolTip("Show / hide the step list (Ctrl+B)")
+        self.btn_toggle_sidebar.setAccessibleName("Show or hide the step list")
         self.btn_toggle_sidebar.clicked.connect(self.toggle_sidebar)
         self.shortcut_sidebar = QShortcut(QKeySequence("Ctrl+B"), self)
         self.shortcut_sidebar.activated.connect(self.toggle_sidebar)
@@ -734,8 +658,8 @@ class MainWindow(QMainWindow):
         self.lbl_top_version = QLabel(f"{launcher.APP_VERSION} · {launcher.APP_RELEASE_STAGE.upper()}")
         self.lbl_top_version.setToolTip(f"ALDET {launcher.APP_VERSION_FULL}")
         self.lbl_top_version.setStyleSheet(
-            "background-color: #0C4A6E; color: #7DD3FC; border-radius: 5px; padding: 2px 8px; "
-            "font-size: 11px; font-weight: 700;"
+            "background-color: #0C4A6E; color: #7DD3FC; border-radius: 6px; padding: 2px 8px; "
+            "font-size: 12px; font-weight: 700;"
         )
         tb_h.addWidget(self.lbl_top_version)
 
@@ -831,11 +755,19 @@ class MainWindow(QMainWindow):
         ft_h.addWidget(self.lbl_footer_step, 1)
 
         self.btn_footer_prev = QPushButton("← Back")
+        self.btn_footer_prev.setToolTip("Previous step (Alt+Left)")
         self.btn_footer_prev.clicked.connect(self._on_footer_prev)
         self.btn_footer_next = QPushButton("Next →")
         self.btn_footer_next.setObjectName("PrimaryBtn")
         self.btn_footer_next.setMinimumWidth(170)
+        self.btn_footer_next.setToolTip("Next step (Alt+Right)")
         self.btn_footer_next.clicked.connect(self._on_footer_next)
+        QShortcut(QKeySequence("Alt+Left"), self).activated.connect(
+            lambda: self._on_footer_prev() if self.btn_footer_prev.isVisible() else None
+        )
+        QShortcut(QKeySequence("Alt+Right"), self).activated.connect(
+            lambda: self._on_footer_next() if self.btn_footer_next.isVisible() else None
+        )
         ft_h.addWidget(self.btn_footer_prev)
         ft_h.addWidget(self.btn_footer_next)
         right_v.addWidget(footer)
@@ -843,8 +775,25 @@ class MainWindow(QMainWindow):
         body_h.addLayout(right_v, 1)
         outer_v.addLayout(body_h, 1)
 
+        self._polish_interaction(self)
+        # Start with no control focused, so no focus ring shows until the user presses Tab.
+        self.stack.setFocusPolicy(Qt.ClickFocus)
+        self.stack.setFocus()
         self._refresh_project_identity()
         self.switch_page(PAGE_OVERVIEW)
+
+    @staticmethod
+    def _polish_interaction(root: QWidget) -> None:
+        """Hand cursor on everything clickable. Buttons take focus from the keyboard (Tab) only, so the
+        focus ring appears for keyboard users and a mouse click does not leave a ring behind."""
+        for btn in root.findChildren(QPushButton):
+            btn.setCursor(Qt.PointingHandCursor)
+            btn.setFocusPolicy(Qt.TabFocus)
+        for w in root.findChildren(QComboBox) + root.findChildren(QCheckBox):
+            w.setCursor(Qt.PointingHandCursor)
+        for tbl in root.findChildren(QTableWidget):
+            # Column titles line up with the text below them.
+            tbl.horizontalHeader().setDefaultAlignment(Qt.AlignLeft | Qt.AlignVCenter)
 
     def _fit_to_screen(self) -> None:
         """Opens at a comfortable size that never exceeds the available screen area."""
@@ -1040,7 +989,7 @@ class MainWindow(QMainWindow):
     def _build_projects_page(self) -> QWidget:
         container = QWidget()
         lay = QVBoxLayout(container)
-        lay.setContentsMargins(24, 18, 24, 18)
+        lay.setContentsMargins(SPACE["page_x"], SPACE["page_y"], SPACE["page_x"], SPACE["page_y"])
         lay.setSpacing(12)
         _page_header(
             lay, PAGE_PROJECTS,
@@ -1139,7 +1088,7 @@ class MainWindow(QMainWindow):
         stats = launcher.projects.project_stats(cur)
         desc = html_escape(meta.get("description") or "")
         self.lbl_proj_current.setText(
-            f"<span style='font-size:17px;font-weight:700;color:#F8FAFC;'>{html_escape(meta.get('name', cur.name))}</span>"
+            f"<span style='font-size:20px;font-weight:700;color:#F8FAFC;'>{html_escape(meta.get('name', cur.name))}</span>"
             + (f"<br><span style='color:#94A3B8;'>{desc}</span>" if desc else "")
             + f"<br><span style='color:#94A3B8;'>{stats['articles']} article file(s) · {stats['processed']} processed · "
             f"{stats['prompts']} prompt(s) · {stats['results']} workbook(s) · created "
@@ -1181,7 +1130,7 @@ class MainWindow(QMainWindow):
                         it.setFont(f)
                         it.setForeground(QColor("#22D3EE"))
                 if m.get("archived"):
-                    it.setForeground(QColor("#64748B"))
+                    it.setForeground(QColor("#8896AB"))
                 self.tbl_projects.setItem(row, col, it)
         if items:
             self.tbl_projects.selectRow(select_row)
@@ -1260,6 +1209,7 @@ class MainWindow(QMainWindow):
         b_ok.clicked.connect(_accept)
         inp_name.selectAll()
         inp_name.setFocus()
+        MainWindow._polish_interaction(dlg)
         if dlg.exec() != QDialog.Accepted:
             return None
         return (
@@ -1469,7 +1419,7 @@ class MainWindow(QMainWindow):
     def _build_overview_page(self) -> QWidget:
         container = QWidget()
         lay = QVBoxLayout(container)
-        lay.setContentsMargins(24, 16, 24, 14)
+        lay.setContentsMargins(SPACE["page_x"], SPACE["page_y"], SPACE["page_x"], SPACE["page_y"])
         lay.setSpacing(7)
 
         hero = _make_card("AccentCard")
@@ -1505,6 +1455,7 @@ class MainWindow(QMainWindow):
         how.setTextFormat(Qt.RichText)
         lay.addWidget(how)
 
+        lay.addSpacing(6)
         sec = QLabel("YOUR PROGRESS — CLICK A STEP TO OPEN IT")
         sec.setObjectName("SectionLabel")
         lay.addWidget(sec)
@@ -1526,7 +1477,7 @@ class MainWindow(QMainWindow):
             detail.setWordWrap(True)
             detail.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
             arrow = QLabel("›")
-            arrow.setStyleSheet("color:#64748B; font-size:18px; font-weight:700;")
+            arrow.setStyleSheet("color:#8896AB; font-size:20px; font-weight:700;")
             rl.addWidget(icon)
             rl.addWidget(title)
             rl.addWidget(detail, 1)
@@ -1542,7 +1493,7 @@ class MainWindow(QMainWindow):
         icon, lbl = self.ov_rows[page]
         sym, fg, bg = {
             "done": ("✓", "#6EE7B7", "#064E3B"),
-            "todo": ("!", "#FCD34D", "#78350F"),
+            "todo": ("!", "#FBBF24", "#78350F"),
             "optional": ("–", "#94A3B8", "#1E293B"),
         }[state]
         icon.setText(sym)
@@ -1637,7 +1588,7 @@ class MainWindow(QMainWindow):
     def _build_articles_page(self) -> QWidget:
         container = QWidget()
         lay = QVBoxLayout(container)
-        lay.setContentsMargins(24, 18, 24, 18)
+        lay.setContentsMargins(SPACE["page_x"], SPACE["page_y"], SPACE["page_x"], SPACE["page_y"])
         lay.setSpacing(12)
         _page_header(
             lay, PAGE_ARTICLES,
@@ -1712,7 +1663,7 @@ class MainWindow(QMainWindow):
             it.setData(Qt.UserRole, str(p))
             it.setToolTip(p.name + ("\n\nThis name should be cleaned (step 2 above)." if p.name in unsafe else ""))
             if p.name in unsafe:
-                it.setForeground(QColor("#FCD34D"))
+                it.setForeground(QColor("#FBBF24"))
             try:
                 kb = p.stat().st_size / 1024.0
             except OSError:
@@ -1730,7 +1681,7 @@ class MainWindow(QMainWindow):
             self.btn_normalize.setObjectName("")
         elif unsafe:
             self.lbl_names_status.setText(
-                f"<b>2 · Clean file names</b> &nbsp;<span style='color:#FCD34D;font-weight:700;'>{len(unsafe)} to fix</span><br>"
+                f"<b>2 · Clean file names</b> &nbsp;<span style='color:#FBBF24;font-weight:700;'>{len(unsafe)} to fix</span><br>"
                 "<span style='color:#94A3B8;'>Some names have line breaks, spaces, accents or symbols that can break on "
                 "Windows, cloud folders or the AI upload. You will see the new names before anything is renamed; "
                 "progress already saved is kept.</span>"
@@ -1858,6 +1809,7 @@ class MainWindow(QMainWindow):
             v.addLayout(btns)
             b_cancel.clicked.connect(dlg.reject)
             b_ok.clicked.connect(dlg.accept)
+            MainWindow._polish_interaction(dlg)
             if dlg.exec() != QDialog.Accepted:
                 return
             result = filenames.apply_renames(launcher.PROJECT_DIR, pairs)
@@ -1882,7 +1834,7 @@ class MainWindow(QMainWindow):
     def _build_requirements_page(self) -> QWidget:
         container = QWidget()
         lay = QVBoxLayout(container)
-        lay.setContentsMargins(24, 18, 24, 18)
+        lay.setContentsMargins(SPACE["page_x"], SPACE["page_y"], SPACE["page_x"], SPACE["page_y"])
         lay.setSpacing(12)
 
         _page_header(lay, PAGE_REQUIREMENTS, "Checks that the Python packages for your AI provider and for reading PDF, Word and Excel files are installed.")
@@ -1948,7 +1900,7 @@ class MainWindow(QMainWindow):
             it_stat = QTableWidgetItem(item["status"])
             it_ver = QTableWidgetItem(item["version"])
             it_purp = QTableWidgetItem(item["purpose"])
-            it_stat.setForeground(QColor("#10B981") if item["ok"] == "1" else QColor("#F87171"))
+            it_stat.setForeground(QColor("#34D399") if item["ok"] == "1" else QColor("#F87171"))
             f_bold = it_stat.font()
             f_bold.setBold(True)
             it_stat.setFont(f_bold)
@@ -1959,7 +1911,7 @@ class MainWindow(QMainWindow):
 
         if all_ok:
             self.lbl_req_summary.setText(
-                f"<span style='color:#10B981;font-weight:700;'>ALL REQUIREMENTS VERIFIED ({pname})</span> — "
+                f"<span style='color:#34D399;font-weight:700;'>ALL REQUIREMENTS VERIFIED ({pname})</span> — "
                 "Python runtime, required packages, and workspace folders are ready."
             )
         else:
@@ -2016,7 +1968,7 @@ class MainWindow(QMainWindow):
     def _build_settings_page(self) -> QWidget:
         container = QWidget()
         lay = QVBoxLayout(container)
-        lay.setContentsMargins(24, 18, 24, 18)
+        lay.setContentsMargins(SPACE["page_x"], SPACE["page_y"], SPACE["page_x"], SPACE["page_y"])
         lay.setSpacing(12)
 
         _page_header(lay, PAGE_SETTINGS, "Choose the AI that will read your articles and paste its API key. The key is stored only on this computer (.env).")
@@ -2174,7 +2126,7 @@ class MainWindow(QMainWindow):
         has_k = bool(launcher.get_saved_api_key(pkey))
         if has_k:
             self.lbl_key_status.setText(
-                f"<span style='color:#10B981;font-weight:700;'>{pinfo['env_key']} is saved in .env (click 'Show' to view or paste a new key to replace it)</span>"
+                f"<span style='color:#34D399;font-weight:700;'>{pinfo['env_key']} is saved in .env (click 'Show' to view or paste a new key to replace it)</span>"
             )
         else:
             self.lbl_key_status.setText(
@@ -2275,7 +2227,7 @@ class MainWindow(QMainWindow):
     def action_save_settings(self) -> None:
         s = self._gather_and_persist_settings()
         if s:
-            self.lbl_ping_res.setText("<span style='color:#10B981;font-weight:700;'>Settings saved successfully.</span>")
+            self.lbl_ping_res.setText("<span style='color:#34D399;font-weight:700;'>Settings saved successfully.</span>")
 
     def action_test_connection(self) -> None:
         s = self._gather_and_persist_settings()
@@ -2291,7 +2243,7 @@ class MainWindow(QMainWindow):
         self.btn_ping.setEnabled(True)
         self._refresh_top_ai_badge()
         if ok:
-            self.lbl_ping_res.setText(f"<span style='color:#10B981;font-weight:700;'>Connection OK ({dt:.1f}s) — {msg}</span>")
+            self.lbl_ping_res.setText(f"<span style='color:#34D399;font-weight:700;'>Connection OK ({dt:.1f}s) — {msg}</span>")
         else:
             self.lbl_ping_res.setText("<span style='color:#F87171;font-weight:700;'>Connection test failed.</span>")
             show_structured_error(self, "API Connection Test", msg, open_logs_cb=self.open_developer_logs_tab)
@@ -2304,7 +2256,7 @@ class MainWindow(QMainWindow):
         # No scroll area: the page is laid out to fit the window; text boxes grow and shrink with it.
         container = QWidget()
         lay = QVBoxLayout(container)
-        lay.setContentsMargins(24, 14, 24, 12)
+        lay.setContentsMargins(SPACE["page_x"], SPACE["page_y"], SPACE["page_x"], SPACE["page_y"])
         lay.setSpacing(8)
         _page_header(lay, PAGE_DESIGNER, "Answer 12 short questions; ALDET turns them into a precise extraction prompt.")
 
@@ -2795,6 +2747,7 @@ class MainWindow(QMainWindow):
             btn_c.clicked.connect(dlg.accept)
             dl.addWidget(viewer, 1)
             dl.addWidget(btn_c)
+            MainWindow._polish_interaction(dlg)
             dlg.exec()
         except Exception as e:
             show_structured_error(self, "Preview Prompt", e, exc=e, open_logs_cb=self.open_developer_logs_tab)
@@ -2838,7 +2791,7 @@ class MainWindow(QMainWindow):
     def _build_editor_page(self) -> QWidget:
         page = QWidget()
         lay = QVBoxLayout(page)
-        lay.setContentsMargins(24, 16, 24, 16)
+        lay.setContentsMargins(SPACE["page_x"], SPACE["page_y"], SPACE["page_x"], SPACE["page_y"])
         lay.setSpacing(10)
 
         _page_header(lay, PAGE_EDITOR, "Optional: read and fine-tune the prompt text. The score on the right suggests improvements.")
@@ -3069,7 +3022,7 @@ class MainWindow(QMainWindow):
         for passed, title, tip in checks:
             if passed:
                 parts.append(
-                    f"<div style='margin-bottom:7px;'><span style='color:#10B981;font-weight:700;'>✓ {title}</span></div>"
+                    f"<div style='margin-bottom:7px;'><span style='color:#34D399;font-weight:700;'>✓ {title}</span></div>"
                 )
             else:
                 parts.append(
@@ -3163,7 +3116,7 @@ class MainWindow(QMainWindow):
     def _build_extract_page(self) -> QWidget:
         container = QWidget()
         lay = QVBoxLayout(container)
-        lay.setContentsMargins(24, 16, 24, 16)
+        lay.setContentsMargins(SPACE["page_x"], SPACE["page_y"], SPACE["page_x"], SPACE["page_y"])
         lay.setSpacing(12)
 
         _page_header(lay, PAGE_EXTRACTION, "The AI reads each article and its supplements and writes the data to Excel. "
@@ -3284,7 +3237,7 @@ class MainWindow(QMainWindow):
         st_l.setSpacing(6)
         st_top = QHBoxLayout()
         self.lbl_ext_action = QLabel("Ready to start extraction.")
-        self.lbl_ext_action.setStyleSheet("font-size: 13.5px; font-weight: 700; color: #F8FAFC;")
+        self.lbl_ext_action.setStyleSheet("font-size: 13px; font-weight: 700; color: #F8FAFC;")
         self.lbl_ext_action.setWordWrap(True)
         self.lbl_ext_eta = QLabel("")
         self.lbl_ext_eta.setStyleSheet("font-size: 12px; font-weight: 600; color: #22D3EE;")
@@ -3318,7 +3271,8 @@ class MainWindow(QMainWindow):
         self.ext_log.setMaximumBlockCount(1000)
         self.ext_log.setMinimumHeight(210)
         self.ext_log.setVisible(False)
-        lay.addWidget(self.ext_log, 1)
+        lay.addWidget(self.ext_log, 3)
+        lay.addStretch(1)  # keeps the controls together at the top while the log is hidden
         return _wrap_vertical_scroll(container)
 
     def _on_extract_schedule_changed(self, idx: int) -> None:
@@ -3349,8 +3303,8 @@ class MainWindow(QMainWindow):
         p = Path(p_str)
         xlsx_n, csv_n = launcher.get_expected_output_filenames(p)
         self.lbl_ext_output_file.setText(
-            f"<b style='color:#10B981;'>Results/{xlsx_n}</b> &nbsp;+&nbsp; "
-            f"<code style='color:#22D3EE;'>Results/{csv_n}</code>"
+            f"Results/<b>{html_escape(xlsx_n)}</b> <span style='color:#94A3B8;'>and the same table as "
+            f"{html_escape(Path(csv_n).suffix)}</span>"
         )
 
     def refresh_extract_page(self) -> None:
@@ -3636,7 +3590,7 @@ class MainWindow(QMainWindow):
     def _build_audit_page(self) -> QWidget:
         container = QWidget()
         lay = QVBoxLayout(container)
-        lay.setContentsMargins(24, 16, 24, 16)
+        lay.setContentsMargins(SPACE["page_x"], SPACE["page_y"], SPACE["page_x"], SPACE["page_y"])
         lay.setSpacing(12)
 
         _page_header(lay, PAGE_AUDIT, "Open your Excel table. To check the AI's work, ALDET can add an 'Audit' sheet with a "
@@ -3749,7 +3703,7 @@ class MainWindow(QMainWindow):
     def _build_hours_page(self) -> QWidget:
         container = QWidget()
         lay = QVBoxLayout(container)
-        lay.setContentsMargins(24, 18, 24, 18)
+        lay.setContentsMargins(SPACE["page_x"], SPACE["page_y"], SPACE["page_x"], SPACE["page_y"])
         lay.setSpacing(14)
 
         t = QLabel(step_label(PAGE_HOURS))
@@ -3863,10 +3817,10 @@ class MainWindow(QMainWindow):
                 bg, fg, tag = "#064E3B", "#6EE7B7", "Best"
             elif ld == "moderate":
                 mod_h.append(h)
-                bg, fg, tag = "#78350F", "#FCD34D", "Moderate"
+                bg, fg, tag = "#78350F", "#FBBF24", "Moderate"
             else:
                 peak_h.append(h)
-                bg, fg, tag = "#7F1D1D", "#FCA5A5", "Peak"
+                bg, fg, tag = "#7F1D1D", "#F87171", "Peak"
             border = "2px solid #22D3EE" if h == cur_h else "1px solid #1E293B"
             now_tag = " (NOW)" if h == cur_h else ""
             tile.setText(f"{h:02d}:00{now_tag}\n{tag}")
@@ -3875,9 +3829,9 @@ class MainWindow(QMainWindow):
             )
 
         self.lbl_hrs_legend.setText(
-            f"<span style='color:#10B981;font-weight:700;'>Best / Off-Peak:</span> {launcher._summarize_hour_ranges(best_h)} &nbsp;&nbsp;|&nbsp;&nbsp; "
-            f"<span style='color:#F59E0B;font-weight:700;'>Moderate:</span> {launcher._summarize_hour_ranges(mod_h)} &nbsp;&nbsp;|&nbsp;&nbsp; "
-            f"<span style='color:#EF4444;font-weight:700;'>Peak (Avoid):</span> {launcher._summarize_hour_ranges(peak_h)}"
+            f"<span style='color:#34D399;font-weight:700;'>Best / Off-Peak:</span> {launcher._summarize_hour_ranges(best_h)} &nbsp;&nbsp;|&nbsp;&nbsp; "
+            f"<span style='color:#FBBF24;font-weight:700;'>Moderate:</span> {launcher._summarize_hour_ranges(mod_h)} &nbsp;&nbsp;|&nbsp;&nbsp; "
+            f"<span style='color:#F87171;font-weight:700;'>Peak (Avoid):</span> {launcher._summarize_hour_ranges(peak_h)}"
         )
 
     def action_hours_ping(self) -> None:
@@ -3891,7 +3845,7 @@ class MainWindow(QMainWindow):
     def _on_hours_ping_done(self, ok: bool, msg: str, dt: float) -> None:
         self.btn_hrs_ping.setEnabled(True)
         if ok:
-            self.lbl_hrs_ping.setText(f"<span style='color:#10B981;font-weight:700;'>Available now ({dt:.1f}s) — {msg}</span>")
+            self.lbl_hrs_ping.setText(f"<span style='color:#34D399;font-weight:700;'>Available now ({dt:.1f}s) — {msg}</span>")
         else:
             self.lbl_hrs_ping.setText("<span style='color:#F87171;font-weight:700;'>Unavailable / Error</span>")
             show_structured_error(self, "Live Availability Ping", msg, open_logs_cb=self.open_developer_logs_tab)
@@ -3903,7 +3857,7 @@ class MainWindow(QMainWindow):
     def _build_manage_page(self) -> QWidget:
         page = QWidget()
         lay = QVBoxLayout(page)
-        lay.setContentsMargins(24, 18, 24, 18)
+        lay.setContentsMargins(SPACE["page_x"], SPACE["page_y"], SPACE["page_x"], SPACE["page_y"])
         lay.setSpacing(12)
 
         _page_header(lay, PAGE_MANAGE, "Delete old test runs, or copy an error report to send to the developer.")
@@ -4174,8 +4128,8 @@ def _build_launch_splash() -> QSplashScreen:
     p.setPen(QPen(QColor("#1E293B"), 1))
     p.drawRect(0, 0, w - 1, h - 1)
     grad = QLinearGradient(0, 0, w, 0)
-    grad.setColorAt(0.0, QColor("#0891B2"))
-    grad.setColorAt(1.0, QColor("#10B981"))
+    grad.setColorAt(0.0, QColor("#0E7490"))
+    grad.setColorAt(1.0, QColor("#34D399"))
     p.fillRect(0, 0, w, 3, grad)
 
     logo = QPixmap(str(ICON_PNG_256))
@@ -4196,8 +4150,8 @@ def _build_launch_splash() -> QSplashScreen:
     _text(QRect(36, 184, w - 72, 26), "#E2E8F0", 15, QFont.Weight.Bold, "Starting ALDET\u2026")
     p.fillRect(36, 246, w - 72, 4, QColor("#1E293B"))
     seg = QLinearGradient(36, 0, 36 + (w - 72) * 0.3, 0)
-    seg.setColorAt(0.0, QColor("#0891B2"))
-    seg.setColorAt(1.0, QColor("#10B981"))
+    seg.setColorAt(0.0, QColor("#0E7490"))
+    seg.setColorAt(1.0, QColor("#34D399"))
     p.fillRect(36, 246, int((w - 72) * 0.3), 4, seg)
     p.end()
     return QSplashScreen(pm)

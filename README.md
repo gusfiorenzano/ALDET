@@ -1,6 +1,6 @@
 # ALDET — Academic Literature Data Extractor
 
-![Version](https://img.shields.io/badge/Version-v2.1.0-0891B2?style=flat-square)
+![Version](https://img.shields.io/badge/Version-v2.2.0-0891B2?style=flat-square)
 ![Release Stage](https://img.shields.io/badge/Release_Stage-Beta-38BDF8?style=flat-square)
 ![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?style=flat-square)
 ![GUI](https://img.shields.io/badge/GUI-PySide6--Essentials-41CD52?style=flat-square)
@@ -18,7 +18,7 @@
 Download the pre-packaged archive for your operating system from the **[GitHub Releases](../../releases)** page:
 
 ### Windows
-1. Download **`ALDET_v2.1.0_Beta_Windows.zip`** and extract it anywhere (e.g., `Documents\ALDET`).
+1. Download **`ALDET_v2.2.0_Beta_Windows.zip`** and extract it anywhere (e.g., `Documents\ALDET`).
 2. Double-click **`ALDET.exe`**. A splash screen appears while ALDET opens.
    - **First run:** the same window sets ALDET up automatically (private Python environment in `.venv_win` + components), showing its progress. If Python 3.10+ is not installed, ALDET offers to install it for you (user-only, no administrator rights). This only happens once.
    - **Next runs:** ALDET opens directly. Clicking `ALDET.exe` again while it is open brings the existing window forward.
@@ -27,9 +27,9 @@ Download the pre-packaged archive for your operating system from the **[GitHub R
 3. Tip: right-click `ALDET.exe` → **"Pin to Start"** or **"Send to → Desktop (create shortcut)"**. `ALDET.bat` is kept as a fallback launcher.
 
 ### Linux
-1. Download **`ALDET_v2.1.0_Beta_Linux.tar.gz`** and extract it:
+1. Download **`ALDET_v2.2.0_Beta_Linux.tar.gz`** and extract it:
    ```bash
-   tar -xzf ALDET_v2.1.0_Beta_Linux.tar.gz
+   tar -xzf ALDET_v2.2.0_Beta_Linux.tar.gz
    ```
 2. Double-click **`ALDET.desktop`** *(displayed as **`ALDET`** — on first use in XFCE/GNOME/Ubuntu, right-click → **"Allow Launching"** / **"Permitir iniciar"**)*. A splash screen appears while ALDET opens — no terminal window.
    - **First run:** a setup window creates ALDET's private environment (`.venv`) and installs its components, showing its progress. If your system lacks `python3-venv` (Debian/Ubuntu), ALDET offers to install it (asks for your password). This only happens once.
