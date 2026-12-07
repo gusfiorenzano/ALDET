@@ -4,9 +4,12 @@
 ![Release Stage](https://img.shields.io/badge/Release_Stage-Beta-38BDF8?style=flat-square)
 ![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?style=flat-square)
 ![GUI](https://img.shields.io/badge/GUI-PySide6--Essentials-41CD52?style=flat-square)
+![Built With](https://img.shields.io/badge/Vibe--Coded_With-Gemini_%26_Antigravity-8B5CF6?style=flat-square)
 ![License](https://img.shields.io/badge/License-MIT-10B981?style=flat-square)
 
 **ALDET** (**Academic Literature Data Extractor**) is a cross-disciplinary desktop application for designing structured literature data extraction protocols across **any academic field** (Humanities, Social Sciences, Medicine, Biological Sciences, Exact Sciences, Engineering, Law, Economics, etc.) and running automated multi-provider AI extraction into an auditable **6-sheet Excel workbook** plus a UTF-8 **`.csv` export**.
+
+> **Development Note:** This project was **vibe-coded using Google Gemini and Antigravity** — designed iteratively through human-in-the-loop research workflows, testing, and prompt/code refinement.
 
 ---
 
