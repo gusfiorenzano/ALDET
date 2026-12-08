@@ -2283,8 +2283,9 @@ class MainWindow(QMainWindow):
         btns_h = QHBoxLayout()
         btn_save_s = QPushButton("Save")
         btn_save_s.clicked.connect(self.action_save_settings)
-        self.btn_ping = QPushButton("Save && Test Connection")
+        self.btn_ping = QPushButton("Test Connection")
         self.btn_ping.setObjectName("PrimaryBtn")
+        self.btn_ping.setToolTip("Saves your settings first, then sends one tiny request to check the key and model.")
         self.btn_ping.clicked.connect(self.action_test_connection)
         self.lbl_ping_res = QLabel("")
         self.lbl_ping_res.setWordWrap(True)
@@ -2983,8 +2984,7 @@ class MainWindow(QMainWindow):
         self.wizard_step = idx
         self.wiz_stack.setCurrentIndex(idx)
         self.btn_wiz_prev.setEnabled(idx > 0)
-        self.btn_wiz_next.setText("Save Prompt  ✓" if idx == last else "Next Question  →")
-        self.btn_wiz_next.setToolTip("Save to Prompts/" if idx == last else "Next question (Ctrl+PgDown)")
+        self.btn_wiz_next.setEnabled(idx < last)  # saving lives only in the top bar
         self.lbl_wiz_pos.setText(f"Question {idx + 1} of {len(self.WIZ_STEPS)} · {self.WIZ_STEPS[idx].split(' ', 1)[1]}")
         if idx == last and self.inp_xlsx_name.text().strip() in ("", "Extracted_Research_Database.xlsx"):
             slug = re.sub(r"[^a-z0-9]+", "_", self.inp_domain.text().lower()).strip("_")[:35] or "research"
@@ -2995,9 +2995,7 @@ class MainWindow(QMainWindow):
             b.style().polish(b)
 
     def _on_wizard_next(self) -> None:
-        if self.wizard_step >= len(self.WIZ_STEPS) - 1:
-            self.action_save_wizard_prompt()
-        else:
+        if self.wizard_step < len(self.WIZ_STEPS) - 1:
             self._goto_wizard_step(self.wizard_step + 1)
 
     def refresh_wizard_prompt_selector(self) -> None:
