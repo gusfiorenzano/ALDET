@@ -1,6 +1,6 @@
 # ALDET — Academic Literature Data Extractor
 
-![Version](https://img.shields.io/badge/Version-v2.2.0-0891B2?style=flat-square)
+![Version](https://img.shields.io/badge/Version-v2.3.0-0891B2?style=flat-square)
 ![Release Stage](https://img.shields.io/badge/Release_Stage-Beta-38BDF8?style=flat-square)
 ![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?style=flat-square)
 ![GUI](https://img.shields.io/badge/GUI-PySide6--Essentials-41CD52?style=flat-square)
@@ -13,12 +13,23 @@
 
 ---
 
+## What's New in v2.3.0 (Beta)
+
+- **Universal Prompt Designer** — 14 field-neutral questions (what one row is, special cases, look-alike measurements never to mix, derived outcomes, forbidden assumptions, column groups…) produce a structured, AI-optimized extraction prompt for any discipline, with clinical, experimental, social/qualitative and universal starting templates.
+- **Guided saving** — Save sits at the top of the Designer and is highlighted on the last question; the page shows whether your work is saved, and leaving the Designer or Prompt Editor with unsaved changes asks whether to save first. After saving, ALDET tells you what to do next.
+- **Supplement markers** — add `_supplement` to a file name (or use **Mark as Supplement of...** in Step 04) so ALDET reads the file as supplementary material of the right article; unlinked supplements are highlighted.
+- **Smarter Prompt Editor coach** — prioritized tips (critical / important / polish) with why, how to fix, an example and the exact columns concerned.
+- **Unfrozen spreadsheets** — the Excel sheets no longer freeze header rows or columns.
+- Sidebar toggle now lives inside the sidebar; all generated prompts are written in English.
+
+---
+
 ## Download & Quick Start (Windows & Linux)
 
 Download the pre-packaged archive for your operating system from the **[GitHub Releases](../../releases)** page:
 
 ### Windows
-1. Download **`ALDET_v2.2.0_Beta_Windows.zip`** and extract it anywhere (e.g., `Documents\ALDET`).
+1. Download **`ALDET_v2.3.0_Beta_Windows.zip`** and extract it anywhere (e.g., `Documents\ALDET`).
 2. Double-click **`ALDET.exe`**. A splash screen appears while ALDET opens.
    - **First run:** the same window sets ALDET up automatically (private Python environment in `.venv_win` + components), showing its progress. If Python 3.10+ is not installed, ALDET offers to install it for you (user-only, no administrator rights). This only happens once.
    - **Next runs:** ALDET opens directly. Clicking `ALDET.exe` again while it is open brings the existing window forward.
@@ -27,9 +38,9 @@ Download the pre-packaged archive for your operating system from the **[GitHub R
 3. Tip: right-click `ALDET.exe` → **"Pin to Start"** or **"Send to → Desktop (create shortcut)"**. `ALDET.bat` is kept as a fallback launcher.
 
 ### Linux
-1. Download **`ALDET_v2.2.0_Beta_Linux.tar.gz`** and extract it:
+1. Download **`ALDET_v2.3.0_Beta_Linux.tar.gz`** and extract it:
    ```bash
-   tar -xzf ALDET_v2.2.0_Beta_Linux.tar.gz
+   tar -xzf ALDET_v2.3.0_Beta_Linux.tar.gz
    ```
 2. Double-click **`ALDET.desktop`** *(displayed as **`ALDET`** — on first use in XFCE/GNOME/Ubuntu, right-click → **"Allow Launching"** / **"Permitir iniciar"**)*. A splash screen appears while ALDET opens — no terminal window.
    - **First run:** a setup window creates ALDET's private environment (`.venv`) and installs its components, showing its progress. If your system lacks `python3-venv` (Debian/Ubuntu), ALDET offers to install it (asks for your password). This only happens once.
@@ -60,6 +71,8 @@ Download the pre-packaged archive for your operating system from the **[GitHub R
 | **`Screening`** | Inventory of all input files, supplements, inclusion/exclusion decisions, and duplicate detection |
 | **`Evidence`** | Exact provenance (`PDF_Page`, `Section`, `Table_Figure`, verbatim `Short_Excerpt`) for extracted values |
 | **`Audit`** | Random stratified sample of full rows with human verification dropdowns |
+
+Sheets open without frozen rows or columns, so you can scroll, sort and filter freely.
 
 ---
 
@@ -107,7 +120,7 @@ The **Home** page shows a checklist of the eight steps, marks what is done and o
 2. **02 · System Check** — Verifies only the packages needed for your chosen AI provider, with 1-click installation.
 3. **03 · AI & API Key** — Provider, model, free backup models, rate limits (`RPM`/`TPM`/`RPD`) and API key, with a live connection test.
 4. **04 · Articles** — Add articles and supplements (button or drag and drop), see the list, and clean unsafe file names. The list shows how each file is read (**Article** or **Supplement of …**). A file is supplementary when its name carries a marker — `_supplement` at the end (recommended, e.g. `Smith2020.pdf` + `Smith2020_supplement.xlsx`), or `SI`, `ESM`, `supplementary`, `supporting information`, `MOESM`, `mmc1`. **Mark as Supplement of...** adds the marker for the selected files and links them to the article you choose; **Unmark** turns a file back into an article.
-5. **05 · Prompt Designer** — 14 short questions (topic, goal, screening, what one row is, special cases, columns, measurements never to mix, derived outcomes, forbidden assumptions, units, sources, pitfalls, file names); start from a discipline template, one of your saved prompts, or a blank form. Save and Preview sit at the top of the page; all extracted text is written in English, and the audit share is set in step 08.
+5. **05 · Prompt Designer** — 14 short questions (topic, goal, screening, what one row is, special cases, columns, measurements never to mix, derived outcomes, forbidden assumptions, units, sources, pitfalls, file names); start from a discipline template, one of your saved prompts, or a blank form. **Previous / Next** only move between questions; **Save** and Preview sit at the top of the page, Save is highlighted on the last question, and a status label shows whether your answers are saved (leaving with unsaved changes asks first). After saving, choose **Run Extraction**, **Open in Prompt Editor** or stay. All extracted text is written in English, and the audit share is set in step 08.
 6. **06 · Prompt Editor** *(optional)* — Edit the prompt text with a live quality score and prioritized tips (critical / important / polish), each with why it matters, how to fix it, an example, and the exact columns concerned; section jump and Find/Replace; **Open in Word** edits the `.docx`, and the changes are loaded when you return to ALDET.
 7. **07 · Run Extraction** — Hash-cached PDF reading, reference-list trimming, per-article checkpoints (pause and resume any time), rate limiting, retries, progress + ETA and scheduling.
 8. **08 · Audit & Results** — Open the Excel workbook and add a random-sample **`Audit`** sheet to check the AI's work.
