@@ -124,12 +124,16 @@ def read_prompt_elements(prompt_path: Path) -> Tuple[List[Tuple[str, Any]], str]
                 for ln in lines:
                     elements.append(("p", ln))
 
+    def _marker(text: str) -> str:
+        # Tolerates decorated markers such as '=== START OF OPERATIONAL PROMPT ==='.
+        return text.strip().strip("=#*:-_ \t").strip().lower()
+
     start_idx = next(
-        (i for i, (t, c) in enumerate(elements) if t == "p" and c.strip().lower() in START_MARKERS),
+        (i for i, (t, c) in enumerate(elements) if t == "p" and _marker(c) in START_MARKERS),
         0,
     )
     end_idx = next(
-        (i for i, (t, c) in enumerate(elements) if t == "p" and c.strip().lower() in END_MARKERS),
+        (i for i, (t, c) in enumerate(elements) if t == "p" and _marker(c) in END_MARKERS),
         len(elements) - 1,
     )
     op_elements = elements[start_idx : end_idx + 1]
@@ -699,8 +703,16 @@ def wait_until_start_time(start_dt: datetime.datetime) -> bool:
 
 
 SUPPLEMENTARY_PATTERNS = [
-    r'supplement', r'suppl', r'_si[\._]', r'^si[\._]', r'supporting_info',
-    r'supporting_information', r'esm[\._]', r'_esm[\._]', r'sdata'
+    # A supplement word as a marker: at the start or the end of the name (optionally numbered),
+    # "supplementary" anywhere, or "supplement" followed by figures/tables/data/material...
+    # A title such as "Dietary_supplement_use" or "Water_supply" is NOT a supplement.
+    r'^(?:supplement|suppl|supp|si|esm)(?:[_\-. ]|\d|$)',
+    r'(?:^|[_\-. ])(?:supplementary|supplement|suppl|supp|si|esm)(?:[_\-. ]*\d+)?\.[a-z0-9]{1,5}$',
+    r'(?:^|[_\-. ])(?:supplementary|supplementar[a-z]*|suplementar[a-z]*)(?:[_\-. ]|$)',  # en/pt/es adjective forms
+    r'(?:^|[_\-. ])(?:supplement|suppl|supp)[_\-. ]*(?:figures?|tables?|data|materials?|info|information|files?|s?\d+)(?:[_\-. ]|$)',
+    r'supporting[_\-. ]*info',
+    r'(?:^|[_\-. ])mmc\d+\.',   # Elsevier: 1-s2.0-...-mmc1.pdf
+    r'moesm\d',                  # Springer: ..._MOESM1_ESM.pdf
 ]
 
 SUPPORTED_EXTENSIONS = {
@@ -970,7 +982,18 @@ def catalog_input_files(input_dir: Path) -> Tuple[List[Path], Dict[str, List[Pat
     main_papers = sorted([f for f in all_files if not is_supplementary_file(f)], key=lambda x: x.name)
     main_to_supps: Dict[str, List[Path]] = {m.name: [] for m in main_papers}
 
+    marker_suffix = re.compile(
+        r"[_\-. ]+(?:supplementary|supplement|suppl|supp|si|esm)"
+        r"(?:[_\-. ]*(?:materials?|data|info|information|file))?(?:[_\-. ]*\d+)?$",
+        re.IGNORECASE,
+    )
     for s in supp_files:
+        # Explicit marker ('<article name>_supplement', '_supplement_2', ...): exact link.
+        base = marker_suffix.sub("", s.stem).lower()
+        exact = [m for m in main_papers if m.stem.lower() == base]
+        if exact:
+            main_to_supps[exact[0].name].append(s)
+            continue
         s_stem_norm = normalize_text_for_matching(s.stem)
         s_snippet_norm = normalize_text_for_matching(extract_docx_snippet(s) if s.suffix.lower() == '.docx' else "")
         best_main, best_score = None, 0.0
@@ -2593,7 +2616,7 @@ def style_workbook(wb: openpyxl.Workbook) -> None:
         if sheet.max_row < 1 or not sheet.cell(1, 1).value:
             continue
 
-        sheet.freeze_panes = "D2" if sheet.title in ("Database", "Audit") else "B2"
+        sheet.freeze_panes = None  # no frozen rows/columns: workbooks scroll freely
         sheet.auto_filter.ref = sheet.dimensions
         sheet.row_dimensions[1].height = 28
         hdr_fill = PatternFill(start_color=hdr_hex, end_color=hdr_hex, fill_type="solid")

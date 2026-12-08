@@ -729,6 +729,8 @@ def run_standalone_excel_audit(excel_path: Path, percent: int = 20, seed: int = 
         print(f"  [Error] Workbook '{excel_path.name}' does not contain a 'Database' sheet.")
         return False
 
+    for ws_any in wb.worksheets:
+        ws_any.freeze_panes = None  # older workbooks may still have frozen panes
     ws_base = wb["Database"]
     if ws_base.max_row <= 1:
         print("  [Notice] 'Database' sheet has no extracted rows yet.")
@@ -778,7 +780,7 @@ def run_standalone_excel_audit(excel_path: Path, percent: int = 20, seed: int = 
 
     # Style the new Audit sheet cleanly (Navy for copied Database columns, Brown for Audit columns)
     ws_audit.sheet_properties.tabColor = "833C0C"
-    ws_audit.freeze_panes = "D2"
+    ws_audit.freeze_panes = None
     ws_audit.auto_filter.ref = ws_audit.dimensions
     ws_audit.row_dimensions[1].height = 28
 

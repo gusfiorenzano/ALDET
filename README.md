@@ -101,14 +101,14 @@ Each study lives in its own **project**, so you can work on several reviews with
 
 ## Guided Workflow
 
-The **Home** page shows a checklist of the eight steps, marks what is done and opens the next thing to do. The sidebar lists the same steps (it folds away by itself on narrow windows; **Ctrl+B** shows or hides it), and **Back / Next** at the bottom walks through them in order.
+The **Home** page shows a checklist of the eight steps, marks what is done and opens the next thing to do. The sidebar lists the same steps; its toggle button sits at the top of the sidebar itself, and collapsing it leaves a slim rail with that button (it also folds by itself on narrow windows; **Ctrl+B** toggles it), and **Back / Next** at the bottom walks through them in order.
 
 1. **01 · Project** — Pick, create or duplicate the study you are working on.
 2. **02 · System Check** — Verifies only the packages needed for your chosen AI provider, with 1-click installation.
 3. **03 · AI & API Key** — Provider, model, free backup models, rate limits (`RPM`/`TPM`/`RPD`) and API key, with a live connection test.
-4. **04 · Articles** — Add articles and supplements (button or drag and drop), see the list, and clean unsafe file names.
-5. **05 · Prompt Designer** — 12 short questions; start from a discipline template, one of your saved prompts, or a blank form.
-6. **06 · Prompt Editor** *(optional)* — Edit the prompt text with a live quality score, section jump and Find/Replace; **Open in Word** edits the `.docx`, and the changes are loaded when you return to ALDET.
+4. **04 · Articles** — Add articles and supplements (button or drag and drop), see the list, and clean unsafe file names. The list shows how each file is read (**Article** or **Supplement of …**). A file is supplementary when its name carries a marker — `_supplement` at the end (recommended, e.g. `Smith2020.pdf` + `Smith2020_supplement.xlsx`), or `SI`, `ESM`, `supplementary`, `supporting information`, `MOESM`, `mmc1`. **Mark as Supplement of...** adds the marker for the selected files and links them to the article you choose; **Unmark** turns a file back into an article.
+5. **05 · Prompt Designer** — 14 short questions (topic, goal, screening, what one row is, special cases, columns, measurements never to mix, derived outcomes, forbidden assumptions, units, sources, pitfalls, output); start from a discipline template, a worked example, one of your saved prompts, or a blank form.
+6. **06 · Prompt Editor** *(optional)* — Edit the prompt text with a live quality score and prioritized tips (critical / important / polish), each with why it matters, how to fix it, an example, and the exact columns concerned; section jump and Find/Replace; **Open in Word** edits the `.docx`, and the changes are loaded when you return to ALDET.
 7. **07 · Run Extraction** — Hash-cached PDF reading, reference-list trimming, per-article checkpoints (pause and resume any time), rate limiting, retries, progress + ETA and scheduling.
 8. **08 · Audit & Results** — Open the Excel workbook and add a random-sample **`Audit`** sheet to check the AI's work.
 
