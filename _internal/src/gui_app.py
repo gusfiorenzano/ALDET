@@ -195,6 +195,9 @@ QPushButton#NavBtn[active="true"] { background-color: $accent_bg; color: $accent
 QPushButton#StepPill { padding: 5px 6px; border-radius: ${control_r}px; font-size: ${caption}px; }
 QPushButton#StepPill[active="true"] { background-color: $primary; color: #FFFFFF; border-color: $accent; }
 QPushButton#IconBtn { padding: 4px; }
+QPushButton#WizNavBtn { border: 2px solid $accent; color: $accent; }
+QPushButton#WizNavBtn:hover { background-color: $accent_bg; }
+QPushButton#WizNavBtn:disabled { border: 1px solid $border; color: $text_disabled; background-color: $surface_alt; }
 
 QMenu { background-color: $surface; color: $text; border: 1px solid $border_control; padding: 4px; }
 QMenu::item { padding: 6px 22px 6px 14px; border-radius: 4px; }
@@ -1195,7 +1198,7 @@ class MainWindow(QMainWindow):
             v.addWidget(lbl)
         form = QFormLayout()
         inp_name = QLineEdit(name)
-        inp_name.setPlaceholderText("e.g. Lignin – Pickering Emulsions")
+        inp_name.setPlaceholderText("e.g. Mindfulness interventions in schools")
         inp_name.setMaxLength(80)
         inp_desc = QPlainTextEdit(description)
         inp_desc.setPlaceholderText("Optional: research question, review scope, collaborators...")
@@ -2476,7 +2479,7 @@ class MainWindow(QMainWindow):
 
     WIZ_STEPS = [
         "1 Topic", "2 Goal", "3 Include", "4 Exclude", "5 Rows", "6 Special cases", "7 Columns",
-        "8 Keep apart", "9 Derived", "10 Rigor", "11 Units", "12 Sources", "13 Pitfalls", "14 Save",
+        "8 Keep apart", "9 Derived", "10 Rigor", "11 Units", "12 Sources", "13 Pitfalls", "14 File names",
     ]
 
     def _build_wizard_page(self) -> QWidget:
@@ -2503,9 +2506,18 @@ class MainWindow(QMainWindow):
         self.lbl_wiz_loaded = QLabel("")
         self.lbl_wiz_loaded.setObjectName("Muted")
         self.lbl_wiz_loaded.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        btn_preview = QPushButton("Preview")
+        btn_preview.setToolTip("Show the full prompt text that will be sent to the AI.")
+        btn_preview.clicked.connect(self.action_preview_prompt)
+        self.btn_wiz_save = QPushButton("Save Prompt")
+        self.btn_wiz_save.setObjectName("PrimaryBtn")
+        self.btn_wiz_save.setToolTip("Save to Prompts/. You can save at any question; unanswered ones keep sensible defaults.")
+        self.btn_wiz_save.clicked.connect(self.action_save_wizard_prompt)
         bar.addWidget(self.cmb_start_from, 2)
         bar.addWidget(btn_load)
         bar.addWidget(self.lbl_wiz_loaded, 1)
+        bar.addWidget(btn_preview)
+        bar.addWidget(self.btn_wiz_save)
         lay.addLayout(bar)
 
         # Question tabs (2 rows of 7). They also show where you are, so no separate progress bar.
@@ -2535,26 +2547,31 @@ class MainWindow(QMainWindow):
             box.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Ignored)
             box.setMinimumHeight(56)
 
+        # Question navigation: large, high-contrast buttons on both sides, with the position in between.
         nav_h = QHBoxLayout()
-        self.btn_wiz_prev = QPushButton("← Previous Question")
+        nav_h.setSpacing(12)
+        self.btn_wiz_prev = QPushButton("←  Previous Question")
+        self.btn_wiz_prev.setObjectName("WizNavBtn")
+        self.btn_wiz_prev.setStyleSheet("font-size: 15px;")
+        self.btn_wiz_prev.setMinimumSize(220, 42)
+        self.btn_wiz_prev.setToolTip("Previous question (Ctrl+PgUp)")
         self.btn_wiz_prev.clicked.connect(lambda: self._goto_wizard_step(max(0, self.wizard_step - 1)))
-        self.btn_wiz_next = QPushButton("Next Question →")
-        self.btn_wiz_next.clicked.connect(
-            lambda: self._goto_wizard_step(min(len(self.WIZ_STEPS) - 1, self.wizard_step + 1))
+        self.btn_wiz_next = QPushButton("Next Question  →")
+        self.btn_wiz_next.setObjectName("PrimaryBtn")
+        self.btn_wiz_next.setStyleSheet("font-size: 15px;")
+        self.btn_wiz_next.setMinimumSize(220, 42)
+        self.btn_wiz_next.setToolTip("Next question (Ctrl+PgDown)")
+        self.btn_wiz_next.clicked.connect(self._on_wizard_next)
+        self.lbl_wiz_pos = QLabel("")
+        self.lbl_wiz_pos.setObjectName("Muted")
+        self.lbl_wiz_pos.setAlignment(Qt.AlignCenter)
+        QShortcut(QKeySequence("Ctrl+PgUp"), container).activated.connect(
+            lambda: self._goto_wizard_step(max(0, self.wizard_step - 1))
         )
-        btn_preview = QPushButton("Preview")
-        btn_preview.setToolTip("Show the full prompt text that will be sent to the AI.")
-        btn_preview.clicked.connect(self.action_preview_prompt)
-        self.btn_wiz_save = QPushButton("Save Prompt")
-        self.btn_wiz_save.setObjectName("PrimaryBtn")
-        self.btn_wiz_save.setToolTip("Save to Prompts/. You can save at any question; unanswered ones keep sensible defaults.")
-        self.btn_wiz_save.clicked.connect(self.action_save_wizard_prompt)
-
+        QShortcut(QKeySequence("Ctrl+PgDown"), container).activated.connect(self._on_wizard_next)
         nav_h.addWidget(self.btn_wiz_prev)
+        nav_h.addWidget(self.lbl_wiz_pos, 1)
         nav_h.addWidget(self.btn_wiz_next)
-        nav_h.addStretch(1)
-        nav_h.addWidget(btn_preview)
-        nav_h.addWidget(self.btn_wiz_save)
         lay.addLayout(nav_h)
 
         self._load_cfg_into_wizard_widgets()
@@ -2602,15 +2619,16 @@ class MainWindow(QMainWindow):
             "Name your academic field and the precise subject of the articles you will extract.",
             [
                 "Clinical Psychology — CBT interventions for adolescent anxiety",
-                "History — 19th-century labor movements in Latin America",
-                "Materials Science — Pickering emulsions stabilized by lignin particles",
+                "Ecology — effects of urbanization on pollinator diversity",
+                "Economics — minimum wage increases and employment",
+                "Materials Science — biodegradable polymer films for food packaging",
             ],
             why="The field sets the AI's expert vocabulary; the topic is how it recognizes relevant data.",
         )
         self.inp_field = QLineEdit()
-        self.inp_field.setPlaceholderText("e.g. Materials Science and Colloid Chemistry")
+        self.inp_field.setPlaceholderText("e.g. Public Health")
         self.inp_domain = QLineEdit()
-        self.inp_domain.setPlaceholderText("e.g. Pickering emulsions stabilized by lignin-containing particles")
+        self.inp_domain.setPlaceholderText("e.g. School-based physical activity programs for children")
         f = QFormLayout()
         f.setSpacing(10)
         f.addRow("Academic field:", self.inp_field)
@@ -2624,8 +2642,9 @@ class MainWindow(QMainWindow):
             2, "Research goal and how the data will be used",
             "Which question must the finished table answer, and what analysis will you run on it?",
             [
-                "Relate particle properties and emulsification conditions to droplet size and 24 h stability.",
                 "Compare treatment effectiveness, dosage, and dropout rates across randomized trials.",
+                "Relate processing conditions to the mechanical properties of the produced material.",
+                "Map which theories and methods are used to study a policy across countries.",
             ],
             why="The intended analysis changes what the AI must preserve: effect sizes and n for meta-analysis, "
                 "one clean numeric variable per column for modeling, verbatim quotes for qualitative synthesis.",
@@ -2646,8 +2665,9 @@ class MainWindow(QMainWindow):
             3, "Which articles to INCLUDE",
             "Objective eligibility rules: study type, population or material, design, and the minimum data an article must report.",
             [
-                "Primary experimental studies testing emulsions stabilized by lignin-containing particles as primary stabilizer or co-stabilizer.",
                 "Original clinical studies reporting quantitative patient outcomes, published after 2015.",
+                "Field studies measuring species richness in urban and rural sites.",
+                "Laboratory studies reporting at least one measured property of the produced material.",
             ],
             why="Clear criteria let the AI classify every file in the Screening sheet instead of extracting off-topic papers.",
         )
@@ -2662,8 +2682,9 @@ class MainWindow(QMainWindow):
             "Excluded studies are logged in Screening with zero Database rows. Then list the near-misses that look "
             "relevant but are not (or are), with the decision you want — one per line.",
             [
-                "Only pure nanocellulose (CNC, CNF) without lignin particles -> Out of scope, zero rows.",
                 "Conference abstracts that repeat a full paper in the batch -> Duplicate.",
+                "Modeling studies that only reuse data from another included study -> Out of scope.",
+                "Mixed populations where the target group is reported separately -> Included (target group only).",
             ],
             why="Models are least consistent on borderline papers; an explicit decision for each makes screening reproducible.",
         )
@@ -2680,9 +2701,9 @@ class MainWindow(QMainWindow):
             5, "What is ONE row of your table?",
             "Define the unit of one row, what makes a new row, and what must NOT become a new row.",
             [
-                "One row = one tested emulsion formulation (prefix FORM -> FORM-001)",
-                "New row when: lignin type, particle concentration, pH, oil, or oil-to-water ratio changes",
-                "Not a new row: the same formulation measured at day 0, 1, 7 (time-qualified columns), replicates",
+                "One row = one treatment arm (prefix ARM) / one sampling site (SITE) / one tested sample (EXP)",
+                "New row when: the intervention, dose, population subgroup, site, or experimental condition changes",
+                "Not a new row: the same unit measured at several time points (time-qualified columns), replicates",
             ],
             why="This is the most common source of extraction errors: collapsed series or replicates split into rows.",
         )
@@ -2712,9 +2733,9 @@ class MainWindow(QMainWindow):
             6, "Special cases and boundary rules",
             "How to handle controls, failed or negative results, and systems at the edge of your scope — one rule per line.",
             [
-                "Keep failed preparations as rows with Formation = 0 (not NaN).",
-                "When the emulsion is later dried into a film, extract only the liquid emulsion.",
-                "Water-in-water systems have no oil: NaN in every oil column.",
+                "Keep control and placebo groups as their own rows, tagged in Record_Type.",
+                "Keep failed or null results as rows (outcome recorded as failure, not NaN).",
+                "When a sample is later processed into another product, extract only the stage your topic covers.",
             ],
             why="Without these rules the AI drops controls and failures (biasing your data) or extracts the wrong stage of a process.",
         )
@@ -2727,10 +2748,10 @@ class MainWindow(QMainWindow):
             7, "Columns of the Database (variables to extract)",
             "IDs, title, authors, year, DOI, summary, replicates and provenance columns are added automatically. "
             "Group related columns (each group becomes a section of the prompt). Put units in parentheses, "
-            "e.g. 'Droplet_D32 (µm)', and for categories list the allowed values in the rule.",
+            "e.g. 'Temperature (°C)', and for categories list the allowed values in the rule.",
             [
-                "Group: Emulsion Results | Emulsion_Type | Allowed values: O/W, W/O, W/W, Multiple, or NaN.",
-                "Group: Particles | Particle_Diameter_DLS (nm) | Lignin particle size by DLS only; never droplet sizes.",
+                "Group: Study Design | Study_Design | Allowed values: RCT, Cohort, Case-control, Cross-sectional, or NaN.",
+                "Group: Outcomes | Follow_Up (months) | Time from baseline to the outcome measurement for this row.",
             ],
         )
         self.tbl_cols = QTableWidget(0, 3)
@@ -2764,9 +2785,9 @@ class MainWindow(QMainWindow):
             "List look-alike measurements that belong to different entities, methods, or moments (one per line). "
             "Then list columns the AI must never add, separated by ';'.",
             [
-                "Particle size (DLS) vs. emulsion droplet size (D32): never copy one into the other.",
-                "pH of synthesis vs. pH of characterization vs. pH of the emulsion.",
-                "Prohibited columns: Emulsion_Viscosity (mPa·s); Shear_Rate (s⁻¹)",
+                "Baseline value vs. follow-up value vs. change from baseline.",
+                "Property of the raw material vs. property of the final product.",
+                "Prohibited columns: Funding_Source; Journal_Impact_Factor",
             ],
             why="Putting a value in a right-sounding but wrong column is the error models make most often.",
         )
@@ -2786,8 +2807,8 @@ class MainWindow(QMainWindow):
             "Columns the AI computes from extracted values with a fixed decision rule, e.g. a yes/no outcome. "
             "Write the rule so two people would always get the same answer, including when to write NaN.",
             [
-                "Stable_24h | 1 = no coalescence up to 24 h (creaming alone counts as stable); 0 = failure at or before 24 h; NaN = monitored < 24 h or not reported.",
                 "Responder | 1 = symptom score reduced by >= 50% at the primary time point; 0 = less; NaN = not reported.",
+                "Meets_Standard | 1 = measured value within the regulatory limit stated in the study; 0 = above it; NaN = limit or value not reported.",
             ],
             why="An explicit decision matrix turns a subjective judgement into a reproducible variable for analysis.",
         )
@@ -2815,8 +2836,8 @@ class MainWindow(QMainWindow):
             10, "Inference rules and forbidden assumptions",
             "May the AI compute values (e.g. a percentage from counts)? Which 'reasonable defaults' must it never assume?",
             [
-                "Never assume room temperature = 25 °C or density = 1 g/cm³.",
-                "Never infer the plant species from a commercial lignin name.",
+                "Never assume room temperature = 25 °C or any other unstated default condition.",
+                "Never infer the age, sex, or country of participants from the authors' affiliations.",
                 "Never assume an SD when only an SE or CI is reported.",
             ],
             why="Models fill gaps with plausible defaults; naming them is the most effective way to stop it.",
@@ -2895,8 +2916,8 @@ class MainWindow(QMainWindow):
         )
         self.inp_pitfalls = self._lines_box("One pitfall per line")
         self.inp_fewshot = self._lines_box(
-            "Example: Table 2 reports 'L2: 1.0 wt% LNP, pH 7, D32 = 4.2 ± 0.3 µm'. Expected: Aqueous_Phase_pH = 7; "
-            "Droplet_D32_D0 (µm) = 4.2; Result_Dispersion = 0.3; Dispersion_Type = NaN (± not defined)."
+            "Example: Table 2 reports 'Group B (n = 42): 12.3 ± 2.1 mg/L at 6 weeks'. Expected: Sample_Size = 42; "
+            "Outcome_Value = 12.3; Follow_Up (weeks) = 6; Result_Dispersion = 2.1; Dispersion_Type = NaN (± not defined)."
         )
         l.addWidget(QLabel("Pitfalls to avoid (one per line):"))
         l.addWidget(self.inp_pitfalls, 1)
@@ -2906,23 +2927,15 @@ class MainWindow(QMainWindow):
 
         # 14 · Output ------------------------------------------------------------------------
         w, l = self._make_step_card(
-            14, "Output language, audit and file names",
-            "Language of the extracted text, the share of rows sampled for human checking (10–20% recommended), and file names.",
+            14, "File names",
+            "Name the Excel workbook the extraction will fill and the prompt file. Everything the AI writes is in English.",
             [],
         )
-        self.cmb_language = FitComboBox()
-        self.cmb_language.setEditable(True)
-        self.cmb_language.addItems(["English", "Portuguese", "Spanish", "French", "German"])
         self.chk_roles = QCheckBox("Also ask the AI to suggest each variable's role (predictor, outcome...) in the Dictionary")
-        self.spn_audit = QSpinBox()
-        self.spn_audit.setRange(1, 100)
-        self.spn_audit.setSuffix(" %")
         self.inp_xlsx_name = QLineEdit()
         self.inp_docx_name = QLineEdit()
         f = QFormLayout()
         f.setSpacing(12)
-        f.addRow("Extracted text language:", self.cmb_language)
-        f.addRow("Human audit sample:", self.spn_audit)
         f.addRow("Excel file (in Results/):", self.inp_xlsx_name)
         f.addRow("Prompt file (in Prompts/):", self.inp_docx_name)
         l.addLayout(f)
@@ -2970,7 +2983,9 @@ class MainWindow(QMainWindow):
         self.wizard_step = idx
         self.wiz_stack.setCurrentIndex(idx)
         self.btn_wiz_prev.setEnabled(idx > 0)
-        self.btn_wiz_next.setEnabled(idx < last)
+        self.btn_wiz_next.setText("Save Prompt  ✓" if idx == last else "Next Question  →")
+        self.btn_wiz_next.setToolTip("Save to Prompts/" if idx == last else "Next question (Ctrl+PgDown)")
+        self.lbl_wiz_pos.setText(f"Question {idx + 1} of {len(self.WIZ_STEPS)} · {self.WIZ_STEPS[idx].split(' ', 1)[1]}")
         if idx == last and self.inp_xlsx_name.text().strip() in ("", "Extracted_Research_Database.xlsx"):
             slug = re.sub(r"[^a-z0-9]+", "_", self.inp_domain.text().lower()).strip("_")[:35] or "research"
             self.inp_xlsx_name.setText(f"Database_{slug}.xlsx")
@@ -2978,6 +2993,12 @@ class MainWindow(QMainWindow):
             b.setProperty("active", "true" if i == idx else "false")
             b.style().unpolish(b)
             b.style().polish(b)
+
+    def _on_wizard_next(self) -> None:
+        if self.wizard_step >= len(self.WIZ_STEPS) - 1:
+            self.action_save_wizard_prompt()
+        else:
+            self._goto_wizard_step(self.wizard_step + 1)
 
     def refresh_wizard_prompt_selector(self) -> None:
         cur = self.cmb_start_from.currentData()
@@ -3100,9 +3121,7 @@ class MainWindow(QMainWindow):
         self.inp_pitfalls.setPlainText(self._as_lines(cfg.get("custom_pitfalls", [])))
         self.inp_fewshot.setPlainText(cfg.get("few_shot_example", ""))
 
-        self.cmb_language.setCurrentText(cfg.get("output_language", "English") or "English")
         self.chk_roles.setChecked(bool(cfg.get("classify_variable_roles", False)))
-        self.spn_audit.setValue(int(cfg.get("audit_sample_percent", 20)))
         self.inp_xlsx_name.setText(cfg.get("excel_filename", "Extracted_Research_Database.xlsx"))
         self.inp_docx_name.setText(self.wizard_filename)
 
@@ -3151,9 +3170,10 @@ class MainWindow(QMainWindow):
         cfg["custom_pitfalls"] = self._from_lines(self.inp_pitfalls)
         cfg["few_shot_example"] = " ".join(self.inp_fewshot.toPlainText().split())
 
-        cfg["output_language"] = self.cmb_language.currentText().strip() or "English"
+        cfg["output_language"] = "English"  # all extracted text is always written in English
         cfg["classify_variable_roles"] = self.chk_roles.isChecked()
-        cfg["audit_sample_percent"] = self.spn_audit.value()
+        # The audit share is chosen in the Audit & Results step; keep a loaded prompt's value.
+        cfg["audit_sample_percent"] = int(self.wizard_cfg.get("audit_sample_percent", 20) or 20)
         cfg["excel_filename"] = prompt_builder._sanitize_filename(
             self.inp_xlsx_name.text(), ".xlsx", "Extracted_Research_Database.xlsx"
         ).replace(" ", "_")

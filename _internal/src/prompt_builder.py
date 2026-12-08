@@ -249,69 +249,6 @@ DOMAIN_PRESETS: Dict[str, Dict[str, Any]] = {
             "Strictly distinguish participant quotes or primary text from the authors' commentary.",
         ],
     },
-    "pickering_example": {
-        "label": "Worked example: Pickering emulsions with lignin particles (materials science)",
-        "research_field": "Materials Science and Colloid Chemistry",
-        "research_domain": "Pickering emulsions stabilized by lignin-containing particles",
-        "research_goal": "Build a database of every tested emulsion formulation to relate lignin and particle properties, phase composition, and emulsification conditions to droplet size and 24-hour stability.",
-        "intended_analysis": "statistical_modeling",
-        "data_focus": "Quantitative",
-        "unit_of_observation": "tested emulsion formulation or experimental condition",
-        "record_id_prefix": "FORM",
-        "new_row_triggers": "the lignin type or modification, particle concentration, formulation pH, oil phase, oil-to-water ratio, or emulsification condition changes",
-        "not_new_row": "measurements of the same formulation at D0, D1, D7, D14 (use time-qualified columns), stress tests on the same formulation, replicates, and untested factorial combinations",
-        "inclusion_criteria": "Primary experimental studies testing emulsions stabilized by lignin-containing particles as primary stabilizer or co-stabilizer.",
-        "exclusion_criteria": "Reviews without original emulsion experiments; studies without an emulsion experiment or without isolated lignin particles.",
-        "borderline_cases": [
-            "Only pure nanocellulose (CNC, CNF) or unfractionated lignocellulose nanoparticles (LCNP, LCNC) without lignin particles -> Out of scope, zero rows.",
-            "In situ conductive-polymer systems with lignin (e.g., PEDOT/lignosulfonate) -> Included, flagged in Pending_Issues.",
-        ],
-        "special_cases": [
-            "Keep lignin-free controls and failed emulsification attempts as their own rows; a failed attempt has Emulsion_Formation = 0, Emulsion_Type = NaN, and Stable_24h = 0.",
-            "When the emulsion is later cured, dried, or polymerized into films, capsules, or coatings, extract only the precursor liquid emulsion; components added only for the solid matrix are not co-stabilizers.",
-            "Water-in-water emulsions have no oil phase: write NaN in every oil-specific column.",
-        ],
-        "confusable_measurements": [
-            "Lignin particle measurements (DLS diameter, particle PDI, particle zeta potential) vs. emulsion droplet measurements (D32, D43, droplet PDI, span).",
-            "Three-phase contact angle vs. water-in-air contact angle on a lignin film: never copy one into the other.",
-            "pH of particle synthesis vs. pH of particle characterization vs. pH of the emulsion aqueous phase.",
-            "Pure oil-water interfacial tension vs. interfacial tension measured with particles present.",
-        ],
-        "excluded_columns": ["Biomass_Class", "Degree_of_Substitution", "Emulsion_Viscosity (mPa·s)", "Shear_Rate (s⁻¹)"],
-        "forbidden_assumptions": [
-            "Never assume room temperature = 25 °C or density = 1 g/cm³.",
-            "Never infer spherical particle morphology without microscopy of the particles themselves.",
-            "Never infer the plant species from commercial names such as Indulin AT or BioPiva 100.",
-        ],
-        "derived_outcomes": [
-            ["Stable_24h",
-             "Allowed values: 1, 0, NaN. 1 = emulsion formed and monitored for at least 24 h without interfacial failure (coalescence, free oil release, breaking); creaming without coalescence counts as stable. 0 = interfacial failure at or before 24 h, or no emulsion formed. NaN = monitoring ended before 24 h without failure, the failure interval straddles 24 h, or stability was not reported."],
-            ["Event_Time (days)",
-             "Time of the first interfacial failure in days (hours / 24). If no failure occurred during monitoring (right-censored), write NaN — never copy Monitoring_Time (days)."],
-        ],
-        "extraction_rigor": "deterministic_math",
-        "custom_columns": [
-            ["Lignin_Type; Plant_Source; Supplier", "Technical lignin type (e.g., Kraft, Organosolv, Lignosulfonate), botanical source only if stated, and supplier of the lignin only.", "Lignin and Particles"],
-            ["Particle_Type", "Closed vocabulary — allowed values: Pure_LNP, Modified_LNP, Hybrid_LNP, Raw_or_Micro_Lignin, or NaN.", "Lignin and Particles"],
-            ["Has_Modification; Modifying_Agent", "Has_Modification: 1, 0, or NaN (1 only for covalent chemical modification; solvents and physical treatments are 0). Modifying_Agent only when Has_Modification = 1.", "Lignin and Particles"],
-            ["Particle_Synthesis_Method", "Concise method name only (e.g., Nanoprecipitation, Acid precipitation, Ultrasonication); solvents and ratios go in their own columns.", "Lignin and Particles"],
-            ["Mw (g/mol); Mn (g/mol); Phenolic_OH (mmol/g)", "Molar masses and phenolic hydroxyl content as reported (post-modification values when modified).", "Lignin and Particles"],
-            ["Particle_Diameter_DLS (nm); Particle_PDI_DLS; Particle_Zeta_Potential (mV)", "Lignin particle size, PDI, and zeta potential measured by DLS/ELS at the pH matching the emulsion when several are reported. Keep the sign of zeta potential.", "Lignin and Particles"],
-            ["Three_Phase_Contact_Angle (°)", "Contact angle at the oil-water-particle interface only.", "Lignin and Particles"],
-            ["Oil_Name; Oil_Volume_Fraction (0-1)", "Full oil name (NaN for W/W) and oil volume fraction of the total emulsion on a 0-1 scale.", "Phases and Emulsification"],
-            ["Total_Lignin (% w/w); Aqueous_Phase_pH", "Lignin concentration in the whole emulsion (convert from aqueous-phase concentration only when masses or densities allow; otherwise NaN + Evidence) and pH of the aqueous phase before emulsification.", "Phases and Emulsification"],
-            ["Emulsification_Method; Emulsification_Speed (rpm); Ultrasound_Amplitude (%); Emulsification_Time (s)", "Method as a short label (Rotor-stator, Ultrasonication, Vortex, High-pressure homogenization, Magnetic stirring) and its settings.", "Phases and Emulsification"],
-            ["Emulsion_Formation; Emulsion_Type", "Emulsion_Formation: 1, 0, or NaN. Emulsion_Type: allowed values O/W, W/O, W/W, Multiple, or NaN (NaN when no emulsion formed).", "Emulsion Results"],
-            ["Droplet_D32_D0 (µm); Droplet_D43_D0 (µm); Droplet_Span", "Initial droplet size of the emulsion only when reported as D32/D43; never particle sizes; never a histogram midpoint.", "Emulsion Results"],
-            ["Monitoring_Time (days); Observed_Event; Storage_Temperature (°C)", "How long the emulsion was stored and observed, what physically happened, and the storage temperature when stated.", "Emulsion Results"],
-        ],
-        "custom_pitfalls": [
-            "Never compute a droplet mean as the midpoint of a histogram axis.",
-            "Never record rotary evaporation used to remove solvent as a lignin purification method.",
-        ],
-        "few_shot_example": "Table 2 reports 'L2: 1.0 wt% Kraft LNP, hexadecane 30 vol%, pH 7, D32 = 4.2 ± 0.3 µm, stable 30 days (creaming only)'. Expected row: Particle_Type = Pure_LNP; Oil_Name = Hexadecane; Oil_Volume_Fraction (0-1) = 0.30; Aqueous_Phase_pH = 7; Droplet_D32_D0 (µm) = 4.2; Result_Dispersion = 0.3 with Dispersion_Type = NaN (± type not stated); Monitoring_Time (days) = 30; Observed_Event = Creaming without coalescence; Event_Time (days) = NaN; Stable_24h = 1.",
-        "excel_filename": "Lignin_Pickering_Emulsions_Database.xlsx",
-    },
 }
 
 DISCIPLINE_KEYS = (
@@ -1228,7 +1165,7 @@ def analyze_prompt_quality(raw_text: str) -> Tuple[int, List[Dict[str, Any]]]:
         f"Column tables ({len(cols)} column(s) found)",
         "The Database columns are read only from tables whose first header contains 'Column'. Columns written as prose are ignored.",
         "Write columns as table rows: 'Column(s) | Extraction rule'. Separate related columns with '; '.",
-        "Droplet_D32 (µm); Droplet_Span | Initial droplet size of the emulsion only when reported as D32; never particle sizes.",
+        "Mean_Age (years); Female (%) | Age and sex of this group only; NaN if reported only for the whole sample.",
     ))
     checks.append(_check(
         any(k in low for k in ("one row", "each row", "each database row", "row per", "separate row")), 3,
@@ -1262,7 +1199,7 @@ def analyze_prompt_quality(raw_text: str) -> Tuple[int, List[Dict[str, Any]]]:
         "Role and mission",
         "A concrete expert role and a one-sentence mission focus the model on the right vocabulary and standards.",
         "Open with who the AI is and what it must produce.",
-        "You are a senior researcher in colloid chemistry. Extract every tested emulsion formulation into the Database.",
+        "You are a senior researcher in clinical epidemiology. Extract every treatment arm of every included trial into the Database.",
     ))
     head = low[: max(1500, len(low) // 4)]
     checks.append(_check(
@@ -1277,7 +1214,7 @@ def analyze_prompt_quality(raw_text: str) -> Tuple[int, List[Dict[str, Any]]]:
         "Inclusion and exclusion criteria",
         "Clear criteria let the AI classify reviews and off-topic papers in Screening instead of extracting them.",
         "State what is included and what is out of scope, plus how to decide borderline cases.",
-        "Only nanocellulose without lignin particles -> Out of scope, zero rows.",
+        "Conference abstract of a study already in the batch -> Duplicate, zero rows.",
     ))
     def _words(n: str) -> List[str]:
         return [w for w in re.split(r"[^a-z0-9]+", n.lower()) if w]
@@ -1301,7 +1238,7 @@ def analyze_prompt_quality(raw_text: str) -> Tuple[int, List[Dict[str, Any]]]:
         "Closed vocabularies for categories",
         "Free-text categories come back as dozens of spellings ('Ultrasonic', 'Sonication', 'US') that cannot be grouped.",
         "For each categorical column, list the allowed values in its rule; for yes/no columns use 1, 0, or NaN.",
-        "Emulsion_Type | Allowed values: O/W, W/O, W/W, Multiple, or NaN.",
+        "Study_Design | Allowed values: RCT, Cohort, Case-control, Cross-sectional, Case study, or NaN.",
     ))
     checks.append(_check(
         any(k in low for k in ("never assume", "forbidden assumption", "do not assume", "never infer")), 2,
@@ -1348,12 +1285,12 @@ def analyze_prompt_quality(raw_text: str) -> Tuple[int, List[Dict[str, Any]]]:
         "Worked example (few-shot)",
         "One concrete example of a tricky source sentence and the expected row is the single biggest accuracy boost for edge cases.",
         "Add one example: the source text, then the exact cell values you expect.",
-        "Table 2: 'L2: 1 wt% LNP, pH 7, D32 = 4.2 ± 0.3 µm' -> Aqueous_Phase_pH = 7; Droplet_D32_D0 (µm) = 4.2; Result_Dispersion = 0.3.",
+        "Table 2: 'Group B (n = 42): 12.3 ± 2.1 mg/L at 6 weeks' -> Sample_Size = 42; Outcome_Value = 12.3; Result_Dispersion = 2.1; Dispersion_Type = NaN (± not defined).",
     ))
     checks.append(_check(
         any(k in low for k in ("never mix", "must never be mixed", "do not confuse", "never confuse", "strict separation")), 1,
         "Look-alike measurements kept apart",
-        "The most common extraction error is putting a value in the right-sounding but wrong column (e.g., particle size vs. droplet size).",
+        "The most common extraction error is putting a value in the right-sounding but wrong column (e.g., baseline vs. follow-up value, whole sample vs. subgroup).",
         "List the pairs of measurements that must never be mixed and the column each belongs to.",
     ))
     vague_hits: Dict[str, int] = {}

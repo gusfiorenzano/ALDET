@@ -26,7 +26,7 @@ _NOT_ALLOWED = re.compile(r"[^A-Za-z0-9._-]+")
 
 
 def normalize_filename(name: str) -> str:
-    """'Lignin: β-O-4\\nlinkages (2021).PDF' -> 'Lignin_-O-4_linkages_2021.pdf'."""
+    """'Soil: δ-15N\\nsignatures (2021).PDF' -> 'Soil_-15N_signatures_2021.pdf'."""
     stem, ext = os.path.splitext(name)
     if not re.fullmatch(r"\.[A-Za-z0-9]{1,6}", ext or ""):
         stem, ext = name, ""
