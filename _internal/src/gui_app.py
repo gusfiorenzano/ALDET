@@ -196,6 +196,7 @@ QPushButton#StepPill { padding: 5px 6px; border-radius: ${control_r}px; font-siz
 QPushButton#StepPill[active="true"] { background-color: $primary; color: #FFFFFF; border-color: $accent; }
 QPushButton#IconBtn { padding: 4px; }
 QPushButton#WizNavBtn { border: 2px solid $accent; color: $accent; }
+QPushButton#PrimaryBtn[attention="true"] { border: 3px solid #FBBF24; }
 QPushButton#WizNavBtn:hover { background-color: $accent_bg; }
 QPushButton#WizNavBtn:disabled { border: 1px solid $border; color: $text_disabled; background-color: $surface_alt; }
 
@@ -617,6 +618,12 @@ class MainWindow(QMainWindow):
         self.editor_analyze_timer.setInterval(350)
         self.editor_analyze_timer.timeout.connect(self._run_prompt_quality_analysis)
 
+        self._wiz_saved_sig: str = ""
+        self._wiz_saved_name: str = ""
+        self.wiz_status_timer = QTimer(self)
+        self.wiz_status_timer.setInterval(700)
+        self.wiz_status_timer.timeout.connect(self._refresh_wizard_save_status)
+
         self.hours_timer = QTimer(self)
         self.hours_timer.setInterval(60000)
         self.hours_timer.timeout.connect(self.refresh_hours_page)
@@ -934,8 +941,40 @@ class MainWindow(QMainWindow):
             f"API used today: {req_n:,} of {rpd_n:,} requests ({pct:.0f}%) · {tok_str}"
         )
 
+    def _can_leave_current_page(self, target: int) -> bool:
+        cur = self.stack.currentIndex()
+        if cur == target:
+            return True
+        if cur == PAGE_DESIGNER and self._wizard_is_dirty():
+            return self._confirm_leave_unsaved(
+                "The Prompt Designer", lambda: self.action_save_wizard_prompt(quiet=True)
+            )
+        if cur == PAGE_EDITOR and self._editor_dirty and self.txt_prompt_editor.toPlainText().strip():
+            name = self.editor_current_docx.name if self.editor_current_docx else "The prompt"
+            return self._confirm_leave_unsaved(f"'{name}' in the Prompt Editor", self._editor_save_quiet)
+        return True
+
+    def _editor_save_quiet(self) -> bool:
+        try:
+            target = self.editor_current_docx or (launcher.PROMPTS_DIR / "prompt_data_extraction_custom.docx")
+            if target.stem.lower() == "prompt_data_extraction_guide":
+                self.action_editor_save_as()
+            else:
+                self._persist_editor_to_path(target)
+            return not self._editor_dirty
+        except Exception as e:
+            show_structured_error(self, "Save Edited Prompt", e, exc=e, open_logs_cb=self.open_developer_logs_tab)
+            return False
+
     def switch_page(self, idx: int) -> None:
+        if not self._can_leave_current_page(idx):
+            return
         self.stack.setCurrentIndex(idx)
+        if idx == PAGE_DESIGNER:
+            self.wiz_status_timer.start()
+            self._refresh_wizard_save_status()
+        else:
+            self.wiz_status_timer.stop()
         for p_i, btn in self.nav_buttons.items():
             btn.setProperty("active", "true" if p_i == idx else "false")
             btn.style().unpolish(btn)
@@ -974,6 +1013,9 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event: QCloseEvent) -> None:
         """Warns the user if extraction is still running and offers to save progress cleanly."""
+        if not self._can_leave_current_page(-1):
+            event.ignore()
+            return
         if self.proc and self.proc.state() != QProcess.NotRunning:
             box = QMessageBox(self)
             box.setWindowTitle("Extraction In Progress")
@@ -2517,6 +2559,9 @@ class MainWindow(QMainWindow):
         bar.addWidget(self.cmb_start_from, 2)
         bar.addWidget(btn_load)
         bar.addWidget(self.lbl_wiz_loaded, 1)
+        self.lbl_wiz_saved = QLabel("")
+        self.lbl_wiz_saved.setTextFormat(Qt.RichText)
+        bar.addWidget(self.lbl_wiz_saved)
         bar.addWidget(btn_preview)
         bar.addWidget(self.btn_wiz_save)
         lay.addLayout(bar)
@@ -2565,6 +2610,8 @@ class MainWindow(QMainWindow):
         self.btn_wiz_next.clicked.connect(self._on_wizard_next)
         self.lbl_wiz_pos = QLabel("")
         self.lbl_wiz_pos.setObjectName("Muted")
+        self.lbl_wiz_pos.setTextFormat(Qt.RichText)
+        self.lbl_wiz_pos.setWordWrap(True)
         self.lbl_wiz_pos.setAlignment(Qt.AlignCenter)
         QShortcut(QKeySequence("Ctrl+PgUp"), container).activated.connect(
             lambda: self._goto_wizard_step(max(0, self.wizard_step - 1))
@@ -2941,6 +2988,17 @@ class MainWindow(QMainWindow):
         f.addRow("Prompt file (in Prompts/):", self.inp_docx_name)
         l.addLayout(f)
         l.addWidget(self.chk_roles)
+        nxt = QLabel(
+            "<b style='color:#FBBF24;'>Last question — what to do now:</b><br>"
+            "<b>1.</b> Click <b>Save Prompt</b> (top right, highlighted). Nothing is saved until you do.<br>"
+            "<b>2.</b> ALDET writes your prompt to <b>Prompts/</b> and prepares the extraction for it.<br>"
+            "<b>3.</b> Then choose: <b>Run Extraction</b> now, or open the <b>Prompt Editor</b> (optional) to fine-tune the text.<br>"
+            "<span style='color:#94A3B8;'>You can come back later: pick your prompt in <i>Start from</i> to change your answers.</span>"
+        )
+        nxt.setTextFormat(Qt.RichText)
+        nxt.setWordWrap(True)
+        nxt.setStyleSheet("background-color: #1E293B; border: 1px solid #334155; border-radius: 8px; padding: 10px;")
+        l.addWidget(nxt)
         l.addStretch(1)
         self.wiz_stack.addWidget(_wrap_vertical_scroll(w))
 
@@ -2985,7 +3043,13 @@ class MainWindow(QMainWindow):
         self.wiz_stack.setCurrentIndex(idx)
         self.btn_wiz_prev.setEnabled(idx > 0)
         self.btn_wiz_next.setEnabled(idx < last)  # saving lives only in the top bar
-        self.lbl_wiz_pos.setText(f"Question {idx + 1} of {len(self.WIZ_STEPS)} · {self.WIZ_STEPS[idx].split(' ', 1)[1]}")
+        if idx == last:
+            self.lbl_wiz_pos.setText("<b style='color:#FBBF24;'>Last question.</b> Click <b>Save Prompt</b> at the top right to finish.")
+        else:
+            self.lbl_wiz_pos.setText(f"Question {idx + 1} of {len(self.WIZ_STEPS)} · {self.WIZ_STEPS[idx].split(' ', 1)[1]}")
+        self.btn_wiz_save.setProperty("attention", "true" if idx == last else "false")
+        self.btn_wiz_save.style().unpolish(self.btn_wiz_save)
+        self.btn_wiz_save.style().polish(self.btn_wiz_save)
         if idx == last and self.inp_xlsx_name.text().strip() in ("", "Extracted_Research_Database.xlsx"):
             slug = re.sub(r"[^a-z0-9]+", "_", self.inp_domain.text().lower()).strip("_")[:35] or "research"
             self.inp_xlsx_name.setText(f"Database_{slug}.xlsx")
@@ -2993,6 +3057,45 @@ class MainWindow(QMainWindow):
             b.setProperty("active", "true" if i == idx else "false")
             b.style().unpolish(b)
             b.style().polish(b)
+
+    def _wizard_signature(self) -> str:
+        try:
+            cfg, fname = self._collect_cfg_from_wizard_widgets()
+        except Exception:
+            return ""
+        cfg.pop("date", None)
+        return json.dumps([cfg, fname], sort_keys=True, ensure_ascii=False)
+
+    def _wizard_is_dirty(self) -> bool:
+        return bool(self._wiz_saved_sig) and self._wizard_signature() != self._wiz_saved_sig
+
+    def _refresh_wizard_save_status(self) -> None:
+        if self._wizard_is_dirty():
+            self.lbl_wiz_saved.setText("<span style='color:#FBBF24;font-weight:700;'>● Unsaved changes</span>")
+            self.lbl_wiz_saved.setToolTip("Your answers are not saved yet. Click Save Prompt.")
+        elif self._wiz_saved_name:
+            self.lbl_wiz_saved.setText(f"<span style='color:#34D399;font-weight:700;'>✓ Saved</span>")
+            self.lbl_wiz_saved.setToolTip(f"Saved as Prompts/{self._wiz_saved_name}")
+        else:
+            self.lbl_wiz_saved.setText("")
+            self.lbl_wiz_saved.setToolTip("")
+
+    def _confirm_leave_unsaved(self, what: str, save_cb: Any) -> bool:
+        """Asks before leaving a page with unsaved work. Returns True when leaving is fine."""
+        box = QMessageBox(self)
+        box.setWindowTitle("Unsaved Changes")
+        box.setIcon(QMessageBox.Warning)
+        box.setText(f"{what} has unsaved changes.")
+        box.setInformativeText("Save them before you continue? If you leave without saving, the changes are lost.")
+        b_save = box.addButton("Save and Continue", QMessageBox.AcceptRole)
+        b_leave = box.addButton("Leave Without Saving", QMessageBox.DestructiveRole)
+        box.addButton("Stay Here", QMessageBox.RejectRole)
+        box.setDefaultButton(b_save)
+        box.exec()
+        clicked = box.clickedButton()
+        if clicked == b_save:
+            return bool(save_cb())
+        return clicked == b_leave
 
     def _on_wizard_next(self) -> None:
         if self.wizard_step < len(self.WIZ_STEPS) - 1:
@@ -3122,6 +3225,7 @@ class MainWindow(QMainWindow):
         self.chk_roles.setChecked(bool(cfg.get("classify_variable_roles", False)))
         self.inp_xlsx_name.setText(cfg.get("excel_filename", "Extracted_Research_Database.xlsx"))
         self.inp_docx_name.setText(self.wizard_filename)
+        self._wiz_saved_sig = self._wizard_signature()
 
     def _collect_cfg_from_wizard_widgets(self) -> Tuple[Dict[str, Any], str]:
         cfg = prompt_builder.get_default_config()
@@ -3200,7 +3304,8 @@ class MainWindow(QMainWindow):
         except Exception as e:
             show_structured_error(self, "Preview Prompt", e, exc=e, open_logs_cb=self.open_developer_logs_tab)
 
-    def action_save_wizard_prompt(self) -> None:
+    def action_save_wizard_prompt(self, quiet: bool = False) -> bool:
+        """Saves the designer answers as a prompt. quiet=True skips the 'what next' dialog."""
         try:
             cfg, fname = self._collect_cfg_from_wizard_widgets()
             launcher.ensure_workspace_dirs()
@@ -3215,11 +3320,20 @@ class MainWindow(QMainWindow):
             self.wizard_filename = saved_docx.name
             self.editor_current_docx = saved_docx
             self.refresh_wizard_prompt_selector()
+            self._wiz_saved_sig = self._wizard_signature()
+            self._wiz_saved_name = saved_docx.name
+            self._refresh_wizard_save_status()
+            if quiet:
+                return True
             box = QMessageBox(self)
             box.setWindowTitle("Prompt Saved")
             box.setIcon(QMessageBox.Information)
-            box.setText(f"Saved Prompts/{saved_docx.name}.")
-            box.setInformativeText("What next? You can fine-tune the text in the Prompt Editor, or run the extraction now.")
+            box.setText(f"Your prompt is saved: Prompts/{saved_docx.name}")
+            box.setInformativeText(
+                "What next?\n• Run Extraction — start extracting data with this prompt (recommended).\n"
+                "• Open in Prompt Editor — optional: read and fine-tune the text first.\n"
+                "• Stay Here — keep changing your answers (save again afterwards)."
+            )
             b_run = box.addButton("Run Extraction", QMessageBox.AcceptRole)
             b_edit = box.addButton("Open in Prompt Editor", QMessageBox.ActionRole)
             box.addButton("Stay Here", QMessageBox.RejectRole)
@@ -3229,8 +3343,10 @@ class MainWindow(QMainWindow):
                 self.switch_page(PAGE_EXTRACTION)
             elif box.clickedButton() == b_edit:
                 self.switch_page(PAGE_EDITOR)
+            return True
         except Exception as e:
             show_structured_error(self, "Save Protocol", e, exc=e, open_logs_cb=self.open_developer_logs_tab)
+            return False
 
     # ==========================================================================
     # PAGE 4: STEP 04 · PROMPT TEXT EDITOR & QUALITY COACH (NO SNIPPET BUTTONS)
