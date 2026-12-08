@@ -3,14 +3,32 @@
   "research_field": "Interdisciplinary Academic Research",
   "research_domain": "primary academic studies on the target research topic",
   "research_goal": "Systematically extract and organize original evidence from primary studies into a transparent, auditable dataset ready for synthesis or analysis.",
+  "intended_analysis": "descriptive_mapping",
   "data_focus": "Mixed (both quantitative and qualitative)",
   "version": "V1.0",
-  "date": "December 03, 2026",
+  "date": "December 08, 2026",
   "excel_filename": "Extracted_Research_Database.xlsx",
+  "output_language": "English",
+  "classify_variable_roles": false,
   "unit_of_observation": "study case, subgroup, treatment arm, or experimental condition",
   "record_id_prefix": "REC",
+  "new_row_triggers": "the population/material, intervention/treatment, dose/concentration, composition, or processing/experimental condition changes",
+  "not_new_row": "repeated measurements of the same unit over time (use time-qualified columns), technical or biological replicates (use Replicates_n and dispersion columns), and untested combinations of factors",
   "inclusion_criteria": "Primary studies reporting original empirical, observational, experimental, or documentary findings directly addressing the research topic.",
   "exclusion_criteria": "Secondary literature reviews without original data, editorials or opinion pieces, and studies outside the defined topic or population.",
+  "borderline_cases": [],
+  "special_cases": [
+    "Keep control, baseline, and comparator groups as their own rows, tagged in Record_Type.",
+    "Keep negative, null, or failed results as their own rows; never drop them because they are unfavorable.",
+    "A study missing some variables is still eligible: extract what is reported and write NaN for the rest."
+  ],
+  "confusable_measurements": [],
+  "excluded_columns": [],
+  "derived_outcomes": [],
+  "forbidden_assumptions": [
+    "Never assume default conditions that the authors did not state (e.g., room temperature, standard pressure, typical dose, sex or age distribution).",
+    "Never infer a value from the general literature, a brand or trade name, or your own background knowledge."
+  ],
   "auto_create_new_columns": true,
   "auto_convert_units": true,
   "extract_from_figures": true,
@@ -25,49 +43,53 @@
   "few_shot_example": "",
   "custom_pitfalls": [
     "Never confuse cited third-party results from the Introduction or Discussion with the article's own original findings.",
-    "Keep control/baseline groups as separate rows clearly tagged in Record_Type rather than mixing them with target cases.",
-    "Never assume unstated contextual, demographic, or baseline conditions."
+    "Never merge distinct groups, conditions, or series into a single row or a min-max range."
   ],
   "custom_columns": [
     [
       "Study_Design; Methodology",
-      "Overall research design (e.g., RCT, cohort, survey, case study, ethnography, lab experiment, archival analysis) and core methodology."
+      "Overall research design (e.g., RCT, cohort, survey, case study, ethnography, lab experiment, archival analysis) and core methodology.",
+      "Study Design and Context"
     ],
     [
       "Population_or_Subject_or_Corpus; Sample_Size",
-      "Who or what was studied (participants, corpus, specimens, materials) and the reported sample size (N). Never infer unstated attributes."
+      "Who or what was studied (participants, corpus, specimens, materials) and the reported sample size (N). Never infer unstated attributes.",
+      "Study Design and Context"
     ],
     [
-      "Context_or_Setting; Time_Period_or_Location",
-      "Institutional, geographic, historical, clinical, or laboratory setting and study period when explicitly stated."
+      "Context_or_Setting; Study_Period; Location",
+      "Institutional, geographic, historical, clinical, or laboratory setting and study period, only when explicitly stated.",
+      "Study Design and Context"
     ],
     [
       "Condition_or_Intervention_or_Factor; Comparator_or_Control",
-      "Exact condition, intervention, policy, exposure, or analytical focus examined for this row, plus any control or comparator."
+      "Exact condition, intervention, policy, exposure, or factor examined in this row, plus its control or comparator (NaN if none).",
+      "Conditions and Variables"
     ],
     [
       "Key_Variables_or_Parameters",
-      "Important contextual parameters, covariates, or descriptors explicitly reported for this record."
+      "Other contextual parameters or covariates explicitly reported for this row.",
+      "Conditions and Variables"
     ],
     [
       "Primary_Outcome; Outcome_Unit_or_Scale",
-      "Main quantitative measurement or qualitative finding reported for this record, paired with its exact unit, scale, or category."
+      "Main measured result or qualitative finding of this row and its exact unit, scale, or category.",
+      "Outcomes and Results"
     ],
     [
       "Secondary_Outcome; Assessment_Method_or_Instrument",
-      "Additional reported outcome and the exact instrument, assay, survey, or coding framework used to obtain it."
+      "Additional reported outcome and the exact instrument, assay, survey, or coding framework used to obtain it.",
+      "Outcomes and Results"
     ],
     [
-      "Observation_Duration; Key_Event_Time; Observed_Event",
-      "Follow-up or observation window, timing of any notable event, and concise description of what occurred (use NaN if not applicable)."
+      "Observation_Duration (declared unit); Key_Event_Time (declared unit); Observed_Event",
+      "Follow-up or observation window, time of any notable event, and a concise description of what occurred (NaN if not reported).",
+      "Outcomes and Results"
     ],
     [
-      "Author_Conclusion_or_Classification",
-      "Authors' own interpretation or classification strictly supported by their reported results."
-    ],
-    [
-      "Standardized_Outcome; Outcome_Criterion",
-      "Reserved for the research team: leave as NaN and NOT_DEFINED until formal team criteria are established."
+      "Author_Conclusion",
+      "The authors' own interpretation, strictly supported by their reported results.",
+      "Outcomes and Results"
     ]
   ]
 }
