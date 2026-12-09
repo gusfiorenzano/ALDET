@@ -2,15 +2,15 @@
 ALDET folder layout, for both ways of running it.
 
 From source (git clone, ALDET.bat / _internal/bin/START_ALDET.sh):
-    everything lives in the repository folder, as before.
+    everything lives in the repository folder.
 
 Packaged single-file executable (ALDET.exe on Windows, ALDET on Linux, built by
 PyInstaller from _internal/bin/aldet.spec):
     read-only files (assets, templates, code) are unpacked by the executable;
-    the user's data (Projects/, .env, _internal/state, _internal/logs) lives in a
-    data folder that survives updates: Documents/ALDET by default, or the folder
-    next to the executable when it already holds ALDET data ("portable" use).
-    Set ALDET_HOME to choose another data folder.
+    the user's data (Projects/, .env, _internal/state, _internal/logs) lives in an
+    ALDET data folder the user chooses on first start (location_dialog.py). The
+    choice is remembered per user (location_file()); the suggested folder is an
+    "ALDET" folder next to the executable. ALDET_HOME overrides the choice.
 
 The executable also runs ALDET's helper scripts (the script generator and the
 generated extraction scripts): see python_command() and aldet_app.py.
@@ -19,7 +19,7 @@ generated extraction scripts): see python_command() and aldet_app.py.
 import os
 import sys
 from pathlib import Path
-from typing import List
+from typing import List, Optional
 
 FROZEN = bool(getattr(sys, "frozen", False))
 
@@ -30,56 +30,61 @@ RUN_MODULE_FLAG = "--aldet-run-module"
 SRC_DIR = Path(__file__).resolve().parent
 
 
-def _windows_documents_dir() -> Path:
-    try:
-        import ctypes
-        from ctypes import wintypes
-
-        buf = ctypes.create_unicode_buffer(wintypes.MAX_PATH)
-        # CSIDL_PERSONAL = 5 (Documents, follows OneDrive / folder redirection)
-        if ctypes.windll.shell32.SHGetFolderPathW(None, 5, None, 0, buf) == 0 and buf.value:
-            return Path(buf.value)
-    except Exception:
-        pass
-    return Path.home() / "Documents"
-
-
-def _documents_dir() -> Path:
+def location_file() -> Path:
+    """Per-user file remembering the chosen ALDET data folder."""
     if sys.platform == "win32":
-        return _windows_documents_dir()
+        base = Path(os.environ.get("APPDATA") or (Path.home() / "AppData" / "Roaming"))
+        return base / "ALDET" / "data_folder.txt"
+    base = Path(os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config"))
+    return base / "aldet" / "data_folder.txt"
+
+
+def default_data_dir() -> Path:
+    """Suggested data folder: an 'ALDET' folder next to the executable (or that folder itself)."""
+    exe = Path(sys.executable).resolve()
+    if exe.parent.name.lower() == "aldet":
+        return exe.parent
+    # A Linux program file may itself be called "ALDET": the folder then gets another name.
+    return exe.parent / ("ALDET" if exe.name != "ALDET" else "ALDET Data")
+
+
+def saved_data_dir() -> Optional[Path]:
     try:
-        import subprocess
-
-        out = subprocess.run(
-            ["xdg-user-dir", "DOCUMENTS"], capture_output=True, text=True, timeout=3, check=False
-        ).stdout.strip()
-        if out and Path(out).is_dir() and Path(out) != Path.home():
-            return Path(out)
-    except Exception:
-        pass
-    docs = Path.home() / "Documents"
-    return docs if docs.is_dir() else Path.home()
+        text = location_file().read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    return Path(text) if text else None
 
 
-def _frozen_data_dir() -> Path:
-    override = os.environ.get("ALDET_HOME", "").strip()
-    if override:
-        return Path(override).expanduser().resolve()
-    exe_dir = Path(sys.executable).resolve().parent
-    if (exe_dir / "Projects").is_dir() or (exe_dir / ".env").is_file():
-        return exe_dir  # portable: data already sits next to the executable
-    return _documents_dir() / "ALDET"
+def save_data_dir(path: Path) -> None:
+    """Creates the data folder and remembers it for the next starts (raises OSError if not writable)."""
+    path = Path(path).expanduser().resolve()
+    path.mkdir(parents=True, exist_ok=True)
+    probe = path / ".aldet_write_test"
+    probe.write_text("ok", encoding="utf-8")
+    probe.unlink()
+    loc = location_file()
+    loc.parent.mkdir(parents=True, exist_ok=True)
+    loc.write_text(str(path), encoding="utf-8")
+
+
+def set_data_dir(path: Path) -> None:
+    """Points BASE_DIR / INTERNAL_DIR at a data folder (before launcher & co. are imported)."""
+    global BASE_DIR, INTERNAL_DIR
+    BASE_DIR = Path(path).expanduser().resolve()
+    INTERNAL_DIR = BASE_DIR / "_internal"
 
 
 if FROZEN:
-    RESOURCE_DIR = Path(getattr(sys, "_MEIPASS", SRC_DIR.parent.parent)) / "_internal"
-    BASE_DIR = _frozen_data_dir()
-    try:
-        BASE_DIR.mkdir(parents=True, exist_ok=True)
-    except OSError:
-        pass
+    RESOURCE_DIR = Path(sys._MEIPASS) / "_internal"
+    _override = os.environ.get("ALDET_HOME", "").strip()
+    _chosen = Path(_override) if _override else saved_data_dir()
+    # No folder chosen yet: aldet_app.py asks before the interface starts.
+    DATA_DIR_CHOSEN = _chosen is not None
+    BASE_DIR = (_chosen or default_data_dir()).expanduser().resolve()
 else:
     RESOURCE_DIR = SRC_DIR.parent
+    DATA_DIR_CHOSEN = True
     BASE_DIR = RESOURCE_DIR.parent
 
 # Writable ALDET folder (state, logs). From source it is the same _internal folder.

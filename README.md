@@ -1,17 +1,24 @@
 # ALDET — Academic Literature Data Extractor
 
-![Version](https://img.shields.io/badge/Version-v2.3.0-0891B2?style=flat-square)
+![Version](https://img.shields.io/badge/Version-v2.4.0-0891B2?style=flat-square)
 ![Release Stage](https://img.shields.io/badge/Release_Stage-Beta-38BDF8?style=flat-square)
 ![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?style=flat-square)
 ![GUI](https://img.shields.io/badge/GUI-PySide6--Essentials-41CD52?style=flat-square)
-![Built With](https://img.shields.io/badge/Vibe--Coded_With-Gemini_%26_Antigravity-8B5CF6?style=flat-square)
+![Vibe-Coded](https://img.shields.io/badge/Vibe--Coded-8B5CF6?style=flat-square)
 ![License](https://img.shields.io/badge/License-MIT-10B981?style=flat-square)
 
 **ALDET** (**Academic Literature Data Extractor**) is a cross-disciplinary desktop application for designing structured literature data extraction protocols across **any academic field** (Humanities, Social Sciences, Medicine, Biological Sciences, Exact Sciences, Engineering, Law, Economics, etc.) and running automated multi-provider AI extraction into an auditable **6-sheet Excel workbook** plus a UTF-8 **`.csv` export**.
 
-> **Development Note:** This project was **vibe-coded using Google Gemini and Antigravity** — designed iteratively through human-in-the-loop research workflows, testing, and prompt/code refinement.
+> **Development Note:** This project was **vibe-coded** — designed iteratively through human-in-the-loop research workflows, testing, and prompt/code refinement.
 
 ---
+
+## What's New in v2.4.0 (Beta)
+
+- **One-file program** — the Releases page now offers a single `ALDET.exe` for Windows and a single `ALDET` program for Linux, with Python and every component inside: no setup, no Python installation, no extracting archives.
+- **Choose your data folder** — on first start ALDET asks where to keep your projects, API keys and settings (suggested: an `ALDET` folder next to the program). Change it later in **Files & Error Logs**, with the option to copy your data over. Updating ALDET is just replacing the program file.
+- **Leaner and safer code** — duplicated code removed; API keys are now hidden with the same, stricter rules everywhere (including the extraction logs).
+- **Automatic builds** — every change is built and self-tested on Windows and Linux by GitHub Actions; releases are published from version tags.
 
 ## What's New in v2.3.0 (Beta)
 
@@ -29,14 +36,14 @@
 Download the single-file program for your operating system from the **[GitHub Releases](../../releases)** page. Nothing else needs to be installed: Python and every component are bundled inside it.
 
 ### Windows
-1. Download **`ALDET_v<version>_<stage>_Windows.exe`** (you can rename it to `ALDET.exe`) and put it anywhere, e.g. your Desktop.
+1. Download **`ALDET_v2.4.0_Beta_Windows.exe`** (you can rename it to `ALDET.exe`) and put it anywhere, e.g. your Desktop.
 2. Double-click it. The first start of each session takes a few seconds while the program unpacks itself.
    - Windows SmartScreen may warn about an unrecognized app the first time: click **"More info" → "Run anyway"**.
    - Opening it again while it is running brings the existing window forward.
 3. Tip: right-click the file → **"Pin to Start"** or **"Send to → Desktop (create shortcut)"**.
 
 ### Linux (x86_64)
-1. Download **`ALDET_v<version>_<stage>_Linux_x86_64`** and make it executable — in the file manager, right-click → **Properties → Permissions → "Allow executing file as program"**, or:
+1. Download **`ALDET_v2.4.0_Beta_Linux_x86_64`** and make it executable — in the file manager, right-click → **Properties → Permissions → "Allow executing file as program"**, or:
    ```bash
    chmod +x ALDET_v*_Linux_x86_64
    ```
@@ -44,9 +51,10 @@ Download the single-file program for your operating system from the **[GitHub Re
    - Built on Ubuntu 22.04: works on Ubuntu 22.04+, Debian 12+, Fedora 36+, Mint 21+ and similar. If the window does not open, install the Qt display library: `sudo apt install libxcb-cursor0`.
 
 ### Where your data lives
-The program file holds no data, so updating ALDET is just replacing it with the newer download. Your projects, API keys (`.env`) and settings are kept in **`Documents/ALDET/`** (Windows: `Documents\ALDET\`).
-- **Portable use:** if a `Projects` folder or a `.env` file sits next to the program file, ALDET uses that folder instead (handy on a USB stick, or to keep using an existing pre-2.4 ALDET folder: put the new program file inside it).
-- Advanced: set the `ALDET_HOME` environment variable to choose any other folder.
+The program file holds no data. On first start ALDET asks where to create its **data folder**, which keeps your projects, API keys (`.env`) and settings; the suggested place is an `ALDET` folder next to the program file (you can pick any other with **Browse...**). ALDET remembers the choice, so updating is just replacing the program file with the newer download.
+- **Change it later:** **Files & Error Logs** → **Change...** (ALDET offers to copy your projects and settings to the new folder).
+- **Coming from ALDET 2.3 or older:** choose your existing ALDET folder (the one with `Projects/`) and ALDET keeps using it as it is.
+- Advanced: the `ALDET_HOME` environment variable overrides the chosen folder.
 
 Every download has a matching `.sha256` checksum file on the Releases page.
 
@@ -129,7 +137,7 @@ Each study lives in its own **project**, so you can work on several reviews with
 | **`.env`** | Your API keys (never shared, never uploaded). |
 | **`_internal/`** | App-wide settings and logs, managed automatically. |
 
-This is the `Documents/ALDET/` folder when you use the program from the Releases page, or the repository folder when you run from source.
+This is the data folder you chose on first start (see **Where your data lives**), or the repository folder when you run from source.
 
 ### Inside Each Project (`Projects/<Project Name>/`)
 | Item | Purpose |

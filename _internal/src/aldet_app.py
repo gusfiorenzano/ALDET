@@ -13,6 +13,7 @@ its helper scripts by running the executable again with one of these flags.
 import os
 import runpy
 import sys
+from pathlib import Path
 
 import app_paths
 
@@ -29,6 +30,7 @@ SELF_TEST_MODULES = (
     "launcher",
     "gui_app",
     "generate_extractor",
+    "location_dialog",
 )
 
 
@@ -74,6 +76,9 @@ def _attach_std_streams() -> None:
 
 def _self_test() -> int:
     import importlib
+    import tempfile
+
+    app_paths.set_data_dir(Path(tempfile.mkdtemp(prefix="aldet-self-test-")))  # never touch real data
 
     failed = []
     for name in SELF_TEST_MODULES:
@@ -95,7 +100,6 @@ def _register_linux_desktop_entry() -> None:
     if not (app_paths.FROZEN and sys.platform.startswith("linux")):
         return
     import shutil
-    from pathlib import Path
 
     try:
         data_home = Path(os.environ.get("XDG_DATA_HOME") or (Path.home() / ".local" / "share"))
@@ -149,8 +153,20 @@ def main() -> None:
             runpy.run_module(target, run_name="__main__", alter_sys=True)
         return
 
+    if not app_paths.DATA_DIR_CHOSEN:
+        from PySide6.QtWidgets import QApplication
+
+        import location_dialog
+
+        app = QApplication(sys.argv)
+        app.setStyle("Fusion")
+        chosen = location_dialog.ask_data_dir(None, app_paths.BASE_DIR, first_start=True)
+        if chosen is None:
+            sys.exit(0)
+        app_paths.set_data_dir(chosen)
+
     _register_linux_desktop_entry()
-    import gui_app
+    import gui_app  # reads the data folder: only after it is chosen
 
     gui_app.main()
 

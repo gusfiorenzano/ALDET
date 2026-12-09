@@ -4434,6 +4434,43 @@ class MainWindow(QMainWindow):
     # PAGE 8: MANAGE FILES & DEVELOPER ERROR LOGS
     # ==========================================================================
 
+    def action_change_data_folder(self) -> None:
+        """Lets the user pick another data folder (used from the next start), optionally copying the data."""
+        import location_dialog
+
+        if self.proc and self.proc.state() != QProcess.NotRunning:
+            QMessageBox.warning(self, "ALDET Data Folder", "Pause the extraction or wait for it to finish first.")
+            return
+        old = app_paths.BASE_DIR
+        new = location_dialog.ask_data_dir(self, old, first_start=False)
+        if new is None or new == old:
+            return
+        try:
+            if any((old / n).exists() for n in ("Projects", ".env")) and not (new / "Projects").exists():
+                ans = QMessageBox.question(
+                    self, "Copy Your Data?",
+                    f"Copy your projects, API keys and settings from\n{old}\nto\n{new}?\n\n"
+                    "The old folder is left as it is; you can delete it later.",
+                )
+                if ans == QMessageBox.Yes:
+                    QApplication.setOverrideCursor(Qt.WaitCursor)
+                    try:
+                        for name in ("Projects", "_internal"):
+                            if (old / name).is_dir():
+                                shutil.copytree(old / name, new / name, dirs_exist_ok=True)
+                        if (old / ".env").is_file():
+                            shutil.copy2(old / ".env", new / ".env")
+                    finally:
+                        QApplication.restoreOverrideCursor()
+        except Exception as e:
+            app_paths.save_data_dir(old)  # keep using the old folder
+            show_structured_error(self, "Change Data Folder", e, exc=e, open_logs_cb=self.open_developer_logs_tab)
+            return
+        QMessageBox.information(
+            self, "ALDET Data Folder",
+            f"ALDET will use this folder the next time it starts:\n{new}\n\nClose ALDET and open it again.",
+        )
+
     def _build_manage_page(self) -> QWidget:
         page = QWidget()
         lay = QVBoxLayout(page)
@@ -4441,6 +4478,24 @@ class MainWindow(QMainWindow):
         lay.setSpacing(12)
 
         _page_header(lay, PAGE_MANAGE, "Delete old test runs, or copy an error report to send to the developer.")
+
+        loc_card = _make_card()
+        loc_l = QHBoxLayout(loc_card)
+        loc_l.setContentsMargins(16, 12, 16, 12)
+        loc_l.setSpacing(10)
+        lbl_data_dir = QLabel(f"<b>ALDET data folder:</b> {html_escape(str(app_paths.BASE_DIR))}")
+        lbl_data_dir.setWordWrap(True)
+        lbl_data_dir.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        lbl_data_dir.setToolTip("Your projects, API keys (.env) and settings live here.")
+        loc_l.addWidget(lbl_data_dir, 1)
+        btn_open_data = QPushButton("Open Folder")
+        btn_open_data.clicked.connect(lambda: _open_local_path(app_paths.BASE_DIR))
+        loc_l.addWidget(btn_open_data)
+        if app_paths.FROZEN:  # from source, the data folder is the repository folder
+            btn_change_data = QPushButton("Change...")
+            btn_change_data.clicked.connect(self.action_change_data_folder)
+            loc_l.addWidget(btn_change_data)
+        lay.addWidget(loc_card)
 
         self.manage_tabs = QTabWidget()
         lay.addWidget(self.manage_tabs, 1)
@@ -4738,7 +4793,7 @@ def _build_launch_splash() -> QSplashScreen:
 
 def main() -> None:
     _set_windows_app_identity()
-    app = QApplication(sys.argv)
+    app = QApplication.instance() or QApplication(sys.argv)  # aldet_app may have created it
     # Fusion style guarantees identical look & feel across Windows, Linux, and macOS
     app.setStyle("Fusion")
     app.setApplicationName("aldet")
