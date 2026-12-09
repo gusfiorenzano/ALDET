@@ -81,13 +81,14 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+import app_paths
 import diagnostics
 import filenames
 import launcher
 import single_instance
 import prompt_builder
 
-ASSETS_DIR = launcher.INTERNAL_DIR / "assets"
+ASSETS_DIR = app_paths.ASSETS_DIR
 ICON_PNG_256 = ASSETS_DIR / "aldet_icon.png"
 ICON_PNG_64 = ASSETS_DIR / "aldet_icon_64.png"
 ICON_PNG_32 = ASSETS_DIR / "aldet_icon_32.png"
@@ -2122,6 +2123,9 @@ class MainWindow(QMainWindow):
         self.btn_install_reqs.clicked.connect(self.action_install_requirements)
         btn_row.addWidget(btn_recheck)
         btn_row.addWidget(self.btn_install_reqs)
+        if app_paths.FROZEN:
+            # The packaged executable bundles every package: there is nothing to install.
+            self.btn_install_reqs.setVisible(False)
         btn_row.addStretch(1)
         bl.addLayout(btn_row)
         lay.addWidget(banner_card)
@@ -2188,6 +2192,12 @@ class MainWindow(QMainWindow):
             )
 
     def action_install_requirements(self) -> None:
+        if app_paths.FROZEN:
+            self.req_console.setPlainText(
+                "This packaged version of ALDET already includes every package. "
+                "If one is reported missing, download the latest release again."
+            )
+            return
         if self.pip_proc and self.pip_proc.state() != QProcess.NotRunning:
             return
         self.req_console.clear()
@@ -4068,8 +4078,6 @@ class MainWindow(QMainWindow):
                     f"Total Progress: {done_already} / {total_articles} articles ({pct0:.1f}%) · ETA: calculating..."
                 )
             args = [
-                "-u",
-                str(script_path),
                 "--input-dir", str(launcher.ARTICLES_DIR),
                 "--state-file", str(state_file),
                 "--failed-file", str(failed_file),
@@ -4133,7 +4141,8 @@ class MainWindow(QMainWindow):
             self.btn_start_ext.setVisible(False)
             self.btn_pause_ext.setVisible(True)
             self.lbl_ext_action.setText("Extraction running...")
-            self.proc.start(sys.executable, args)
+            cmd = app_paths.python_command(script_path, *args)
+            self.proc.start(cmd[0], cmd[1:])
         except Exception as e:
             show_structured_error(self, "Start Extraction", e, exc=e, open_logs_cb=self.open_developer_logs_tab)
 

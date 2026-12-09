@@ -1,0 +1,3 @@
+# Packages needed to build the single-file ALDET executable (see _internal/bin/build_release.py)
+-r requirements.txt
+pyinstaller>=6.10

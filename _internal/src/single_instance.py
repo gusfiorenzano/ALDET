@@ -14,9 +14,10 @@ import re
 import socket
 import sys
 import tempfile
-from pathlib import Path
 
-ROOT_DIR = Path(__file__).resolve().parent.parent.parent
+import app_paths
+
+ROOT_DIR = app_paths.BASE_DIR
 
 
 def server_name() -> str:

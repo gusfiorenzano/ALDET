@@ -4,8 +4,9 @@ ALDET — Academic Literature Data Extractor
 ==========================================
 Shared back end of the graphical interface (gui_app.py): workspace and project
 paths, settings and API keys, prompt discovery, usage counters and extraction
-script generation. Start ALDET with ALDET.exe (Windows) or START_ALDET.sh /
-ALDET.desktop (Linux).
+script generation. Start ALDET with the executable from the Releases page
+(ALDET.exe on Windows, ALDET on Linux) or, from source, with ALDET.bat (Windows)
+or START_ALDET.sh / ALDET.desktop (Linux).
 """
 
 import datetime
@@ -58,9 +59,11 @@ def _validate_http_url(url: str) -> bool:
     return low.startswith("http://") or low.startswith("https://")
 
 
-SRC_DIR = Path(__file__).resolve().parent
-INTERNAL_DIR = SRC_DIR.parent
-BASE_DIR = INTERNAL_DIR.parent
+import app_paths
+
+SRC_DIR = app_paths.SRC_DIR
+INTERNAL_DIR = app_paths.INTERNAL_DIR  # writable: state & logs
+BASE_DIR = app_paths.BASE_DIR          # ALDET data folder: Projects/, .env
 
 # App-wide files (shared by every project)
 GLOBAL_STATE_DIR = INTERNAL_DIR / "state"
@@ -862,8 +865,8 @@ def run_standalone_excel_audit(excel_path: Path, percent: int = 20, seed: int = 
 
 def generate_script_from_prompt(prompt_path: Path, script_path: Path, settings: Dict[str, Any]) -> bool:
     fb_csv = ",".join(settings.get("fallback_models", []))
-    cmd = [
-        sys.executable, str(GENERATOR_SCRIPT),
+    cmd = app_paths.module_command(
+        "generate_extractor",
         "--prompt", str(prompt_path),
         "--output", str(script_path),
         "--provider", str(settings["provider"]),
@@ -872,7 +875,7 @@ def generate_script_from_prompt(prompt_path: Path, script_path: Path, settings: 
         "--rpm", str(settings["rpm"]),
         "--tpm", str(settings["tpm"]),
         "--daily-limit", str(settings["rpd"]),
-    ]
+    )
     if settings.get("base_url"):
         cmd.extend(["--base-url", str(settings["base_url"])])
     print(f"\n[Generator] Building extraction script from '{prompt_path.name}' ({settings['provider']} / {settings['model']})...")
