@@ -2,7 +2,7 @@ ALDET SYSTEM FOLDER — DO NOT EDIT MANUALLY
 ==========================================
 
 This folder is managed automatically by ALDET (Academic Literature Data Extractor):
-  - bin/                Internal OS startup scripts (START_ALDET.sh / START_ALDET.bat)
+  - bin/                Linux source launcher (START_ALDET.sh) and the release build scripts
   - src/                Core application source code
   - state/              App-wide settings and usage counters (each project keeps its own)
   - templates/          Starter prompt guide copied into new projects
@@ -11,7 +11,8 @@ This folder is managed automatically by ALDET (Academic Literature Data Extracto
   - requirements.txt    Lightweight Python package dependencies (PySide6-Essentials)
 
 You do NOT need to open or modify anything inside _internal/.
-In the main ALDET folder, simply open ALDET (ALDET.exe / ALDET.desktop). Your studies live in
+Open ALDET with the program from the Releases page (or ALDET.bat / _internal/bin/START_ALDET.sh from source).
+Your studies live in
 Projects/<Project Name>/, each with its own three data folders:
   Articles/  -> Place your PDFs and supplementary files here
   Prompts/   -> Your extraction prompts and starter guide

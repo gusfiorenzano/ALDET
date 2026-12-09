@@ -1,0 +1,104 @@
+# -*- mode: python ; coding: utf-8 -*-
+"""
+PyInstaller recipe for the single-file ALDET executable.
+
+    Windows: dist/ALDET.exe        Linux: dist/ALDET
+
+Build it with _internal/bin/build_release.py (or: pyinstaller _internal/bin/aldet.spec).
+Entry point: _internal/src/aldet_app.py. Read-only files go to <bundle>/_internal/
+(see app_paths.RESOURCE_DIR); user data never goes into the bundle.
+"""
+
+import re
+import sys
+from pathlib import Path
+
+from PyInstaller.utils.hooks import collect_submodules, copy_metadata
+
+ROOT = Path(SPECPATH).resolve().parent.parent  # noqa: F821 - SPECPATH is set by PyInstaller
+SRC = ROOT / "_internal" / "src"
+ASSETS = ROOT / "_internal" / "assets"
+TEMPLATES = ROOT / "_internal" / "templates"
+IS_WINDOWS = sys.platform == "win32"
+
+_launcher_text = (SRC / "launcher.py").read_text(encoding="utf-8")
+VERSION = re.search(r'^APP_VERSION_NUMBER = "([^"]+)"', _launcher_text, re.M).group(1)
+STAGE = re.search(r'^APP_RELEASE_STAGE = "([^"]+)"', _launcher_text, re.M).group(1)
+
+# ALDET's own modules (gui_app imports most; the helper scripts are started by name).
+own_modules = [p.stem for p in SRC.glob("*.py") if p.stem != "aldet_app"]
+
+# Generated extraction scripts are written at run time, so PyInstaller cannot see what
+# they import: bundle those packages (and the standard-library modules they use) here.
+script_packages = ["openpyxl", "requests", "pypdf", "google.genai"]
+script_stdlib = [
+    "argparse", "ast", "base64", "csv", "ctypes", "datetime", "hashlib", "json", "math",
+    "posixpath", "random", "shutil", "signal", "struct", "tempfile", "unicodedata",
+    "urllib.parse", "xml.etree.ElementTree", "zipfile",
+]
+hiddenimports = own_modules + script_stdlib
+for pkg in script_packages:
+    hiddenimports += collect_submodules(pkg)
+
+datas = [
+    (str(ASSETS), "_internal/assets"),
+    (str(TEMPLATES), "_internal/templates"),
+]
+# Package versions shown on ALDET's Requirements page (importlib.metadata).
+for dist in ("PySide6-Essentials", "openpyxl", "requests", "pypdf", "google-genai"):
+    datas += copy_metadata(dist)
+
+a = Analysis(  # noqa: F821
+    [str(SRC / "aldet_app.py")],
+    pathex=[str(SRC)],
+    binaries=[],
+    datas=datas,
+    hiddenimports=hiddenimports,
+    hookspath=[],
+    runtime_hooks=[],
+    excludes=["tkinter", "_tkinter", "pytest", "IPython", "matplotlib", "numpy.tests"],
+    noarchive=False,
+)
+pyz = PYZ(a.pure)  # noqa: F821
+
+version_file = None
+if IS_WINDOWS:
+    nums = [int(n) if n.isdigit() else 0 for n in (VERSION.split(".") + ["0"] * 4)[:4]]
+    version_file = Path(workpath) / "aldet_version_info.txt"  # noqa: F821 - set by PyInstaller
+    version_file.parent.mkdir(parents=True, exist_ok=True)
+    version_file.write_text(
+        f"""VSVersionInfo(
+  ffi=FixedFileInfo(filevers={tuple(nums)}, prodvers={tuple(nums)}, mask=0x3f, flags=0x0,
+                    OS=0x40004, fileType=0x1, subtype=0x0, date=(0, 0)),
+  kids=[
+    StringFileInfo([StringTable('040904B0', [
+      StringStruct('CompanyName', 'ALDET'),
+      StringStruct('FileDescription', 'ALDET - Academic Literature Data Extractor'),
+      StringStruct('FileVersion', '{VERSION}'),
+      StringStruct('InternalName', 'ALDET'),
+      StringStruct('LegalCopyright', 'MIT License'),
+      StringStruct('OriginalFilename', 'ALDET.exe'),
+      StringStruct('ProductName', 'ALDET'),
+      StringStruct('ProductVersion', '{VERSION} {STAGE}')])]),
+    VarFileInfo([VarStruct('Translation', [1033, 1200])])
+  ]
+)
+""",
+        encoding="utf-8",
+    )
+
+exe = EXE(  # noqa: F821
+    pyz,
+    a.scripts,
+    a.binaries,
+    a.datas,
+    [],
+    name="ALDET",
+    debug=False,
+    strip=False,
+    upx=False,
+    console=False,
+    disable_windowed_traceback=False,
+    icon=str(ASSETS / "aldet_icon.ico") if IS_WINDOWS else None,
+    version=str(version_file) if version_file else None,
+)

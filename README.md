@@ -1,17 +1,24 @@
 # ALDET — Academic Literature Data Extractor
 
-![Version](https://img.shields.io/badge/Version-v2.3.0-0891B2?style=flat-square)
+![Version](https://img.shields.io/badge/Version-v2.4.0-0891B2?style=flat-square)
 ![Release Stage](https://img.shields.io/badge/Release_Stage-Beta-38BDF8?style=flat-square)
 ![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?style=flat-square)
 ![GUI](https://img.shields.io/badge/GUI-PySide6--Essentials-41CD52?style=flat-square)
-![Built With](https://img.shields.io/badge/Vibe--Coded_With-Gemini_%26_Antigravity-8B5CF6?style=flat-square)
+![Vibe-Coded](https://img.shields.io/badge/Vibe--Coded-8B5CF6?style=flat-square)
 ![License](https://img.shields.io/badge/License-MIT-10B981?style=flat-square)
 
 **ALDET** (**Academic Literature Data Extractor**) is a cross-disciplinary desktop application for designing structured literature data extraction protocols across **any academic field** (Humanities, Social Sciences, Medicine, Biological Sciences, Exact Sciences, Engineering, Law, Economics, etc.) and running automated multi-provider AI extraction into an auditable **6-sheet Excel workbook** plus a UTF-8 **`.csv` export**.
 
-> **Development Note:** This project was **vibe-coded using Google Gemini and Antigravity** — designed iteratively through human-in-the-loop research workflows, testing, and prompt/code refinement.
+> **Development Note:** This project was **vibe-coded** — designed iteratively through human-in-the-loop research workflows, testing, and prompt/code refinement.
 
 ---
+
+## What's New in v2.4.0 (Beta)
+
+- **One-file program** — the Releases page now offers a single `ALDET.exe` for Windows and a single `ALDET` program for Linux, with Python and every component inside: no setup, no Python installation, no extracting archives.
+- **Choose your data folder** — on first start ALDET asks where to keep your projects, API keys and settings (suggested: an `ALDET` folder next to the program). Change it later in **Files & Error Logs**, with the option to copy your data over. Updating ALDET is just replacing the program file.
+- **Leaner and safer code** — duplicated code removed; API keys are now hidden with the same, stricter rules everywhere (including the extraction logs).
+- **Automatic builds** — every change is built and self-tested on Windows and Linux by GitHub Actions; releases are published from version tags.
 
 ## What's New in v2.3.0 (Beta)
 
@@ -26,27 +33,60 @@
 
 ## Download & Quick Start (Windows & Linux)
 
-Download the pre-packaged archive for your operating system from the **[GitHub Releases](../../releases)** page:
+Download the single-file program for your operating system from the **[GitHub Releases](../../releases)** page. Nothing else needs to be installed: Python and every component are bundled inside it.
 
 ### Windows
-1. Download **`ALDET_v2.3.0_Beta_Windows.zip`** and extract it anywhere (e.g., `Documents\ALDET`).
-2. Double-click **`ALDET.exe`**. A splash screen appears while ALDET opens.
-   - **First run:** the same window sets ALDET up automatically (private Python environment in `.venv_win` + components), showing its progress. If Python 3.10+ is not installed, ALDET offers to install it for you (user-only, no administrator rights). This only happens once.
-   - **Next runs:** ALDET opens directly. Clicking `ALDET.exe` again while it is open brings the existing window forward.
-   - If something breaks, ALDET offers a one-click **Repair**. Setup details are logged in `_internal\logs\launcher.log`.
+1. Download **`ALDET_v2.4.0_Beta_Windows.exe`** (you can rename it to `ALDET.exe`) and put it anywhere, e.g. your Desktop.
+2. Double-click it. The first start of each session takes a few seconds while the program unpacks itself.
    - Windows SmartScreen may warn about an unrecognized app the first time: click **"More info" → "Run anyway"**.
-3. Tip: right-click `ALDET.exe` → **"Pin to Start"** or **"Send to → Desktop (create shortcut)"**. `ALDET.bat` is kept as a fallback launcher.
+   - Opening it again while it is running brings the existing window forward.
+3. Tip: right-click the file → **"Pin to Start"** or **"Send to → Desktop (create shortcut)"**.
 
-### Linux
-1. Download **`ALDET_v2.3.0_Beta_Linux.tar.gz`** and extract it:
+### Linux (x86_64)
+1. Download **`ALDET_v2.4.0_Beta_Linux_x86_64`** and make it executable — in the file manager, right-click → **Properties → Permissions → "Allow executing file as program"**, or:
    ```bash
-   tar -xzf ALDET_v2.3.0_Beta_Linux.tar.gz
+   chmod +x ALDET_v*_Linux_x86_64
    ```
-2. Double-click **`ALDET.desktop`** *(displayed as **`ALDET`** — on first use in XFCE/GNOME/Ubuntu, right-click → **"Allow Launching"** / **"Permitir iniciar"**)*. A splash screen appears while ALDET opens — no terminal window.
-   - **First run:** a setup window creates ALDET's private environment (`.venv`) and installs its components, showing its progress. If your system lacks `python3-venv` (Debian/Ubuntu), ALDET offers to install it (asks for your password). This only happens once.
-   - **Next runs:** ALDET opens directly. Opening it again while it is running brings the existing window forward.
-   - If something breaks, ALDET offers a one-click **Repair**. Setup details are logged in `_internal/logs/launcher.log`.
-3. **Requirement**: Python 3.10+ (pre-installed on current Debian, Ubuntu, Fedora, and Mint).
+2. Double-click it (or run it from a terminal). On first start ALDET adds itself, with its icon, to your applications menu.
+   - Built on Ubuntu 22.04: works on Ubuntu 22.04+, Debian 12+, Fedora 36+, Mint 21+ and similar. If the window does not open, install the Qt display library: `sudo apt install libxcb-cursor0`.
+
+### Where your data lives
+The program file holds no data. On first start ALDET asks where to create its **data folder**, which keeps your projects, API keys (`.env`) and settings; the suggested place is an `ALDET` folder next to the program file (you can pick any other with **Browse...**). ALDET remembers the choice, so updating is just replacing the program file with the newer download.
+- **Change it later:** **Files & Error Logs** → **Change...** (ALDET offers to copy your projects and settings to the new folder).
+- **Coming from ALDET 2.3 or older:** choose your existing ALDET folder (the one with `Projects/`) and ALDET keeps using it as it is.
+- Advanced: the `ALDET_HOME` environment variable overrides the chosen folder.
+
+Every download has a matching `.sha256` checksum file on the Releases page.
+
+---
+
+## Running from Source (developers)
+
+The repository holds the source code only; the executables are built by GitHub Actions (`.github/workflows/release.yml`) when a version tag is pushed.
+
+```bash
+git clone https://github.com/gusfiorenzano/ALDET.git
+```
+
+- **Windows:** double-click `ALDET.bat`. On first run it creates a private Python environment (`.venv_win`) and installs `_internal/requirements.txt` (needs Python 3.10+).
+- **Linux:** run `_internal/bin/START_ALDET.sh` from a terminal. On first run it creates a private Python environment (`.venv`) and installs `_internal/requirements.txt` (needs Python 3.10+ and `python3-venv`; set `ALDET_PYTHON` to choose another Python).
+
+From source, your data stays inside the repository folder (`Projects/`, `.env`), which Git ignores.
+
+### Building the executable locally
+PyInstaller builds for the system it runs on (Windows → `.exe`, Linux → Linux binary):
+
+```bash
+python -m pip install -r _internal/requirements-build.txt
+python _internal/bin/build_release.py
+```
+
+The result goes to `release/` together with its `.sha256` file, after a self-test (`--aldet-self-test`) confirms every bundled component loads.
+
+### Publishing a release
+1. Update `APP_VERSION_NUMBER` / `APP_RELEASE_STAGE` in `_internal/src/launcher.py` and the "What's New" section above, and merge into `main`.
+2. Create and push a tag, e.g. `git tag v2.4.0-beta && git push origin v2.4.0-beta`.
+3. GitHub Actions builds the Windows `.exe` and the Linux binary and attaches them to a new release.
 
 ---
 
@@ -90,11 +130,14 @@ Each study lives in its own **project**, so you can work on several reviews with
 
 ## Clean Folder Structure
 
-### Root Folder (What You See & Use)
+### Data Folder (What You See & Use)
 | Item | Purpose |
 | :--- | :--- |
-| **`ALDET.desktop`** *(Linux)* / **`ALDET.exe`** *(Windows)* | **Application Launcher**: Double-click to open ALDET. |
 | **`Projects/`** | **Your studies**: one folder per project. Back up or share a study by copying its folder. |
+| **`.env`** | Your API keys (never shared, never uploaded). |
+| **`_internal/`** | App-wide settings and logs, managed automatically. |
+
+This is the data folder you chose on first start (see **Where your data lives**), or the repository folder when you run from source.
 
 ### Inside Each Project (`Projects/<Project Name>/`)
 | Item | Purpose |
@@ -105,10 +148,14 @@ Each study lives in its own **project**, so you can work on several reviews with
 | **`_internal/`** | Managed automatically: resume checkpoints, failed-file lists, AI settings, generated extractor and run logs. |
 | **`project.json`** | Project name, description and dates. |
 
-### Internal System Folder (Managed Automatically)
-| Folder | Purpose |
+### Source Code (Repository)
+| Item | Purpose |
 | :--- | :--- |
-| **`_internal/`** | Internal engine (`bin/`, `src/`, `state/`, `templates/`, `logs/`, `assets/`, `requirements.txt` using lightweight `PySide6-Essentials`). |
+| **`_internal/src/`** | Application source code (`aldet_app.py` is the executable's entry point, `gui_app.py` the interface). |
+| **`_internal/bin/`** | Linux source launcher (`START_ALDET.sh`), the PyInstaller recipe (`aldet.spec`) and `build_release.py`. |
+| **`_internal/assets/`**, **`_internal/templates/`** | Icons and the starter prompt guide (bundled into the executable). |
+| **`_internal/requirements.txt`** / **`requirements-build.txt`** | Runtime packages / packages to build the executable. |
+| **`ALDET.bat`** | Start ALDET from source on Windows (Linux: `_internal/bin/START_ALDET.sh`). |
 
 ---
 

@@ -32,6 +32,6 @@ _internal/logs/*
 .~lock.*
 ~$*
 
-# Windows launcher built from _internal/bin/windows_launcher by build_release.py
-/ALDET.exe
-*.o
+# PyInstaller (executables are published on the Releases page, never committed)
+*.exe
+*.spec.bak

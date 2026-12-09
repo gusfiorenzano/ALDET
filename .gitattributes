@@ -1,9 +1,8 @@
 # Normalize line endings automatically across GitHub downloads & clones
 * text=auto
 
-# Linux / macOS scripts & desktop entries MUST keep LF (\n)
+# Linux / macOS scripts MUST keep LF (\n)
 *.sh text eol=lf
-*.desktop text eol=lf
 *.py text eol=lf
 *.md text eol=lf
 *.yml text eol=lf

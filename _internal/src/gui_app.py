@@ -10,6 +10,8 @@ the sidebar folds away automatically when the window is narrow.
 """
 
 import datetime
+import getpass
+import hashlib
 from html import escape as html_escape
 import io
 import json
@@ -18,6 +20,7 @@ import re
 import shutil
 import signal
 import sys
+import tempfile
 import time
 from contextlib import redirect_stdout
 from pathlib import Path
@@ -81,13 +84,14 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+import aldet_shared
+import app_paths
 import diagnostics
 import filenames
 import launcher
-import single_instance
 import prompt_builder
 
-ASSETS_DIR = launcher.INTERNAL_DIR / "assets"
+ASSETS_DIR = app_paths.ASSETS_DIR
 ICON_PNG_256 = ASSETS_DIR / "aldet_icon.png"
 ICON_PNG_64 = ASSETS_DIR / "aldet_icon_64.png"
 ICON_PNG_32 = ASSETS_DIR / "aldet_icon_32.png"
@@ -1318,10 +1322,7 @@ class MainWindow(QMainWindow):
         self.wizard_filename = "prompt_data_extraction_custom.docx"
         self.wizard_step = 0
         self.editor_current_docx = None
-        self.txt_prompt_editor.blockSignals(True)
-        self.txt_prompt_editor.clear()
-        self.txt_prompt_editor.blockSignals(False)
-        self._editor_dirty = False
+        self._clear_editor_silently()
         self.ext_log.clear()
         self._ext_log_file_path = None
         self.lbl_ext_log_path.setText("")
@@ -1844,13 +1845,59 @@ class MainWindow(QMainWindow):
         done, errors = result["renamed"], result["errors"]
         msg = f"Renamed {len(done)} file(s)."
         if result["progress_entries"]:
-            msg += f"\nSaved progress updated for {result['progress_entries']} record(s)."
+            msg += f"\nSaved progress updated for {result['progress_entries']} record(s), so nothing is processed twice."
         if errors:
             msg += f"\n\n{len(errors)} file(s) could not be renamed (open in another program?):\n"
             msg += "\n".join(f"- {old[:80]}: {why}" for old, why in errors[:8])
             QMessageBox.warning(self, title, msg)
         else:
             QMessageBox.information(self, title, msg)
+
+    def _rename_preview_dialog(self, title: str, size: Tuple[int, int], intro_html: str, ok_text: str):
+        """Dialog listing 'Current name -> New name' with Cancel / OK. Returns (dialog, layout, table, ok_button)."""
+        dlg = QDialog(self)
+        dlg.setWindowTitle(title)
+        dlg.resize(*size)
+        v = QVBoxLayout(dlg)
+        v.setContentsMargins(20, 18, 20, 16)
+        v.setSpacing(10)
+        intro = QLabel(intro_html)
+        intro.setWordWrap(True)
+        intro.setTextFormat(Qt.RichText)
+        v.addWidget(intro)
+        tbl = QTableWidget(0, 2)
+        tbl.setHorizontalHeaderLabels(["Current name", "New name"])
+        tbl.verticalHeader().setVisible(False)
+        tbl.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        tbl.setSelectionMode(QAbstractItemView.NoSelection)
+        tbl.setAlternatingRowColors(True)
+        tbl.setWordWrap(False)
+        tbl.setTextElideMode(Qt.ElideMiddle)
+        tbl.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
+        tbl.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
+        v.addWidget(tbl, 1)
+        btns = QHBoxLayout()
+        btns.addStretch(1)
+        b_cancel = QPushButton("Cancel")
+        b_ok = QPushButton(ok_text)
+        b_ok.setObjectName("PrimaryBtn")
+        btns.addWidget(b_cancel)
+        btns.addWidget(b_ok)
+        v.addLayout(btns)
+        b_cancel.clicked.connect(dlg.reject)
+        b_ok.clicked.connect(dlg.accept)
+        return dlg, v, tbl, b_ok
+
+    @staticmethod
+    def _fill_rename_table(tbl: QTableWidget, pairs: List[Tuple[str, str]]) -> None:
+        tbl.setRowCount(len(pairs))
+        for row, (old, new) in enumerate(pairs):
+            it_old = QTableWidgetItem(old.replace("\r", " ").replace("\n", " \u21b5 "))
+            it_old.setToolTip(old)
+            it_new = QTableWidgetItem(new)
+            it_new.setToolTip(new)
+            tbl.setItem(row, 0, it_old)
+            tbl.setItem(row, 1, it_new)
 
     def action_mark_supplements(self) -> None:
         """Renames the selected files to '<article>_supplement[_N].<ext>' so they link to that article."""
@@ -1874,57 +1921,26 @@ class MainWindow(QMainWindow):
             sel_words = set().union(*(filenames._match_words(os.path.splitext(n)[0]) for n in selected))
             best = max(mains, key=lambda m: len(filenames._match_words(os.path.splitext(m)[0]) & sel_words))
 
-            dlg = QDialog(self)
-            dlg.setWindowTitle("Mark as Supplementary File(s)")
-            dlg.resize(860, 480)
-            v = QVBoxLayout(dlg)
-            v.setContentsMargins(20, 18, 20, 16)
-            v.setSpacing(10)
-            intro = QLabel(
+            dlg, v, tbl, b_ok = self._rename_preview_dialog(
+                "Mark as Supplementary File(s)", (860, 480),
                 f"<b>{len(selected)} file(s)</b> will be read as supplementary material of the article chosen below. "
                 "They are renamed to <b>&lt;article name&gt;_supplement</b> (then _supplement_2, _3 ...), which "
-                "links them to that article exactly. The original content is not changed and saved progress is kept."
+                "links them to that article exactly. The original content is not changed and saved progress is kept.",
+                "Rename and Mark",
             )
-            intro.setWordWrap(True)
-            intro.setTextFormat(Qt.RichText)
-            v.addWidget(intro)
             form = QFormLayout()
             cmb_main = FitComboBox()
             for m in mains:
                 cmb_main.addItem(m, m)
             cmb_main.setCurrentIndex(mains.index(best))
             form.addRow("Supplement of article:", cmb_main)
-            v.addLayout(form)
-            tbl = QTableWidget(0, 2)
-            tbl.setHorizontalHeaderLabels(["Current name", "New name"])
-            tbl.verticalHeader().setVisible(False)
-            tbl.setEditTriggers(QAbstractItemView.NoEditTriggers)
-            tbl.setSelectionMode(QAbstractItemView.NoSelection)
-            tbl.setTextElideMode(Qt.ElideMiddle)
-            tbl.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
-            tbl.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
-            v.addWidget(tbl, 1)
+            v.insertLayout(1, form)
 
             def _preview() -> None:
                 pairs = filenames.plan_mark_supplements(launcher.ARTICLES_DIR, selected, cmb_main.currentData())
-                tbl.setRowCount(0)
-                for old, new in pairs:
-                    r = tbl.rowCount()
-                    tbl.insertRow(r)
-                    tbl.setItem(r, 0, QTableWidgetItem(old))
-                    tbl.setItem(r, 1, QTableWidgetItem(new))
+                self._fill_rename_table(tbl, pairs)
                 b_ok.setEnabled(bool(pairs))
 
-            btns = QHBoxLayout()
-            btns.addStretch(1)
-            b_cancel = QPushButton("Cancel")
-            b_ok = QPushButton("Rename and Mark")
-            b_ok.setObjectName("PrimaryBtn")
-            btns.addWidget(b_cancel)
-            btns.addWidget(b_ok)
-            v.addLayout(btns)
-            b_cancel.clicked.connect(dlg.reject)
-            b_ok.clicked.connect(dlg.accept)
             cmb_main.currentIndexChanged.connect(_preview)
             _preview()
             MainWindow._polish_interaction(dlg)
@@ -2031,66 +2047,20 @@ class MainWindow(QMainWindow):
                     "All files in Articles/ already have safe names. Nothing to rename.",
                 )
                 return
-            dlg = QDialog(self)
-            dlg.setWindowTitle("Clean File Names")
-            dlg.resize(980, 560)
-            v = QVBoxLayout(dlg)
-            v.setContentsMargins(20, 18, 20, 16)
-            v.setSpacing(10)
-            intro = QLabel(
+            dlg, _v, tbl, _b_ok = self._rename_preview_dialog(
+                "Clean File Names", (980, 560),
                 f"<b>{len(pairs)} file(s)</b> in Articles/ have names with line breaks, spaces, accents or symbols "
                 "that can cause problems (Windows, cloud folders, AI uploads). They will be renamed as shown below."
                 "<br><br>Extraction progress is kept: files already processed will <b>not</b> be processed again. "
                 "Spreadsheets already in Results/ are <b>not</b> changed and keep the old names. "
-                "A list of old and new names is saved in the project's logs."
+                "A list of old and new names is saved in the project's logs.",
+                f"Rename {len(pairs)} File(s)",
             )
-            intro.setWordWrap(True)
-            intro.setTextFormat(Qt.RichText)
-            v.addWidget(intro)
-            tbl = QTableWidget(len(pairs), 2)
-            tbl.setHorizontalHeaderLabels(["Current name", "New name"])
-            tbl.verticalHeader().setVisible(False)
-            tbl.setEditTriggers(QAbstractItemView.NoEditTriggers)
-            tbl.setSelectionMode(QAbstractItemView.NoSelection)
-            tbl.setAlternatingRowColors(True)
-            tbl.setWordWrap(False)
-            tbl.setTextElideMode(Qt.ElideMiddle)
-            for row, (old, new) in enumerate(pairs):
-                shown = old.replace("\r", " ").replace("\n", " \u21b5 ")
-                it_old = QTableWidgetItem(shown)
-                it_old.setToolTip(old)
-                it_new = QTableWidgetItem(new)
-                it_new.setToolTip(new)
-                tbl.setItem(row, 0, it_old)
-                tbl.setItem(row, 1, it_new)
-            tbl.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
-            tbl.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
-            v.addWidget(tbl, 1)
-            btns = QHBoxLayout()
-            btns.addStretch(1)
-            b_cancel = QPushButton("Cancel")
-            b_ok = QPushButton(f"Rename {len(pairs)} File(s)")
-            b_ok.setObjectName("PrimaryBtn")
-            btns.addWidget(b_cancel)
-            btns.addWidget(b_ok)
-            v.addLayout(btns)
-            b_cancel.clicked.connect(dlg.reject)
-            b_ok.clicked.connect(dlg.accept)
+            self._fill_rename_table(tbl, pairs)
             MainWindow._polish_interaction(dlg)
             if dlg.exec() != QDialog.Accepted:
                 return
-            result = filenames.apply_renames(launcher.PROJECT_DIR, pairs)
-            self._refresh_after_article_change()
-            done, errors = result["renamed"], result["errors"]
-            msg = f"Renamed {len(done)} file(s)."
-            if result["progress_entries"]:
-                msg += f"\nSaved progress updated for {result['progress_entries']} record(s), so nothing is processed twice."
-            if errors:
-                msg += f"\n\n{len(errors)} file(s) could not be renamed (open in another program?):\n"
-                msg += "\n".join(f"- {old[:80]}: {why}" for old, why in errors[:8])
-                QMessageBox.warning(self, "File Names Cleaned", msg)
-            else:
-                QMessageBox.information(self, "File Names Cleaned", msg)
+            self._apply_article_renames(pairs, "File Names Cleaned")
         except Exception as e:
             show_structured_error(self, "Normalize File Names", e, exc=e, open_logs_cb=self.open_developer_logs_tab)
 
@@ -2122,6 +2092,9 @@ class MainWindow(QMainWindow):
         self.btn_install_reqs.clicked.connect(self.action_install_requirements)
         btn_row.addWidget(btn_recheck)
         btn_row.addWidget(self.btn_install_reqs)
+        if app_paths.FROZEN:
+            # The packaged executable bundles every package: there is nothing to install.
+            self.btn_install_reqs.setVisible(False)
         btn_row.addStretch(1)
         bl.addLayout(btn_row)
         lay.addWidget(banner_card)
@@ -2188,6 +2161,12 @@ class MainWindow(QMainWindow):
             )
 
     def action_install_requirements(self) -> None:
+        if app_paths.FROZEN:
+            self.req_console.setPlainText(
+                "This packaged version of ALDET already includes every package. "
+                "If one is reported missing, download the latest release again."
+            )
+            return
         if self.pip_proc and self.pip_proc.state() != QProcess.NotRunning:
             return
         self.req_console.clear()
@@ -2464,7 +2443,7 @@ class MainWindow(QMainWindow):
             if not mid:
                 raise ValueError("Primary Model ID cannot be empty.")
             burl = self.inp_baseurl.text().strip()
-            if pkey == "custom" and burl and not launcher._validate_http_url(burl):
+            if pkey == "custom" and burl and not aldet_shared.validate_http_url(burl):
                 raise ValueError("Custom Base URL must start with http:// or https://")
             fbs = [x.strip() for x in self.inp_fallbacks.text().split(",") if x.strip() and x.strip() != mid]
             pl_k = self.cmb_plan.currentData() or "custom"
@@ -3074,7 +3053,7 @@ class MainWindow(QMainWindow):
             self.lbl_wiz_saved.setText("<span style='color:#FBBF24;font-weight:700;'>● Unsaved changes</span>")
             self.lbl_wiz_saved.setToolTip("Your answers are not saved yet. Click Save Prompt.")
         elif self._wiz_saved_name:
-            self.lbl_wiz_saved.setText(f"<span style='color:#34D399;font-weight:700;'>✓ Saved</span>")
+            self.lbl_wiz_saved.setText("<span style='color:#34D399;font-weight:700;'>✓ Saved</span>")
             self.lbl_wiz_saved.setToolTip(f"Saved as Prompts/{self._wiz_saved_name}")
         else:
             self.lbl_wiz_saved.setText("")
@@ -3466,13 +3445,17 @@ class MainWindow(QMainWindow):
         self._editor_dirty = True
         self.editor_analyze_timer.start()
 
+    def _clear_editor_silently(self) -> None:
+        """Empties the Prompt Editor without marking it as edited."""
+        self.txt_prompt_editor.blockSignals(True)
+        self.txt_prompt_editor.clear()
+        self.txt_prompt_editor.blockSignals(False)
+        self._editor_dirty = False
+
     def action_editor_load_selected(self, force_docx: bool = False) -> None:
         p_str = self.cmb_editor_file.currentData()
         if not p_str:
-            self.txt_prompt_editor.blockSignals(True)
-            self.txt_prompt_editor.clear()
-            self.txt_prompt_editor.blockSignals(False)
-            self._editor_dirty = False
+            self._clear_editor_silently()
             return
         p = Path(p_str)
         if not p.exists():
@@ -4068,8 +4051,6 @@ class MainWindow(QMainWindow):
                     f"Total Progress: {done_already} / {total_articles} articles ({pct0:.1f}%) · ETA: calculating..."
                 )
             args = [
-                "-u",
-                str(script_path),
                 "--input-dir", str(launcher.ARTICLES_DIR),
                 "--state-file", str(state_file),
                 "--failed-file", str(failed_file),
@@ -4124,6 +4105,8 @@ class MainWindow(QMainWindow):
             for k, v in os.environ.items():
                 env.insert(k, v)
             env.insert("PYTHONUNBUFFERED", "1")
+            # The generated script imports aldet_shared from ALDET's source folder.
+            env.insert("PYTHONPATH", os.pathsep.join(p for p in (str(app_paths.SRC_DIR), os.environ.get("PYTHONPATH", "")) if p))
             env.insert("ALDET_ERROR_LOG", str(diagnostics.ERROR_LOG_FILE))
             self.proc.setProcessEnvironment(env)
             self.proc.setProcessChannelMode(QProcess.MergedChannels)
@@ -4133,7 +4116,8 @@ class MainWindow(QMainWindow):
             self.btn_start_ext.setVisible(False)
             self.btn_pause_ext.setVisible(True)
             self.lbl_ext_action.setText("Extraction running...")
-            self.proc.start(sys.executable, args)
+            cmd = app_paths.python_command(script_path, *args)
+            self.proc.start(cmd[0], cmd[1:])
         except Exception as e:
             show_structured_error(self, "Start Extraction", e, exc=e, open_logs_cb=self.open_developer_logs_tab)
 
@@ -4450,6 +4434,43 @@ class MainWindow(QMainWindow):
     # PAGE 8: MANAGE FILES & DEVELOPER ERROR LOGS
     # ==========================================================================
 
+    def action_change_data_folder(self) -> None:
+        """Lets the user pick another data folder (used from the next start), optionally copying the data."""
+        import location_dialog
+
+        if self.proc and self.proc.state() != QProcess.NotRunning:
+            QMessageBox.warning(self, "ALDET Data Folder", "Pause the extraction or wait for it to finish first.")
+            return
+        old = app_paths.BASE_DIR
+        new = location_dialog.ask_data_dir(self, old, first_start=False)
+        if new is None or new == old:
+            return
+        try:
+            if any((old / n).exists() for n in ("Projects", ".env")) and not (new / "Projects").exists():
+                ans = QMessageBox.question(
+                    self, "Copy Your Data?",
+                    f"Copy your projects, API keys and settings from\n{old}\nto\n{new}?\n\n"
+                    "The old folder is left as it is; you can delete it later.",
+                )
+                if ans == QMessageBox.Yes:
+                    QApplication.setOverrideCursor(Qt.WaitCursor)
+                    try:
+                        for name in ("Projects", "_internal"):
+                            if (old / name).is_dir():
+                                shutil.copytree(old / name, new / name, dirs_exist_ok=True)
+                        if (old / ".env").is_file():
+                            shutil.copy2(old / ".env", new / ".env")
+                    finally:
+                        QApplication.restoreOverrideCursor()
+        except Exception as e:
+            app_paths.save_data_dir(old)  # keep using the old folder
+            show_structured_error(self, "Change Data Folder", e, exc=e, open_logs_cb=self.open_developer_logs_tab)
+            return
+        QMessageBox.information(
+            self, "ALDET Data Folder",
+            f"ALDET will use this folder the next time it starts:\n{new}\n\nClose ALDET and open it again.",
+        )
+
     def _build_manage_page(self) -> QWidget:
         page = QWidget()
         lay = QVBoxLayout(page)
@@ -4457,6 +4478,24 @@ class MainWindow(QMainWindow):
         lay.setSpacing(12)
 
         _page_header(lay, PAGE_MANAGE, "Delete old test runs, or copy an error report to send to the developer.")
+
+        loc_card = _make_card()
+        loc_l = QHBoxLayout(loc_card)
+        loc_l.setContentsMargins(16, 12, 16, 12)
+        loc_l.setSpacing(10)
+        lbl_data_dir = QLabel(f"<b>ALDET data folder:</b> {html_escape(str(app_paths.BASE_DIR))}")
+        lbl_data_dir.setWordWrap(True)
+        lbl_data_dir.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        lbl_data_dir.setToolTip("Your projects, API keys (.env) and settings live here.")
+        loc_l.addWidget(lbl_data_dir, 1)
+        btn_open_data = QPushButton("Open Folder")
+        btn_open_data.clicked.connect(lambda: _open_local_path(app_paths.BASE_DIR))
+        loc_l.addWidget(btn_open_data)
+        if app_paths.FROZEN:  # from source, the data folder is the repository folder
+            btn_change_data = QPushButton("Change...")
+            btn_change_data.clicked.connect(self.action_change_data_folder)
+            loc_l.addWidget(btn_change_data)
+        lay.addWidget(loc_card)
 
         self.manage_tabs = QTabWidget()
         lay.addWidget(self.manage_tabs, 1)
@@ -4663,24 +4702,23 @@ def _set_windows_app_identity() -> None:
         pass
 
 
-def _signal_launcher_ready() -> None:
-    """Tells the Linux launcher (ALDET_READY_FD) that the main window is on screen."""
-    fd = os.environ.pop("ALDET_READY_FD", "")
-    if not fd.isdigit():
-        return
+def _single_instance_name() -> str:
+    """Per-user, per-data-folder name of the running window's local socket (a pipe name on Windows)."""
     try:
-        os.write(int(fd), b"ready\n")
-    except OSError:
-        pass
-    try:
-        os.close(int(fd))
-    except OSError:
-        pass
+        user = getpass.getuser()
+    except Exception:
+        user = "user"
+    user = re.sub(r"[^A-Za-z0-9_.-]", "_", user)[:32]
+    digest = hashlib.sha1(str(app_paths.BASE_DIR).encode("utf-8")).hexdigest()[:10]
+    name = "aldet-%s-%s" % (user, digest)
+    if sys.platform == "win32":
+        return name
+    return os.path.join(tempfile.gettempdir(), name + ".sock")
 
 
 def _claim_single_instance(app: QApplication) -> Optional[QLocalServer]:
     """Returns a listening server, or None if ALDET is already running (it was asked to come forward)."""
-    name = single_instance.server_name()
+    name = _single_instance_name()
     probe = QLocalSocket()
     probe.connectToServer(name)
     if probe.waitForConnected(300):
@@ -4710,7 +4748,7 @@ def _bring_window_forward(server: QLocalServer, win: QMainWindow) -> None:
 
 
 def _build_launch_splash() -> QSplashScreen:
-    """Startup splash in the same style as the ALDET.exe / Linux launcher splash."""
+    """Startup splash shown while the main window is being built."""
     w, h = 520, 300
     screen = QGuiApplication.primaryScreen()
     dpr = screen.devicePixelRatio() if screen else 1.0
@@ -4755,7 +4793,7 @@ def _build_launch_splash() -> QSplashScreen:
 
 def main() -> None:
     _set_windows_app_identity()
-    app = QApplication(sys.argv)
+    app = QApplication.instance() or QApplication(sys.argv)  # aldet_app may have created it
     # Fusion style guarantees identical look & feel across Windows, Linux, and macOS
     app.setStyle("Fusion")
     app.setApplicationName("aldet")
@@ -4766,14 +4804,11 @@ def main() -> None:
 
     instance_server = _claim_single_instance(app)
     if instance_server is None:
-        _signal_launcher_ready()
         sys.exit(0)
 
-    splash: Optional[QSplashScreen] = None
-    if os.environ.pop("ALDET_SHOW_SPLASH", "") == "1":
-        splash = _build_launch_splash()
-        splash.show()
-        app.processEvents()
+    splash = _build_launch_splash()  # shown while the main window is being built
+    splash.show()
+    app.processEvents()
 
     app_icon = build_app_icon()
     if not app_icon.isNull():
@@ -4791,10 +4826,8 @@ def main() -> None:
 
     sys.excepthook = _global_exception_hook
     win.show()
-    if splash is not None:
-        splash.finish(win)
+    splash.finish(win)
     QTimer.singleShot(250, win.prompt_project_name_if_needed)
-    QTimer.singleShot(0, _signal_launcher_ready)
     sys.exit(app.exec())
 
 

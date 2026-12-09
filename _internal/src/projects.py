@@ -28,13 +28,14 @@ import shutil
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-SRC_DIR = Path(__file__).resolve().parent
-INTERNAL_DIR = SRC_DIR.parent
-ROOT_DIR = INTERNAL_DIR.parent
+import app_paths
+
+INTERNAL_DIR = app_paths.INTERNAL_DIR  # writable: state & logs
+ROOT_DIR = app_paths.BASE_DIR          # ALDET data folder
 PROJECTS_DIR = ROOT_DIR / "Projects"
 GLOBAL_STATE_DIR = INTERNAL_DIR / "state"
 APP_STATE_FILE = GLOBAL_STATE_DIR / "app_state.json"
-TEMPLATES_DIR = INTERNAL_DIR / "templates"
+TEMPLATES_DIR = app_paths.TEMPLATES_DIR
 PROJECT_FILE = "project.json"
 
 DEFAULT_NEW_PROJECT_NAME = "My First Project"
