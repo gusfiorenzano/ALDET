@@ -30,7 +30,6 @@ from typing import Any, Dict, List, Optional
 
 import app_paths
 
-SRC_DIR = app_paths.SRC_DIR
 INTERNAL_DIR = app_paths.INTERNAL_DIR  # writable: state & logs
 ROOT_DIR = app_paths.BASE_DIR          # ALDET data folder
 PROJECTS_DIR = ROOT_DIR / "Projects"

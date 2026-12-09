@@ -26,7 +26,7 @@ VERSION = re.search(r'^APP_VERSION_NUMBER = "([^"]+)"', _launcher_text, re.M).gr
 STAGE = re.search(r'^APP_RELEASE_STAGE = "([^"]+)"', _launcher_text, re.M).group(1)
 
 # ALDET's own modules (gui_app imports most; the helper scripts are started by name).
-own_modules = [p.stem for p in SRC.glob("*.py") if p.stem not in ("aldet_app", "linux_launcher")]
+own_modules = [p.stem for p in SRC.glob("*.py") if p.stem != "aldet_app"]
 
 # Generated extraction scripts are written at run time, so PyInstaller cannot see what
 # they import: bundle those packages (and the standard-library modules they use) here.

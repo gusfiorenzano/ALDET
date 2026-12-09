@@ -29,10 +29,11 @@ import json
 import os
 import re
 import sys
-import zipfile
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+
+from aldet_shared import read_docx_xml_safely
 
 
 START_MARKERS = {
@@ -69,25 +70,13 @@ TEXT_OVERRIDE_KEYWORDS = (
 )
 
 
-MAX_DOCX_XML_BYTES = 20 * 1024 * 1024  # 20 MB safety cap against malformed/zip-bomb DOCX
-
-
-def _read_docx_xml_safely(docx_path: Path, max_bytes: int = MAX_DOCX_XML_BYTES) -> bytes:
-    """Reads word/document.xml from a .docx archive with a decompressed size cap."""
-    with zipfile.ZipFile(docx_path) as zf:
-        info = zf.getinfo("word/document.xml")
-        if info.file_size > max_bytes:
-            raise ValueError(f"DOCX XML payload in '{docx_path.name}' exceeds {max_bytes // (1024 * 1024)} MB safety limit.")
-        return zf.read(info)
-
-
 def read_prompt_elements(prompt_path: Path) -> Tuple[List[Tuple[str, Any]], str]:
     """Reads a .docx or .txt prompt file and returns (op_elements, operational_text)."""
     ext = prompt_path.suffix.lower()
     elements: List[Tuple[str, Any]] = []
 
     if ext == ".docx":
-        xml_content = _read_docx_xml_safely(prompt_path)
+        xml_content = read_docx_xml_safely(prompt_path)
         tree = ET.fromstring(xml_content)
         ns = {"w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main"}
         body = tree.find("w:body", ns)
@@ -380,7 +369,6 @@ import hashlib
 import base64
 import signal
 import random
-import math
 import argparse
 import datetime
 import tempfile
@@ -391,35 +379,18 @@ import zipfile
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import List, Dict, Any, Optional, Tuple
-from urllib.parse import urlparse
 
-try:
-    import openpyxl
-    from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
-    from openpyxl.utils import get_column_letter
-    from openpyxl.worksheet.datavalidation import DataValidation
-except ImportError:
-    print("ERROR: Package 'openpyxl' not found. Install it with: pip install openpyxl")
-    sys.exit(1)
+import openpyxl
+import requests
+from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
+from openpyxl.utils import get_column_letter
+from pypdf import PdfReader
+
+from aldet_shared import AUDIT_COLUMNS, add_audit_sheet, is_supplement_name, read_docx_xml_safely, redact_secrets, validate_http_url
 
 genai = None
 types = None
 APIError = Exception
-HAS_GOOGLE_GENAI = False
-
-try:
-    import requests
-    HAS_REQUESTS = True
-except ImportError:
-    requests = None
-    HAS_REQUESTS = False
-
-try:
-    from pypdf import PdfReader
-    HAS_PYPDF = True
-except ImportError:
-    PdfReader = None
-    HAS_PYPDF = False
 
 # ==============================================================================
 # AI PROVIDER, MODEL & API PLAN RATE CONFIGURATION
@@ -462,8 +433,6 @@ DEFAULT_INPUT_DIR = "Articles"
 STATE_FILE = "_internal/state/extraction_state.json"
 FAILED_FILE = "_internal/state/failed_files.json"
 EXCEL_OUTPUT = __EXCEL_OUTPUT_REPR__
-PROMPT_SOURCE_FILE = __PROMPT_FILENAME_REPR__
-PROMPT_CACHE_TXT = "_internal/state/operational_prompt_en.txt"
 RECORD_ID_PREFIX = __RECORD_PREFIX_REPR__
 AUDIT_SAMPLE_PERCENT = __AUDIT_PERCENT__
 AUTO_CREATE_NEW_COLUMNS = __AUTO_CREATE_NEW_COLUMNS__
@@ -474,12 +443,6 @@ PAUSE_REQUESTED = False
 LAST_API_ERROR = ""
 LAST_USED_MODEL = ""
 EXHAUSTED_MODELS: set = set()
-MAX_DOCX_XML_BYTES = 20 * 1024 * 1024  # 20 MB safety cap against malformed/zip-bomb DOCX
-
-_SECRET_RE = re.compile(
-    r"(AIza[0-9A-Za-z_\-]{20,}|sk-(?:ant-|proj-|or-v1-)?[0-9A-Za-z_\-]{16,}|(?:xai-|gsk_)[0-9A-Za-z_\-]{16,}|Bearer\s+[0-9A-Za-z_\-\.=]{12,}|x-api-key['\"]?\s*[:=]\s*['\"]?[^\s'\",}]+|[?&](?:api_)?key=[0-9A-Za-z_\-\.]+)",
-    re.IGNORECASE,
-)
 _ANSI_STRIP_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 
 
@@ -565,11 +528,6 @@ def _log_err(title: str, detail: str = "") -> None:
         print(f"      {_dim(detail)}", flush=True)
 
 
-def redact_secrets(text: str) -> str:
-    """Redacts API keys and bearer tokens from error messages or logs."""
-    return _SECRET_RE.sub("[REDACTED]", str(text))
-
-
 def describe_api_error(raw_err: Any) -> Tuple[str, str]:
     """Classifies raw API/network/parse errors into a clear title and plain-English explanation."""
     clean = redact_secrets(str(raw_err or "")).replace("\n", " ").strip()
@@ -615,24 +573,6 @@ def describe_api_error(raw_err: Any) -> Tuple[str, str]:
             "Could not reach the AI server. Check your internet connection or custom Base URL.",
         )
     return ("API / Extraction Error", clean[:240] if clean else "Unknown error occurred.")
-
-
-def _validate_http_url(url: str) -> bool:
-    """Ensures a custom endpoint URL uses http(s) and includes a host."""
-    try:
-        parsed = urlparse(url.strip())
-        return parsed.scheme in ("http", "https") and bool(parsed.netloc)
-    except Exception:
-        return False
-
-
-def _read_docx_xml_safely(docx_path: Path, max_bytes: int = MAX_DOCX_XML_BYTES) -> bytes:
-    """Reads word/document.xml from a .docx archive with a decompressed size cap."""
-    with zipfile.ZipFile(docx_path) as zf:
-        info = zf.getinfo("word/document.xml")
-        if info.file_size > max_bytes:
-            raise ValueError(f"DOCX XML payload in '{docx_path.name}' exceeds {max_bytes // (1024 * 1024)} MB safety limit.")
-        return zf.read(info)
 
 
 def sanitize_spreadsheet_cell(val: Any) -> Any:
@@ -682,7 +622,6 @@ def parse_schedule_time(time_str: str, reference: Optional[datetime.datetime] = 
 
 
 def wait_until_start_time(start_dt: datetime.datetime) -> bool:
-    global PAUSE_REQUESTED
     last_print = 0.0
     print(f"[Schedule] Extraction scheduled to start at: {start_dt.strftime('%Y-%m-%d %H:%M:%S')}")
     print("[Schedule] Waiting... (Press Ctrl+C anytime to cancel)")
@@ -701,19 +640,6 @@ def wait_until_start_time(start_dt: datetime.datetime) -> bool:
     print(f"[Schedule] Start time reached ({datetime.datetime.now().strftime('%H:%M:%S')}). Starting extraction!")
     return True
 
-
-SUPPLEMENTARY_PATTERNS = [
-    # A supplement word as a marker: at the start or the end of the name (optionally numbered),
-    # "supplementary" anywhere, or "supplement" followed by figures/tables/data/material...
-    # A title such as "Dietary_supplement_use" or "Water_supply" is NOT a supplement.
-    r'^(?:supplement|suppl|supp|si|esm)(?:[_\-. ]|\d|$)',
-    r'(?:^|[_\-. ])(?:supplementary|supplement|suppl|supp|si|esm)(?:[_\-. ]*\d+)?\.[a-z0-9]{1,5}$',
-    r'(?:^|[_\-. ])(?:supplementary|supplementar[a-z]*|suplementar[a-z]*)(?:[_\-. ]|$)',  # en/pt/es adjective forms
-    r'(?:^|[_\-. ])(?:supplement|suppl|supp)[_\-. ]*(?:figures?|tables?|data|materials?|info|information|files?|s?\d+)(?:[_\-. ]|$)',
-    r'supporting[_\-. ]*info',
-    r'(?:^|[_\-. ])mmc\d+\.',   # Elsevier: 1-s2.0-...-mmc1.pdf
-    r'moesm\d',                  # Springer: ..._MOESM1_ESM.pdf
-]
 
 SUPPORTED_EXTENSIONS = {
     '.pdf': 'application/pdf',
@@ -749,12 +675,6 @@ HEADERS_EVIDENCE = [
     "Filename", "PDF_Page", "Printed_Page", "Section", "Table_Figure",
     "Sample_Series", "Short_Excerpt", "Conversion_Operation", "Missing_Reason",
     "Pending_Issue", "Reviewer", "Verification_Status"
-]
-
-HEADERS_AUDIT_SUFFIX = [
-    "Audit_ID", "Database_Row", "Sampling_Rule",
-    "Audit_Status", "Reviewer_Name", "Audit_Date",
-    "Discrepancies_Found", "Corrected_Values_or_Notes"
 ]
 
 SHEET_THEMES = {
@@ -956,7 +876,7 @@ def normalize_doi(doi: Any) -> str:
 
 def extract_docx_snippet(path: Path) -> str:
     try:
-        xml_content = _read_docx_xml_safely(path)
+        xml_content = read_docx_xml_safely(path)
         tree = ET.fromstring(xml_content)
         ns = {'w': 'http://schemas.openxmlformats.org/wordprocessingml/2006/main'}
         texts = [t.text for t in tree.findall('.//w:t', ns) if t.text]
@@ -966,8 +886,7 @@ def extract_docx_snippet(path: Path) -> str:
 
 
 def is_supplementary_file(path: Path) -> bool:
-    name_low = path.name.lower()
-    return any(re.search(p, name_low) for p in SUPPLEMENTARY_PATTERNS)
+    return is_supplement_name(path.name)
 
 
 def catalog_input_files(input_dir: Path) -> Tuple[List[Path], Dict[str, List[Path]]]:
@@ -1049,62 +968,6 @@ def build_smart_batches(
     if current_batch:
         batches.append(current_batch)
     return batches
-
-
-def load_dotenv_if_present(dotenv_path: str = ".env"):
-    if not os.path.exists(dotenv_path):
-        return
-    try:
-        with open(dotenv_path, "r", encoding="utf-8") as f:
-            for line in f:
-                line = line.strip()
-                if not line or line.startswith("#") or "=" not in line:
-                    continue
-                k, v = line.split("=", 1)
-                k, v = k.strip(), v.strip().strip('"').strip("'")
-                if re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", k) and k not in os.environ:
-                    os.environ[k] = v
-    except Exception:
-        pass
-
-
-def load_operational_prompt(prompt_override: Optional[str] = None) -> str:
-    start_markers = {"start of operational prompt", "begin operational prompt"}
-    end_markers = {"end of operational prompt"}
-    source_file = prompt_override or PROMPT_SOURCE_FILE
-
-    if source_file and os.path.exists(source_file):
-        p = Path(source_file)
-        if p.suffix.lower() == ".docx":
-            xml_content = _read_docx_xml_safely(p)
-            tree = ET.fromstring(xml_content)
-            ns = {'w': 'http://schemas.openxmlformats.org/wordprocessingml/2006/main'}
-            body = tree.find('w:body', ns)
-            elements = []
-            for child in body:
-                tag = child.tag.split('}')[-1]
-                if tag == 'p':
-                    line = ''.join(t.text for t in child.findall('.//w:t', ns) if t.text).strip()
-                    if line:
-                        elements.append(('p', line))
-                elif tag == 'tbl':
-                    tbl_lines = []
-                    for row in child.findall('.//w:tr', ns):
-                        cells = [' '.join(''.join(t.text for t in cell.findall('.//w:t', ns) if t.text).split()) for cell in row.findall('.//w:tc', ns)]
-                        tbl_lines.append(' | '.join(cells))
-                    elements.append(('tbl', '\n'.join(tbl_lines)))
-            start_idx = next((i for i, (t, c) in enumerate(elements) if c.strip().lower() in start_markers), 0)
-            end_idx = next((i for i, (t, c) in enumerate(elements) if c.strip().lower() in end_markers), len(elements) - 1)
-            full_p = '\n\n'.join(c for t, c in elements[start_idx:end_idx + 1])
-            Path(PROMPT_CACHE_TXT).parent.mkdir(parents=True, exist_ok=True)
-            with open(PROMPT_CACHE_TXT, 'w', encoding='utf-8') as f:
-                f.write(full_p)
-            return full_p
-        return p.read_text(encoding='utf-8').strip()
-
-    if os.path.exists(PROMPT_CACHE_TXT):
-        return Path(PROMPT_CACHE_TXT).read_text(encoding='utf-8').strip()
-    return EMBEDDED_OPERATIONAL_PROMPT
 
 
 def extract_json_from_response(text: str) -> Dict[str, Any]:
@@ -1324,8 +1187,6 @@ def _compute_file_sha256(file_path: Path) -> str:
 
 
 def extract_text_from_pdf(file_path: Path, max_chars: int = 160000, trim_references: Optional[bool] = None) -> str:
-    if not HAS_PYPDF:
-        return f"[PDF text extraction requires 'pypdf' | File: {file_path.name}]"
     do_trim = TRIM_PDF_REFERENCES if trim_references is None else bool(trim_references)
     cache_file: Optional[Path] = None
     try:
@@ -1702,7 +1563,7 @@ def _docx_to_text_and_images(file_path: Path) -> Tuple[str, List[str]]:
     with zipfile.ZipFile(file_path) as zf:
         rels = _docx_relationships(zf)
     order: List[str] = []
-    text = _docx_xml_to_text(_read_docx_xml_safely(file_path), rels=rels, image_order=order)
+    text = _docx_xml_to_text(read_docx_xml_safely(file_path), rels=rels, image_order=order)
     return text, order
 
 
@@ -2048,6 +1909,20 @@ def _gemini_add_document(client: Any, fpath: Path, content_parts: List[Any], upl
             content_parts.append(up)
 
 
+def retry_after_api_error(err: Any, attempt: int, max_retries: int, err_text: str = "", retry_after: Optional[str] = None) -> bool:
+    """Records an API error; waits with exponential backoff and returns True if another attempt is left."""
+    global LAST_API_ERROR
+    cat, detail = describe_api_error(err)
+    LAST_API_ERROR = f"{cat}: {detail}"
+    if attempt < max_retries - 1:
+        wait_s = compute_backoff_seconds(err_text or str(err), attempt, retry_after_header=retry_after)
+        _log_warn(f"{cat} (Attempt {attempt + 1}/{max_retries})", f"{detail} Exponential backoff: {wait_s:.1f}s...")
+        time.sleep(wait_s)
+        return True
+    _log_err(f"{cat} — failed after {max_retries} attempts", detail)
+    return False
+
+
 def process_batch_with_gemini(client: Any, model: str, batch: List[Tuple[Path, List[Path]]], system_prompt: str, rate_limiter: RateLimiter, max_retries: int = 4) -> Optional[Dict[str, Any]]:
     global LAST_API_ERROR
     uploaded_files = []
@@ -2158,26 +2033,16 @@ def process_batch_with_gemini(client: Any, model: str, batch: List[Tuple[Path, L
                     EXHAUSTED_MODELS.add(model)
                     _log_warn(f"Daily Quota Reached for '{model}'", "This model hit its daily limit. ALDET will try your next backup model if configured.")
                     return None
-                if attempt < max_retries - 1:
-                    wait_s = compute_backoff_seconds(err_msg, attempt)
-                    _log_warn(f"{cat} (Attempt {attempt + 1}/{max_retries})", f"{detail} Exponential backoff: {wait_s:.1f}s...")
-                    time.sleep(wait_s)
-                else:
-                    _log_err(f"{cat} — failed after {max_retries} attempts", detail)
+                if not retry_after_api_error(err_msg, attempt, max_retries):
                     return None
             except Exception as e:
                 rate_limiter.record_request_duration(time.monotonic() - start_gen_t)
-                cat, detail = describe_api_error(e)
-                LAST_API_ERROR = f"{cat}: {detail}"
                 if len(batch) > 1 and any(k in str(e).lower() for k in ["timeout", "timed out", "unterminated", "eof"]):
+                    cat, detail = describe_api_error(e)
+                    LAST_API_ERROR = f"{cat}: {detail}"
                     _log_warn(f"{cat} on multi-article batch", "Will split and retry each article individually for reliability.")
                     return None
-                if attempt < max_retries - 1:
-                    wait_s = compute_backoff_seconds(str(e), attempt)
-                    _log_warn(f"{cat} (Attempt {attempt + 1}/{max_retries})", f"{detail} Exponential backoff: {wait_s:.1f}s...")
-                    time.sleep(wait_s)
-                else:
-                    _log_err(f"{cat} — failed after {max_retries} attempts", detail)
+                if not retry_after_api_error(e, attempt, max_retries):
                     return None
         return None
     finally:
@@ -2188,37 +2053,45 @@ def process_batch_with_gemini(client: Any, model: str, batch: List[Tuple[Path, L
                 pass
 
 
-def process_batch_with_claude(api_key: str, model: str, batch: List[Tuple[Path, List[Path]]], system_prompt: str, rate_limiter: RateLimiter, timeout_sec: int = 300, max_retries: int = 4) -> Optional[Dict[str, Any]]:
-    global LAST_API_ERROR
-    if not HAS_REQUESTS:
-        _log_err("Missing Dependency", "Package 'requests' is required for Claude.")
-        return None
-    _log_step("Step 1/3 · Preparing", f"Encoding {len(batch)} article package(s) for Claude...")
-    batch_instruction = build_batch_instruction(batch, system_prompt, include_system_prompt=False)
-    content_blocks: List[Dict[str, Any]] = []
+def iter_document_parts(batch: List[Tuple[Path, List[Path]]], text_only: bool = False):
+    """Provider-neutral content of a batch, file by file:
+    ("text", text) | ("pdf", label, filename, base64) | ("image", label, mime, base64).
+    text_only sends every file as extracted text (for endpoints without file support)."""
     image_count = 0
     for main_path, supps in batch:
         for fpath in [main_path] + supps:
             ext = fpath.suffix.lower()
-            mime = SUPPORTED_EXTENSIONS.get(ext, "application/octet-stream")
-            if ext == ".pdf":
-                b64 = base64.b64encode(fpath.read_bytes()).decode("ascii")
-                content_blocks.append({"type": "text", "text": f"[Attached PDF: {fpath.name}]"})
-                content_blocks.append({"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": b64}})
+            if text_only:
+                yield ("text", document_as_text_part(fpath))
+            elif ext == ".pdf":
+                yield ("pdf", f"[Attached PDF: {fpath.name}]", fpath.name, base64.b64encode(fpath.read_bytes()).decode("ascii"))
             elif ext in (".png", ".jpg", ".jpeg"):
-                b64 = base64.b64encode(fpath.read_bytes()).decode("ascii")
-                content_blocks.append({"type": "text", "text": f"[Attached Image: {fpath.name}]"})
-                content_blocks.append({"type": "image", "source": {"type": "base64", "media_type": mime, "data": b64}})
+                yield ("image", f"[Attached Image: {fpath.name}]", SUPPORTED_EXTENSIONS[ext], base64.b64encode(fpath.read_bytes()).decode("ascii"))
             else:
                 doc_text, figures = document_parts_with_figures(fpath)
-                content_blocks.append({"type": "text", "text": doc_text})
+                yield ("text", doc_text)
                 for img in figures:
                     if image_count >= MAX_IMAGES_PER_REQUEST:
-                        content_blocks.append({"type": "text", "text": f"[Further figures of '{fpath.name}' omitted: per-request image limit reached]"})
+                        yield ("text", f"[Further figures of '{fpath.name}' omitted: per-request image limit reached]")
                         break
                     image_count += 1
-                    content_blocks.append({"type": "text", "text": figure_label(fpath, img)})
-                    content_blocks.append({"type": "image", "source": {"type": "base64", "media_type": img["mime"], "data": base64.b64encode(img["data"]).decode("ascii")}})
+                    yield ("image", figure_label(fpath, img), img["mime"], base64.b64encode(img["data"]).decode("ascii"))
+
+
+def process_batch_with_claude(api_key: str, model: str, batch: List[Tuple[Path, List[Path]]], system_prompt: str, rate_limiter: RateLimiter, timeout_sec: int = 300, max_retries: int = 4) -> Optional[Dict[str, Any]]:
+    _log_step("Step 1/3 · Preparing", f"Encoding {len(batch)} article package(s) for Claude...")
+    batch_instruction = build_batch_instruction(batch, system_prompt, include_system_prompt=False)
+    content_blocks: List[Dict[str, Any]] = []
+    for part in iter_document_parts(batch):
+        if part[0] == "text":
+            content_blocks.append({"type": "text", "text": part[1]})
+            continue
+        kind, label, detail, b64 = part
+        content_blocks.append({"type": "text", "text": label})
+        if kind == "pdf":
+            content_blocks.append({"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": b64}})
+        else:
+            content_blocks.append({"type": "image", "source": {"type": "base64", "media_type": detail, "data": b64}})
     content_blocks.append({"type": "text", "text": batch_instruction})
     est_tokens = estimate_batch_tokens(batch, system_prompt + "\n" + batch_instruction)
 
@@ -2252,14 +2125,8 @@ def process_batch_with_claude(api_key: str, model: str, batch: List[Tuple[Path, 
                 use_prompt_cache = False
                 continue
             if resp.status_code in (429, 500, 502, 503, 529):
-                cat, detail = describe_api_error(f"HTTP {resp.status_code}")
-                LAST_API_ERROR = f"{cat}: {detail}"
-                if attempt < max_retries - 1:
-                    wait_s = compute_backoff_seconds(resp.text, attempt, retry_after_header=resp.headers.get("retry-after"))
-                    _log_warn(f"{cat} (Attempt {attempt + 1}/{max_retries})", f"{detail} Exponential backoff: {wait_s:.1f}s...")
-                    time.sleep(wait_s)
+                if retry_after_api_error(f"HTTP {resp.status_code}", attempt, max_retries, resp.text, resp.headers.get("retry-after")):
                     continue
-                _log_err(f"{cat} — failed after {max_retries} attempts", detail)
                 return None
             resp.raise_for_status()
             body = resp.json()
@@ -2280,53 +2147,28 @@ def process_batch_with_claude(api_key: str, model: str, batch: List[Tuple[Path, 
             return parsed
         except Exception as e:
             rate_limiter.record_request_duration(time.monotonic() - start_gen_t)
-            cat, detail = describe_api_error(e)
-            LAST_API_ERROR = f"{cat}: {detail}"
-            if attempt < max_retries - 1:
-                wait_s = compute_backoff_seconds(str(e), attempt)
-                _log_warn(f"{cat} (Attempt {attempt + 1}/{max_retries})", f"{detail} Exponential backoff: {wait_s:.1f}s...")
-                time.sleep(wait_s)
-            else:
-                _log_err(f"{cat} — failed after {max_retries} attempts", detail)
+            if not retry_after_api_error(e, attempt, max_retries):
+                return None
     return None
 
 
 def process_batch_with_openai(api_key: str, model: str, batch: List[Tuple[Path, List[Path]]], system_prompt: str, rate_limiter: RateLimiter, base_url: str = "https://api.openai.com/v1", timeout_sec: int = 300, max_retries: int = 4, prefer_text_pdf: bool = False) -> Optional[Dict[str, Any]]:
     global LAST_API_ERROR
-    if not HAS_REQUESTS:
-        _log_err("Missing Dependency", "Package 'requests' is required for OpenAI-compatible providers.")
-        return None
     _log_step("Step 1/3 · Preparing", f"Preparing {len(batch)} article package(s)...")
     full_instruction = build_batch_instruction(batch, system_prompt)
 
     def _build_blocks(use_text_pdf: bool) -> List[Dict[str, Any]]:
         blocks: List[Dict[str, Any]] = []
-        image_count = 0
-        for main_path, supps in batch:
-            for fpath in [main_path] + supps:
-                ext = fpath.suffix.lower()
-                mime = SUPPORTED_EXTENSIONS.get(ext, "application/octet-stream")
-                if ext == ".pdf" and not use_text_pdf:
-                    b64 = base64.b64encode(fpath.read_bytes()).decode("ascii")
-                    blocks.append({"type": "text", "text": f"[Attached PDF: {fpath.name}]"})
-                    blocks.append({"type": "file", "file": {"filename": fpath.name, "file_data": f"data:application/pdf;base64,{b64}"}})
-                elif ext in (".png", ".jpg", ".jpeg") and not use_text_pdf:
-                    b64 = base64.b64encode(fpath.read_bytes()).decode("ascii")
-                    blocks.append({"type": "text", "text": f"[Attached Image: {fpath.name}]"})
-                    blocks.append({"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}})
-                else:
-                    if use_text_pdf:
-                        blocks.append({"type": "text", "text": document_as_text_part(fpath)})
-                        continue
-                    doc_text, figures = document_parts_with_figures(fpath)
-                    blocks.append({"type": "text", "text": doc_text})
-                    for img in figures:
-                        if image_count >= MAX_IMAGES_PER_REQUEST:
-                            blocks.append({"type": "text", "text": f"[Further figures of '{fpath.name}' omitted: per-request image limit reached]"})
-                            break
-                        image_count += 1
-                        blocks.append({"type": "text", "text": figure_label(fpath, img)})
-                        blocks.append({"type": "image_url", "image_url": {"url": f"data:{img['mime']};base64,{base64.b64encode(img['data']).decode('ascii')}"}})
+        for part in iter_document_parts(batch, text_only=use_text_pdf):
+            if part[0] == "text":
+                blocks.append({"type": "text", "text": part[1]})
+                continue
+            kind, label, detail, b64 = part
+            blocks.append({"type": "text", "text": label})
+            if kind == "pdf":
+                blocks.append({"type": "file", "file": {"filename": detail, "file_data": f"data:application/pdf;base64,{b64}"}})
+            else:
+                blocks.append({"type": "image_url", "image_url": {"url": f"data:{detail};base64,{b64}"}})
         blocks.append({"type": "text", "text": full_instruction})
         return blocks
 
@@ -2364,18 +2206,14 @@ def process_batch_with_openai(api_key: str, model: str, batch: List[Tuple[Path, 
                     _log_warn("JSON Mode Flag Not Supported by Model", "Retrying with standard prompt-enforced JSON output...")
                     continue
             if resp.status_code in (429, 500, 502, 503):
-                cat, detail = describe_api_error(f"HTTP {resp.status_code}")
-                LAST_API_ERROR = f"{cat}: {detail}"
                 if resp.status_code == 429 and any(k in resp.text.lower() for k in ("per day", "daily", "rpd")):
+                    cat, detail = describe_api_error(f"HTTP {resp.status_code}")
+                    LAST_API_ERROR = f"{cat}: {detail}"
                     EXHAUSTED_MODELS.add(model)
                     _log_warn(f"Daily Quota Reached for '{model}'", "Rolling over to backup model if configured.")
                     return None
-                if attempt < max_retries - 1:
-                    wait_s = compute_backoff_seconds(resp.text, attempt, retry_after_header=resp.headers.get("retry-after"))
-                    _log_warn(f"{cat} (Attempt {attempt + 1}/{max_retries})", f"{detail} Exponential backoff: {wait_s:.1f}s...")
-                    time.sleep(wait_s)
+                if retry_after_api_error(f"HTTP {resp.status_code}", attempt, max_retries, resp.text, resp.headers.get("retry-after")):
                     continue
-                _log_err(f"{cat} — failed after {max_retries} attempts", detail)
                 return None
             resp.raise_for_status()
             body = resp.json()
@@ -2388,14 +2226,8 @@ def process_batch_with_openai(api_key: str, model: str, batch: List[Tuple[Path, 
             return parsed
         except Exception as e:
             rate_limiter.record_request_duration(time.monotonic() - start_gen_t)
-            cat, detail = describe_api_error(e)
-            LAST_API_ERROR = f"{cat}: {detail}"
-            if attempt < max_retries - 1:
-                wait_s = compute_backoff_seconds(str(e), attempt)
-                _log_warn(f"{cat} (Attempt {attempt + 1}/{max_retries})", f"{detail} Exponential backoff: {wait_s:.1f}s...")
-                time.sleep(wait_s)
-            else:
-                _log_err(f"{cat} — failed after {max_retries} attempts", detail)
+            if not retry_after_api_error(e, attempt, max_retries):
+                return None
     return None
 
 
@@ -2607,7 +2439,7 @@ def style_workbook(wb: openpyxl.Workbook) -> None:
     amber_font = Font(name="Calibri", size=10, bold=True, color="7F6000")
     rose_font = Font(name="Calibri", size=10, bold=True, color="9C0006")
     db_hdr_fill = PatternFill(start_color="1F4E78", end_color="1F4E78", fill_type="solid")
-    audit_suffix_set = set(HEADERS_AUDIT_SUFFIX)
+    audit_suffix_set = set(AUDIT_COLUMNS)
     wrap_keywords = ("title", "summary", "notes", "definition", "excerpt", "justification", "issues", "description", "discrepancies", "corrected")
 
     for sheet in wb.worksheets:
@@ -2904,47 +2736,10 @@ def sample_human_verification(excel_path: str = EXCEL_OUTPUT, seed: int = 42, pe
 
     wb = openpyxl.load_workbook(excel_path)
     try:
-        ws_base = wb["Database"]
-        if ws_base.max_row <= 1:
+        n_total, sampled = add_audit_sheet(wb, percent, seed)
+        if not n_total:
             print("[Audit] No records found in Database for audit sampling.")
             return
-
-        db_headers = [cell.value for cell in ws_base[1]]
-        id_rec_idx = db_headers.index("Record_ID") if "Record_ID" in db_headers else 1
-        id_art_idx = db_headers.index("Article_ID") if "Article_ID" in db_headers else 0
-
-        records = []
-        for r in range(2, ws_base.max_row + 1):
-            row_vals = [ws_base.cell(r, c).value for c in range(1, len(db_headers) + 1)]
-            r_id = str(row_vals[id_rec_idx] or "") if id_rec_idx < len(row_vals) else ""
-            a_id = str(row_vals[id_art_idx] or "") if id_art_idx < len(row_vals) else ""
-            if r_id and r_id != "NaN":
-                records.append({"row": r, "Article_ID": a_id, "Record_ID": r_id, "values": row_vals})
-
-        n_total = len(records)
-        if n_total == 0:
-            return
-
-        n_sample = math.ceil((percent / 100.0) * n_total)
-        sampled = random.Random(seed).sample(records, min(n_sample, n_total))
-        sampled.sort(key=lambda x: x["row"])
-
-        if "Audit" in wb.sheetnames:
-            del wb["Audit"]
-        ws_audit = wb.create_sheet("Audit")
-        audit_headers = list(db_headers) + list(HEADERS_AUDIT_SUFFIX)
-        ws_audit.append(audit_headers)
-
-        rule_label = f"Random {percent}% (Seed {seed}) - {len(sampled)} of {n_total} records"
-        for idx, rec in enumerate(sampled, 1):
-            ws_audit.append(list(rec["values"]) + [f"AUD-{idx:03d}", f"Row {rec['row']}", rule_label, "PENDING", "", "", "", ""])
-
-        dv = DataValidation(type="list", formula1='"PENDING,VERIFIED,DIVERGENT"', allow_blank=False)
-        ws_audit.add_data_validation(dv)
-        status_col = get_column_letter(audit_headers.index("Audit_Status") + 1)
-        if ws_audit.max_row >= 2:
-            dv.add(f"{status_col}2:{status_col}{ws_audit.max_row}")
-
         update_summary_sheet(wb)
         style_workbook(wb)
         safe_save_workbook(wb, Path(excel_path))
@@ -3025,8 +2820,6 @@ def render_progress_bar(done: int, total: int, width: int = 24) -> str:
 
 
 def main():
-    global PAUSE_REQUESTED
-    load_dotenv_if_present()
     signal.signal(signal.SIGINT, _handle_pause_signal)
     signal.signal(signal.SIGTERM, _handle_pause_signal)
 
@@ -3035,7 +2828,6 @@ def main():
     parser.add_argument("--base-url", type=str, default=DEFAULT_BASE_URL)
     parser.add_argument("--input-dir", type=str, default=DEFAULT_INPUT_DIR)
     parser.add_argument("--output", type=str, default=EXCEL_OUTPUT)
-    parser.add_argument("--prompt-file", type=str, default=None)
     parser.add_argument("--state-file", type=str, default=STATE_FILE)
     parser.add_argument("--failed-file", type=str, default=FAILED_FILE)
     parser.add_argument("--reset-state", action="store_true")
@@ -3071,7 +2863,7 @@ def main():
         os.remove(args.state_file)
         print(f"[Reset] Removed previous state file '{args.state_file}'.")
 
-    if args.base_url and not _validate_http_url(args.base_url):
+    if args.base_url and not validate_http_url(args.base_url):
         print("ERROR: --base-url must be a valid http:// or https:// URL.")
         sys.exit(1)
 
@@ -3097,7 +2889,6 @@ def main():
             globals()["genai"] = _genai
             globals()["types"] = _types
             globals()["APIError"] = _APIError
-            globals()["HAS_GOOGLE_GENAI"] = True
         except ImportError:
             print("ERROR: Package 'google-genai' not found. Install it with: pip install google-genai")
             sys.exit(1)
@@ -3105,7 +2896,7 @@ def main():
 
     rate_limiter = RateLimiter(rpm=args.rpm, tpm=args.tpm, daily_limit=args.daily_limit, state_file=args.state_file)
     excel_manager = ExcelManager(args.output)
-    system_prompt = load_operational_prompt(args.prompt_file)
+    system_prompt = EMBEDDED_OPERATIONAL_PROMPT
     fallback_list = [m.strip() for m in (args.fallback_models or "").split(",") if m.strip()]
 
     input_dir = Path(args.input_dir)
@@ -3355,7 +3146,6 @@ def render_extractor_script(
         "__DEFAULT_TPM__": str(tpm),
         "__DEFAULT_RPD__": str(daily_limit),
         "__EXCEL_OUTPUT_REPR__": repr(excel_output),
-        "__PROMPT_FILENAME_REPR__": repr(meta["prompt_filename"]),
         "__RECORD_PREFIX_REPR__": repr(meta["record_prefix"]),
         "__AUDIT_PERCENT__": str(meta["audit_percent"]),
         "__AUTO_CREATE_NEW_COLUMNS__": repr(meta["auto_create_new_columns"]),

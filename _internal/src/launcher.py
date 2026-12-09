@@ -6,42 +6,21 @@ Shared back end of the graphical interface (gui_app.py): workspace and project
 paths, settings and API keys, prompt discovery, usage counters and extraction
 script generation. Start ALDET with the executable from the Releases page
 (ALDET.exe on Windows, ALDET on Linux) or, from source, with ALDET.bat (Windows)
-or START_ALDET.sh / ALDET.desktop (Linux).
+or _internal/bin/START_ALDET.sh (Linux).
 """
 
 import datetime
 import json
-import math
 import os
-import random
 import re
 import subprocess
-import sys
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+import app_paths
 import projects
-
-_SECRET_PATTERNS = [
-    re.compile(r"AIza[0-9A-Za-z_\-]{20,}"),
-    re.compile(r"sk-(?:ant-|proj-|or-v1-)?[A-Za-z0-9_\-]{16,}"),
-    re.compile(r"(?:xai-|gsk_)[A-Za-z0-9_\-]{16,}"),
-    re.compile(r"(?i)(Bearer\s+)[A-Za-z0-9_\-\.=]+"),
-    re.compile(r"(?i)(x-api-key['\"]?\s*[:=]\s*['\"]?)[A-Za-z0-9_\-\.=]+"),
-    re.compile(r"(?i)([?&](?:api_)?key=)[A-Za-z0-9_\-\.]+"),
-]
-
-
-def redact_secrets(text: str) -> str:
-    """Redacts API keys, bearer tokens, and URL key parameters before display or logging."""
-    s = str(text or "")
-    for pat in _SECRET_PATTERNS:
-        if pat.groups >= 1:
-            s = pat.sub(r"\1[REDACTED]", s)
-        else:
-            s = pat.sub("[REDACTED]", s)
-    return s
+from aldet_shared import AUDIT_COLUMNS, add_audit_sheet, redact_secrets
 
 
 def _is_within_dir(target: Path, root: Path) -> bool:
@@ -53,15 +32,6 @@ def _is_within_dir(target: Path, root: Path) -> bool:
         return False
 
 
-def _validate_http_url(url: str) -> bool:
-    """Allows only http:// or https:// endpoints (prevents file:// or non-HTTP schemes)."""
-    low = (url or "").strip().lower()
-    return low.startswith("http://") or low.startswith("https://")
-
-
-import app_paths
-
-SRC_DIR = app_paths.SRC_DIR
 INTERNAL_DIR = app_paths.INTERNAL_DIR  # writable: state & logs
 BASE_DIR = app_paths.BASE_DIR          # ALDET data folder: Projects/, .env
 
@@ -69,7 +39,6 @@ BASE_DIR = app_paths.BASE_DIR          # ALDET data folder: Projects/, .env
 GLOBAL_STATE_DIR = INTERNAL_DIR / "state"
 GLOBAL_SETTINGS_FILE = GLOBAL_STATE_DIR / "extractor_settings.json"  # defaults for new projects
 DEFAULT_STATE_FILE = GLOBAL_STATE_DIR / "extraction_state.json"      # auxiliary API usage counter
-GENERATOR_SCRIPT = SRC_DIR / "generate_extractor.py"
 ENV_FILE = BASE_DIR / ".env"
 
 # Active-project folders. They are only placeholders until set_active_project() /
@@ -714,14 +683,9 @@ def run_standalone_excel_audit(excel_path: Path, percent: int = 20, seed: int = 
     rows from 'Database', and writes the full-row 'Audit' sheet (all Database columns
     + brown-headed Audit review columns with clickable PENDING/VERIFIED/DIVERGENT dropdown).
     """
-    try:
-        import openpyxl
-        from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
-        from openpyxl.utils import get_column_letter
-        from openpyxl.worksheet.datavalidation import DataValidation
-    except ImportError:
-        print("  [Error] Package 'openpyxl' is required. Install with: pip install openpyxl")
-        return False
+    import openpyxl
+    from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
+    from openpyxl.utils import get_column_letter
 
     if not excel_path.exists():
         print(f"  [Error] File '{excel_path}' not found.")
@@ -734,52 +698,12 @@ def run_standalone_excel_audit(excel_path: Path, percent: int = 20, seed: int = 
 
     for ws_any in wb.worksheets:
         ws_any.freeze_panes = None  # older workbooks may still have frozen panes
-    ws_base = wb["Database"]
-    if ws_base.max_row <= 1:
+    n_total, sampled = add_audit_sheet(wb, percent, seed)
+    if not n_total:
         print("  [Notice] 'Database' sheet has no extracted rows yet.")
         return False
-
-    db_headers = [c.value for c in ws_base[1]]
-    id_rec_idx = db_headers.index("Record_ID") if "Record_ID" in db_headers else 1
-    id_art_idx = db_headers.index("Article_ID") if "Article_ID" in db_headers else 0
-
-    records = []
-    for r in range(2, ws_base.max_row + 1):
-        row_vals = [ws_base.cell(r, c).value for c in range(1, len(db_headers) + 1)]
-        r_id = str(row_vals[id_rec_idx] or "") if id_rec_idx < len(row_vals) else ""
-        a_id = str(row_vals[id_art_idx] or "") if id_art_idx < len(row_vals) else ""
-        if any(v is not None and str(v).strip() not in ("", "NaN") for v in row_vals):
-            records.append({"row": r, "Article_ID": a_id, "Record_ID": r_id, "values": row_vals})
-
-    n_total = len(records)
-    if n_total == 0:
-        print("  [Notice] No valid records found in 'Database'.")
-        return False
-
-    n_sample = math.ceil((percent / 100.0) * n_total)
-    sampled = random.Random(seed).sample(records, min(n_sample, n_total))
-    sampled.sort(key=lambda x: x["row"])
-
-    audit_suffix = [
-        "Audit_ID", "Database_Row", "Sampling_Rule",
-        "Audit_Status", "Reviewer_Name", "Audit_Date",
-        "Discrepancies_Found", "Corrected_Values_or_Notes",
-    ]
-    if "Audit" in wb.sheetnames:
-        del wb["Audit"]
-    ws_audit = wb.create_sheet("Audit")
-    audit_headers = list(db_headers) + audit_suffix
-    ws_audit.append(audit_headers)
-
-    rule_label = f"Random {percent}% (Seed {seed}) - {len(sampled)} of {n_total} records"
-    for idx, rec in enumerate(sampled, 1):
-        ws_audit.append(list(rec["values"]) + [f"AUD-{idx:03d}", f"Row {rec['row']}", rule_label, "PENDING", "", "", "", ""])
-
-    dv = DataValidation(type="list", formula1='"PENDING,VERIFIED,DIVERGENT"', allow_blank=False)
-    ws_audit.add_data_validation(dv)
-    status_col = get_column_letter(audit_headers.index("Audit_Status") + 1)
-    if ws_audit.max_row >= 2:
-        dv.add(f"{status_col}2:{status_col}{ws_audit.max_row}")
+    ws_audit = wb["Audit"]
+    suffix_set = set(AUDIT_COLUMNS)
 
     # Style the new Audit sheet cleanly (Navy for copied Database columns, Brown for Audit columns)
     ws_audit.sheet_properties.tabColor = "833C0C"
@@ -800,7 +724,6 @@ def run_standalone_excel_audit(excel_path: Path, percent: int = 20, seed: int = 
     amber_fill = PatternFill(start_color="FFF2CC", end_color="FFF2CC", fill_type="solid")
     zebra_fill = PatternFill(start_color="F5F8FC", end_color="F5F8FC", fill_type="solid")
     white_fill = PatternFill(start_color="FFFFFF", end_color="FFFFFF", fill_type="solid")
-    suffix_set = set(audit_suffix)
 
     for cell in ws_audit[1]:
         cell.font = hdr_font

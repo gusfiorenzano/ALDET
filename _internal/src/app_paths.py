@@ -1,7 +1,7 @@
 """
 ALDET folder layout, for both ways of running it.
 
-From source (git clone, ALDET.bat / START_ALDET.sh):
+From source (git clone, ALDET.bat / _internal/bin/START_ALDET.sh):
     everything lives in the repository folder, as before.
 
 Packaged single-file executable (ALDET.exe on Windows, ALDET on Linux, built by

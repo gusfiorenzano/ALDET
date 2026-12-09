@@ -61,7 +61,7 @@ git clone https://github.com/gusfiorenzano/ALDET.git
 ```
 
 - **Windows:** double-click `ALDET.bat`. On first run it creates a private Python environment (`.venv_win`) and installs `_internal/requirements.txt` (needs Python 3.10+).
-- **Linux:** double-click `ALDET.desktop` (right-click → **"Allow Launching"** the first time) or run `_internal/bin/START_ALDET.sh`. On first run a setup window creates `.venv` and installs the components (needs Python 3.10+ and `python3-venv`).
+- **Linux:** run `_internal/bin/START_ALDET.sh` from a terminal. On first run it creates a private Python environment (`.venv`) and installs `_internal/requirements.txt` (needs Python 3.10+ and `python3-venv`; set `ALDET_PYTHON` to choose another Python).
 
 From source, your data stays inside the repository folder (`Projects/`, `.env`), which Git ignores.
 
@@ -144,10 +144,10 @@ This is the `Documents/ALDET/` folder when you use the program from the Releases
 | Item | Purpose |
 | :--- | :--- |
 | **`_internal/src/`** | Application source code (`aldet_app.py` is the executable's entry point, `gui_app.py` the interface). |
-| **`_internal/bin/`** | Source launchers (`START_ALDET.bat` / `.sh`), the PyInstaller recipe (`aldet.spec`) and `build_release.py`. |
+| **`_internal/bin/`** | Linux source launcher (`START_ALDET.sh`), the PyInstaller recipe (`aldet.spec`) and `build_release.py`. |
 | **`_internal/assets/`**, **`_internal/templates/`** | Icons and the starter prompt guide (bundled into the executable). |
 | **`_internal/requirements.txt`** / **`requirements-build.txt`** | Runtime packages / packages to build the executable. |
-| **`ALDET.bat`**, **`ALDET.desktop`** | Start ALDET from source (Windows / Linux). |
+| **`ALDET.bat`** | Start ALDET from source on Windows (Linux: `_internal/bin/START_ALDET.sh`). |
 
 ---
 

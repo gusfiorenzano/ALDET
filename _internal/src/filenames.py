@@ -19,6 +19,7 @@ import unicodedata
 from pathlib import Path
 from typing import Dict, List, Tuple
 
+from aldet_shared import SUPPLEMENT_MARKER, is_supplement_name  # noqa: F401 - used by gui_app too
 from projects import _WINDOWS_RESERVED, _write_json
 
 MAX_STEM_CHARS = 150
@@ -136,35 +137,12 @@ def apply_renames(project_dir: Path, pairs: List[Tuple[str, str]]) -> Dict[str, 
 # ==============================================================================
 # SUPPLEMENTARY FILES: NAME MARKER
 # ==============================================================================
-# A file in Articles/ is treated as supplementary material when its name contains one of
-# these markers (same rule as the generated extraction script). The explicit, recommended
-# marker is "<article name>_supplement" (then _supplement_2, _supplement_3 ...): the
-# script links such a file to the article with exactly that name.
-
-SUPPLEMENT_MARKER = "_supplement"
-SUPPLEMENTARY_PATTERNS = [
-    # A supplement word as a marker: at the start or the end of the name (optionally numbered),
-    # "supplementary" anywhere, or "supplement" followed by figures/tables/data/material...
-    # A title such as "Dietary_supplement_use" or "Water_supply" is NOT a supplement.
-    r'^(?:supplement|suppl|supp|si|esm)(?:[_\-. ]|\d|$)',
-    r'(?:^|[_\-. ])(?:supplementary|supplement|suppl|supp|si|esm)(?:[_\-. ]*\d+)?\.[a-z0-9]{1,5}$',
-    r'(?:^|[_\-. ])(?:supplementary|supplementar[a-z]*|suplementar[a-z]*)(?:[_\-. ]|$)',  # en/pt/es adjective forms
-    r'(?:^|[_\-. ])(?:supplement|suppl|supp)[_\-. ]*(?:figures?|tables?|data|materials?|info|information|files?|s?\d+)(?:[_\-. ]|$)',
-    r'supporting[_\-. ]*info',
-    r'(?:^|[_\-. ])mmc\d+\.',   # Elsevier: 1-s2.0-...-mmc1.pdf
-    r'moesm\d',                  # Springer: ..._MOESM1_ESM.pdf
-]
 # Marker at the end of a name stem, e.g. "Smith2020_supplement_2", "paper_SI", "x_ESM_1".
 _MARKER_SUFFIX = re.compile(
     r"[_\-. ]+(?:supplementary|supplement|suppl|supp|si|esm)"
     r"(?:[_\-. ]*(?:materials?|data|info|information|file))?(?:[_\-. ]*\d+)?$",
     re.IGNORECASE,
 )
-
-
-def is_supplement_name(name: str) -> bool:
-    low = name.lower()
-    return any(re.search(p, low) for p in SUPPLEMENTARY_PATTERNS)
 
 
 def strip_supplement_marker(stem: str) -> str:
