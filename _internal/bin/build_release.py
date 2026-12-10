@@ -114,7 +114,12 @@ def main() -> None:
         raise SystemExit(f"[Error] PyInstaller did not produce {built}")
 
     print(f"[Self-test] {built} --aldet-self-test")
-    test = subprocess.run([str(built), "--aldet-self-test"], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=600)
+    # No loading screen: the self-test must not pop up on the desktop of whoever is building.
+    test_env = {**os.environ, "PYINSTALLER_SUPPRESS_SPLASH_SCREEN": "1"}
+    test = subprocess.run(
+        [str(built), "--aldet-self-test"], capture_output=True, text=True, encoding="utf-8",
+        errors="replace", timeout=600, env=test_env,
+    )
     print(test.stdout + test.stderr)
     if test.returncode != 0:
         raise SystemExit(f"[Error] Self-test failed (exit code {test.returncode}).")
