@@ -233,6 +233,47 @@ def parse_prompt_metadata(
     }
 
 
+ARTICLE_LEVEL_COLUMN_KEYS = {
+    "article_title", "authors", "year", "doi", "article_summary", "journal", "publication_year",
+}
+
+UNIT_IN_NAME_RE = re.compile(r"\(([^()]*)\)\s*$")
+
+
+def build_local_dictionary(meta: Dict[str, Any]) -> List[Dict[str, str]]:
+    """Dictionary rows built from the protocol itself, so the AI never has to write them.
+
+    The Dictionary only documents the columns defined in the prompt, which are the same
+    for every article. Asking the AI to rewrite it in every call spent thousands of output
+    tokens per request and left less room for the actual records.
+    """
+    rows: List[Dict[str, str]] = []
+    for col in meta["columns"]:
+        desc = (meta["col_descriptions"].get(col) or "").strip() or "NaN"
+        jtype = infer_column_json_type(col, desc)
+        if jtype.startswith("number"):
+            data_type = "Numeric"
+        elif jtype.startswith("Yes"):
+            data_type = "Categorical (Yes/No)"
+        else:
+            data_type = "Text"
+        m_unit = UNIT_IN_NAME_RE.search(col)
+        low = col.lower()
+        if low.endswith("_id") or low in ("doi", "record_id", "article_id"):
+            role = "identifier"
+        else:
+            role = "NaN"
+        rows.append({
+            "Column_Name": col,
+            "Definition": desc,
+            "Data_Type": data_type,
+            "Unit": m_unit.group(1).strip() if m_unit else "NaN",
+            "Provisional_Role": role,
+            "Notes": "Generated from the extraction protocol",
+        })
+    return rows
+
+
 def build_json_schema_instruction(meta: Dict[str, Any]) -> str:
     """Builds the English JSON_SCHEMA_INSTRUCTION tailored to the parsed columns."""
     rec_prefix = meta["record_prefix"]
@@ -269,11 +310,14 @@ def build_json_schema_instruction(meta: Dict[str, Any]) -> str:
 
     db_block = ",\n".join(db_fields_lines)
 
+    article_cols = ", ".join(c for c in meta["columns"] if c.lower() in ARTICLE_LEVEL_COLUMN_KEYS) or "the bibliographic columns"
+
     return f"""
 MANDATORY OUTPUT FORMAT: VALID JSON ONLY.
 Do not include any introductory text or Markdown fences outside the pure JSON object.
-The response must be a single JSON object with the four exact keys corresponding to the 4 core extraction sheets
-("Screening", "Database", "Dictionary", "Evidence"), containing records for ALL article packages sent in this request:
+The response must be a single JSON object with exactly three keys, in this order: "Screening", "Database", "Evidence",
+containing records for ALL article packages sent in this request. Do NOT return a "Dictionary": the application builds it
+from the protocol.
 
 {{
   "Screening": [
@@ -293,29 +337,14 @@ The response must be a single JSON object with the four exact keys corresponding
       "Processing_Status": "COMPLETE | PARTIAL | FAILED",
       "Records_Identified": 0,
       "Records_Extracted": 0,
+      "Records_List": ["short unique label of EVERY record identified in this article, in order (main article entry only)"],
       "Pending_Issues": "string"
     }}
   ],
   "Database": [
     {{
+      "Record_Label": "string (the exact label of this record in Screening.Records_List)",
 {db_block}
-    }}
-  ],
-  "Dictionary": [
-    {{
-      "Column_Name": "string",
-      "Definition": "string",
-      "Data_Type": "string",
-      "Unit": "string",
-      "Basis_Denominator": "string",
-      "Entity_or_Phase": "string",
-      "Method": "string",
-      "Time_Condition": "string",
-      "Original_Nomenclatures": "string",
-      "Provisional_Role": "identifier | descriptive | candidate predictor | candidate outcome | measurement context",
-      "Allowed_Values": "string",
-      "Conversion_Rule": "string",
-      "Notes": "string"
     }}
   ],
   "Evidence": [
@@ -345,6 +374,15 @@ The response must be a single JSON object with the four exact keys corresponding
   ]
 }}
 Essential rule: For missing numeric values or unavailable data, strictly use the string "NaN" (never use null, empty string "", or 0 for unreported data).
+
+OUTPUT SIZE RULES (they override any other instruction about how the JSON is written; they never reduce WHICH records are extracted):
+1. ENUMERATE FIRST: in the main-article Screening entry, list EVERY record you identified in "Records_List" (one short unique label each,
+   e.g. original sample code + the condition that distinguishes it) and set "Records_Identified" to its length. Write Screening before Database.
+2. COMPACT RECORDS: inside each Database record, OMIT every column whose value would be "NaN". The application fills omitted columns with "NaN".
+3. ARTICLE-LEVEL COLUMNS ONCE: write {article_cols} only in the FIRST Database record of each article.
+   The application copies them to the other records of that article.
+4. NEVER merge, summarize or drop records to save space, and never pick a single "representative" record. If the response may not
+   fit all records, write the records in the order of Records_List and stop cleanly: the application will request the remaining ones.
 """
 
 
@@ -422,11 +460,20 @@ PROVIDER_DEFAULT_URLS = {
 
 SUPPORTED_PROVIDERS = list(PROVIDER_ENV_KEYS.keys())
 
-DEFAULT_BATCH_SIZE = 2
+# One article per request: two articles in one call had to share a single output budget,
+# which silently cut records from articles with many formulations/conditions.
+DEFAULT_BATCH_SIZE = 1
 MAX_BATCH_SIZE_MB = 3.5
 MAX_BATCH_EST_TOKENS = 34000
 MAX_FILES_PER_BATCH = 2
-MAX_OUTPUT_TOKENS = 32768
+# Gemini 2.5+/3.x accept up to 65,536 output tokens (thinking tokens count against it).
+# If a model rejects this value, ALDET falls back to FALLBACK_OUTPUT_TOKENS automatically.
+MAX_OUTPUT_TOKENS = 65536
+FALLBACK_OUTPUT_TOKENS = 32768
+# Completeness: when an article has more records identified than returned (output limit hit),
+# ALDET asks only for the missing records, RECORDS_PER_CONTINUATION at a time.
+RECORDS_PER_CONTINUATION = 8
+MAX_CONTINUATION_CALLS = 15
 HTTP_TIMEOUT_MS = 300000
 
 DEFAULT_INPUT_DIR = "Articles"
@@ -691,6 +738,10 @@ COLUMN_SYNONYM_MAP: Dict[str, str] = {}
 CUSTOM_VALIDATION_RULES = __CUSTOM_VALIDATION_RULES_REPR__
 EMBEDDED_OPERATIONAL_PROMPT = __EMBEDDED_PROMPT_REPR__
 JSON_SCHEMA_INSTRUCTION = __JSON_SCHEMA_REPR__
+LOCAL_DICTIONARY_ROWS: List[Dict[str, str]] = __LOCAL_DICTIONARY_REPR__
+ARTICLE_LEVEL_COLUMN_KEYS = {
+    "article_title", "authors", "year", "doi", "article_summary", "journal", "publication_year",
+}
 
 
 def estimate_file_tokens(file_path: Path) -> int:
@@ -988,6 +1039,67 @@ def extract_json_from_response(text: str) -> Dict[str, Any]:
         raise e
 
 
+def _strip_json_wrappers(text: str) -> str:
+    text = re.sub(r"<think>.*?</think>", "", text or "", flags=re.DOTALL | re.IGNORECASE).strip()
+    if text.startswith("```json"):
+        text = text[7:]
+    elif text.startswith("```"):
+        text = text[3:]
+    if text.endswith("```"):
+        text = text[:-3]
+    return text.strip()
+
+
+def salvage_truncated_json(text: str) -> Dict[str, Any]:
+    """Recovers every COMPLETE item of each top-level list from a JSON response cut off by the output limit.
+
+    A response that hits the output-token limit ends mid-record, so json.loads fails on all of it.
+    Instead of discarding (and paying again for) everything, keep the records that were fully written.
+    """
+    text = _strip_json_wrappers(text)
+    decoder = json.JSONDecoder()
+    out: Dict[str, Any] = {}
+    for key in ("Screening", "Database", "Evidence", "Dictionary"):
+        m = re.search(r'"' + key + r'"\s*:\s*\[', text)
+        if not m:
+            continue
+        pos = m.end()
+        items: List[Any] = []
+        while True:
+            while pos < len(text) and text[pos] in " \t\r\n,":
+                pos += 1
+            if pos >= len(text) or text[pos] == "]":
+                break
+            try:
+                obj, pos = decoder.raw_decode(text, pos)
+            except json.JSONDecodeError:
+                break
+            items.append(obj)
+        out[key] = items
+    return out
+
+
+def parse_model_output(text: str, truncated: bool) -> Optional[Dict[str, Any]]:
+    """Parses the model's JSON; on a truncated/broken response keeps the complete records and flags it."""
+    if not truncated:
+        try:
+            parsed = extract_json_from_response(text)
+            if isinstance(parsed, dict):
+                return parsed
+        except (json.JSONDecodeError, ValueError):
+            pass
+    salvaged = salvage_truncated_json(text)
+    if not salvaged.get("Screening") and not salvaged.get("Database"):
+        return None
+    salvaged["_truncated"] = True
+    n_db = len(salvaged.get("Database", []))
+    _log_warn(
+        "Response cut by the output-token limit" if truncated else "Malformed JSON response",
+        f"Kept {n_db} complete record(s); ALDET will request the missing records separately.",
+    )
+    return salvaged
+
+
 def sanitize_filename_for_upload(name: str) -> str:
     s = name.replace('\r', ' ').replace('\n', ' ')
     s = unicodedata.normalize('NFKD', s).encode('ascii', 'ignore').decode('ascii')
@@ -1086,6 +1198,9 @@ def split_batch_extraction_by_paper(batch_data: Dict[str, Any], batch: List[Tupl
                 matched = art_id_to_paper[art_id]
             if matched and matched in per_paper:
                 per_paper[matched][section].append(item)
+    if batch_data.get("_truncated"):
+        for pdata in per_paper.values():
+            pdata["_truncated"] = True
     return per_paper
 
 
@@ -1923,7 +2038,7 @@ def retry_after_api_error(err: Any, attempt: int, max_retries: int, err_text: st
     return False
 
 
-def process_batch_with_gemini(client: Any, model: str, batch: List[Tuple[Path, List[Path]]], system_prompt: str, rate_limiter: RateLimiter, max_retries: int = 4) -> Optional[Dict[str, Any]]:
+def process_batch_with_gemini(client: Any, model: str, batch: List[Tuple[Path, List[Path]]], system_prompt: str, rate_limiter: RateLimiter, max_retries: int = 4, extra_instruction: str = "") -> Optional[Dict[str, Any]]:
     global LAST_API_ERROR
     uploaded_files = []
     content_parts: List[Any] = []
@@ -1959,8 +2074,9 @@ def process_batch_with_gemini(client: Any, model: str, batch: List[Tuple[Path, L
                     cat, detail = describe_api_error(e)
                     _log_warn(f"Skipped supplement '{clean_supp}' ({cat})", f"{detail} Continuing with main article...")
 
-        batch_instruction = build_batch_instruction(batch, system_prompt, include_system_prompt=False)
+        batch_instruction = build_batch_instruction(batch, system_prompt, include_system_prompt=False) + extra_instruction
         call_contents = content_parts + [batch_instruction]
+        out_tokens = MAX_OUTPUT_TOKENS
         est_tokens = estimate_batch_tokens(batch, system_prompt + "\n" + batch_instruction)
         cache_name = _get_gemini_prompt_cache_name(client, model, system_prompt)
 
@@ -1979,11 +2095,12 @@ def process_batch_with_gemini(client: Any, model: str, batch: List[Tuple[Path, L
                 chars_received = 0
                 last_print = start_gen_t
                 last_usage = None
+                finish_reason = ""
 
                 gen_cfg_kwargs: Dict[str, Any] = {
                     "response_mime_type": "application/json",
                     "temperature": 0.0,
-                    "max_output_tokens": MAX_OUTPUT_TOKENS,
+                    "max_output_tokens": out_tokens,
                 }
                 if cache_name:
                     gen_cfg_kwargs["cached_content"] = cache_name
@@ -2003,6 +2120,10 @@ def process_batch_with_gemini(client: Any, model: str, batch: List[Tuple[Path, L
                     u = getattr(chunk, "usage_metadata", None)
                     if u:
                         last_usage = u
+                    for cand in (getattr(chunk, "candidates", None) or []):
+                        fr = getattr(cand, "finish_reason", None)
+                        if fr:
+                            finish_reason = str(getattr(fr, "name", fr))
                     now_t = time.monotonic()
                     if now_t - last_print >= 4.0:
                         print(f"      {_dim(f'↳ Streaming extracted data: {chars_received / 1024.0:.1f} KB ({now_t - start_gen_t:.0f}s elapsed)...')}", flush=True)
@@ -2014,8 +2135,13 @@ def process_batch_with_gemini(client: Any, model: str, batch: List[Tuple[Path, L
                     actual_total = getattr(last_usage, "total_token_count", 0) or 0
                     if actual_total > 0:
                         rate_limiter.update_actual_tokens(actual_total, est_tokens)
-                parsed = extract_json_from_response("".join(chunks_text))
-                _log_ok(f"AI response received ({chars_received / 1024.0:.1f} KB in {elapsed_gen:.1f}s)")
+                truncated = "MAX_TOKENS" in finish_reason.upper()
+                parsed = parse_model_output("".join(chunks_text), truncated)
+                if parsed is None:
+                    raise ValueError(f"Unterminated/invalid JSON response (finish_reason={finish_reason or 'unknown'})")
+                thoughts = getattr(last_usage, "thoughts_token_count", 0) if last_usage else 0
+                think_note = f" · thinking: {thoughts:,} tok" if thoughts else ""
+                _log_ok(f"AI response received ({chars_received / 1024.0:.1f} KB in {elapsed_gen:.1f}s{think_note})")
                 return parsed
             except APIError as e:
                 rate_limiter.record_request_duration(time.monotonic() - start_gen_t)
@@ -2028,6 +2154,10 @@ def process_batch_with_gemini(client: Any, model: str, batch: List[Tuple[Path, L
                         (model, hashlib.sha256(system_prompt.encode("utf-8", errors="ignore")).hexdigest()[:16]),
                         None,
                     )
+                    continue
+                if out_tokens > FALLBACK_OUTPUT_TOKENS and any(k in err_msg.lower() for k in ("max_output_tokens", "maxoutputtokens", "max output tokens")):
+                    out_tokens = FALLBACK_OUTPUT_TOKENS
+                    _log_warn(f"'{model}' rejected {MAX_OUTPUT_TOKENS:,} output tokens", f"Retrying with {out_tokens:,}.")
                     continue
                 if any(k in err_msg for k in ["Generate Content API requests per day", "PerDay", "requests_per_day"]):
                     EXHAUSTED_MODELS.add(model)
@@ -2078,9 +2208,9 @@ def iter_document_parts(batch: List[Tuple[Path, List[Path]]], text_only: bool = 
                     yield ("image", figure_label(fpath, img), img["mime"], base64.b64encode(img["data"]).decode("ascii"))
 
 
-def process_batch_with_claude(api_key: str, model: str, batch: List[Tuple[Path, List[Path]]], system_prompt: str, rate_limiter: RateLimiter, timeout_sec: int = 300, max_retries: int = 4) -> Optional[Dict[str, Any]]:
+def process_batch_with_claude(api_key: str, model: str, batch: List[Tuple[Path, List[Path]]], system_prompt: str, rate_limiter: RateLimiter, timeout_sec: int = 300, max_retries: int = 4, extra_instruction: str = "") -> Optional[Dict[str, Any]]:
     _log_step("Step 1/3 · Preparing", f"Encoding {len(batch)} article package(s) for Claude...")
-    batch_instruction = build_batch_instruction(batch, system_prompt, include_system_prompt=False)
+    batch_instruction = build_batch_instruction(batch, system_prompt, include_system_prompt=False) + extra_instruction
     content_blocks: List[Dict[str, Any]] = []
     for part in iter_document_parts(batch):
         if part[0] == "text":
@@ -2141,7 +2271,9 @@ def process_batch_with_claude(api_key: str, model: str, batch: List[Tuple[Path, 
             if actual_tok > 0:
                 rate_limiter.update_actual_tokens(actual_tok, est_tokens)
             text_out = "".join(b.get("text", "") for b in body.get("content", []) if b.get("type") == "text")
-            parsed = extract_json_from_response(text_out)
+            parsed = parse_model_output(text_out, body.get("stop_reason") == "max_tokens")
+            if parsed is None:
+                raise ValueError(f"Unterminated/invalid JSON response (stop_reason={body.get('stop_reason')})")
             cache_note = f" · cache hit: {cache_read:,} tok" if cache_read > 0 else ""
             _log_ok(f"AI response received ({len(text_out) / 1024.0:.1f} KB in {time.monotonic() - start_gen_t:.1f}s{cache_note})")
             return parsed
@@ -2152,10 +2284,10 @@ def process_batch_with_claude(api_key: str, model: str, batch: List[Tuple[Path, 
     return None
 
 
-def process_batch_with_openai(api_key: str, model: str, batch: List[Tuple[Path, List[Path]]], system_prompt: str, rate_limiter: RateLimiter, base_url: str = "https://api.openai.com/v1", timeout_sec: int = 300, max_retries: int = 4, prefer_text_pdf: bool = False) -> Optional[Dict[str, Any]]:
+def process_batch_with_openai(api_key: str, model: str, batch: List[Tuple[Path, List[Path]]], system_prompt: str, rate_limiter: RateLimiter, base_url: str = "https://api.openai.com/v1", timeout_sec: int = 300, max_retries: int = 4, prefer_text_pdf: bool = False, extra_instruction: str = "") -> Optional[Dict[str, Any]]:
     global LAST_API_ERROR
     _log_step("Step 1/3 · Preparing", f"Preparing {len(batch)} article package(s)...")
-    full_instruction = build_batch_instruction(batch, system_prompt)
+    full_instruction = build_batch_instruction(batch, system_prompt) + extra_instruction
 
     def _build_blocks(use_text_pdf: bool) -> List[Dict[str, Any]]:
         blocks: List[Dict[str, Any]] = []
@@ -2221,7 +2353,9 @@ def process_batch_with_openai(api_key: str, model: str, batch: List[Tuple[Path, 
             if actual_tok > 0:
                 rate_limiter.update_actual_tokens(actual_tok, est_tokens)
             raw_txt = body["choices"][0]["message"]["content"]
-            parsed = extract_json_from_response(raw_txt)
+            parsed = parse_model_output(raw_txt, body["choices"][0].get("finish_reason") == "length")
+            if parsed is None:
+                raise ValueError(f"Unterminated/invalid JSON response (finish_reason={body['choices'][0].get('finish_reason')})")
             _log_ok(f"AI response received ({len(raw_txt) / 1024.0:.1f} KB in {time.monotonic() - start_gen_t:.1f}s)")
             return parsed
         except Exception as e:
@@ -2231,7 +2365,7 @@ def process_batch_with_openai(api_key: str, model: str, batch: List[Tuple[Path, 
     return None
 
 
-def process_batch(provider: str, api_key: str, gemini_client: Any, model: str, batch: List[Tuple[Path, List[Path]]], system_prompt: str, rate_limiter: RateLimiter, base_url: str = "", timeout_sec: int = 300, fallback_models: Optional[List[str]] = None) -> Optional[Dict[str, Any]]:
+def process_batch(provider: str, api_key: str, gemini_client: Any, model: str, batch: List[Tuple[Path, List[Path]]], system_prompt: str, rate_limiter: RateLimiter, base_url: str = "", timeout_sec: int = 300, fallback_models: Optional[List[str]] = None, extra_instruction: str = "") -> Optional[Dict[str, Any]]:
     global LAST_USED_MODEL
     models_to_try = [model] + [m for m in (fallback_models or []) if m and m != model]
     active_models = [m for m in models_to_try if m not in EXHAUSTED_MODELS]
@@ -2245,12 +2379,12 @@ def process_batch(provider: str, api_key: str, gemini_client: Any, model: str, b
         if idx > 0 or current_model != model:
             _log_warn(f"Using Backup Model '{current_model}'", "Rolling over to a backup model with separate quota/capacity.")
         if provider == "gemini":
-            result = process_batch_with_gemini(gemini_client, current_model, batch, system_prompt, rate_limiter)
+            result = process_batch_with_gemini(gemini_client, current_model, batch, system_prompt, rate_limiter, extra_instruction=extra_instruction)
         elif provider == "claude":
-            result = process_batch_with_claude(api_key, current_model, batch, system_prompt, rate_limiter, timeout_sec=timeout_sec)
+            result = process_batch_with_claude(api_key, current_model, batch, system_prompt, rate_limiter, timeout_sec=timeout_sec, extra_instruction=extra_instruction)
         else:
             url = base_url or PROVIDER_DEFAULT_URLS.get(provider, "https://api.openai.com/v1")
-            result = process_batch_with_openai(api_key, current_model, batch, system_prompt, rate_limiter, base_url=url, timeout_sec=timeout_sec, prefer_text_pdf=(provider in ("deepseek", "custom")))
+            result = process_batch_with_openai(api_key, current_model, batch, system_prompt, rate_limiter, base_url=url, timeout_sec=timeout_sec, prefer_text_pdf=(provider in ("deepseek", "custom")), extra_instruction=extra_instruction)
         if result is not None:
             LAST_USED_MODEL = f"{provider} / {current_model}"
             return result
@@ -2503,6 +2637,28 @@ def style_workbook(wb: openpyxl.Workbook) -> None:
             sheet.column_dimensions[get_column_letter(col_idx)].width = width
 
 
+def ensure_local_dictionary(wb: openpyxl.Workbook, database_headers: List[Any]) -> None:
+    """Fills the Dictionary from the protocol (no AI tokens) and documents any column the AI auto-created."""
+    if "Dictionary" not in wb.sheetnames:
+        wb.create_sheet("Dictionary").append(HEADERS_DICTIONARY)
+    ws_dict = wb["Dictionary"]
+    headers_dict = [c.value for c in ws_dict[1]]
+    existing = {ws_dict.cell(r, 1).value for r in range(2, ws_dict.max_row + 1)}
+    local = {row["Column_Name"]: row for row in LOCAL_DICTIONARY_ROWS}
+    for col in database_headers:
+        if not col or col in existing:
+            continue
+        if col in local:
+            item = local[col]
+        elif col == "Extraction_Model":
+            item = {"Column_Name": col, "Definition": "Provider / model that produced this record.", "Data_Type": "Text", "Notes": "Added by ALDET"}
+        else:
+            item = {"Column_Name": col, "Definition": "Column created by the AI during extraction (not defined in the protocol); review before analysis.",
+                    "Data_Type": "Text", "Notes": "Auto-created column"}
+        ws_dict.append([sanitize_spreadsheet_cell(item.get(h, "NaN")) if not is_missing_val(item.get(h)) else "NaN" for h in headers_dict])
+        existing.add(col)
+
+
 class ExcelManager:
     def __init__(self, excel_path: str = EXCEL_OUTPUT):
         self.excel_path = Path(excel_path)
@@ -2519,6 +2675,7 @@ class ExcelManager:
                 base_hdrs.append("Extraction_Model")
             ws_base.append(base_hdrs)
             wb.create_sheet("Dictionary").append(HEADERS_DICTIONARY)
+            ensure_local_dictionary(wb, base_hdrs)
             wb.create_sheet("Screening").append(HEADERS_SCREENING)
             wb.create_sheet("Evidence").append(HEADERS_EVIDENCE)
             update_summary_sheet(wb)
@@ -2597,6 +2754,18 @@ class ExcelManager:
             elif scr_cat.lower() in ("out of scope", "review", "duplicate"):
                 raw_records = []
 
+            raw_records = [r for r in raw_records if isinstance(r, dict)]
+            article_cols = [c for c in CANONICAL_HEADERS_DATABASE if c.lower() in ARTICLE_LEVEL_COLUMN_KEYS]
+            if raw_records:
+                first_vals = {c: raw_records[0].get(c) for c in article_cols if not is_missing_val(raw_records[0].get(c))}
+                for raw_r in raw_records:
+                    for c, v in first_vals.items():
+                        if is_missing_val(raw_r.get(c)):
+                            raw_r[c] = v
+            for raw_r in raw_records:
+                if "Record_Label" not in CANONICAL_HEADERS_DATABASE:
+                    raw_r.pop("Record_Label", None)
+
             records, id_rec_map = [], {}
             for idx, raw_r in enumerate(raw_records, 1):
                 old_r_id = str(raw_r.get("Record_ID", "")).strip()
@@ -2604,6 +2773,17 @@ class ExcelManager:
                 if old_r_id:
                     id_rec_map[old_r_id] = san["Record_ID"]
                 records.append(san)
+
+            identified = max(_to_int(extraction_result.get("_identified")), _to_int(main_scr.get("Records_Identified")))
+            records_identified = max(identified, len(records))
+            excluded = duplicate_of_id or scr_cat.lower() in ("out of scope", "review", "duplicate")
+            is_partial = not excluded and (len(records) < identified or (bool(extraction_result.get("_truncated")) and identified == 0))
+            processing_status = "PARTIAL" if is_partial else "COMPLETE"
+            pending_issues = main_scr.get("Pending_Issues") or "None"
+            if is_partial:
+                note = (f"Only {len(records)} of {identified} identified records were extracted (AI output limit)"
+                        if identified else "AI response was cut by the output limit; records may be missing")
+                pending_issues = note if str(pending_issues).strip() in ("", "None", "NaN") else f"{pending_issues}; {note}"
 
             ws_scr = wb["Screening"]
             headers_scr = [c.value for c in ws_scr[1]]
@@ -2625,11 +2805,11 @@ class ExcelManager:
                 "Screening_Category": scr_cat,
                 "Justification": f"Duplicate of {duplicate_of_id}" if duplicate_of_id else (main_scr.get("Justification") or "Primary study within scope"),
                 "Canonical_ID": duplicate_of_id or canonical_article_id,
-                "Processing_Status": "COMPLETE",
-                "Records_Identified": main_scr.get("Records_Identified") or len(records),
+                "Processing_Status": processing_status,
+                "Records_Identified": records_identified,
                 "Records_Extracted": len(records),
                 "Extraction_Model": model_label,
-                "Pending_Issues": main_scr.get("Pending_Issues") or "None",
+                "Pending_Issues": pending_issues,
             })
             ws_scr.append([sanitize_spreadsheet_cell(main_scr.get(h, "NaN")) if not is_missing_val(main_scr.get(h)) else "NaN" for h in headers_scr])
 
@@ -2647,8 +2827,8 @@ class ExcelManager:
                     "Screening_Category": scr_cat,
                     "Justification": f"Linked supplement analyzed jointly with {canonical_article_id}",
                     "Canonical_ID": duplicate_of_id or canonical_article_id,
-                    "Processing_Status": "COMPLETE",
-                    "Records_Identified": len(records),
+                    "Processing_Status": processing_status,
+                    "Records_Identified": records_identified,
                     "Records_Extracted": len(records),
                     "Extraction_Model": model_label,
                     "Pending_Issues": "None",
@@ -2692,17 +2872,7 @@ class ExcelManager:
                             row_data.append(sanitize_spreadsheet_cell(str(val)))
                     ws_base.append(row_data)
 
-            ws_dict = wb["Dictionary"]
-            headers_dict = [c.value for c in ws_dict[1]]
-            dict_entries = extraction_result.get("Dictionary", [])
-            if isinstance(dict_entries, list):
-                existing_cols = {ws_dict.cell(r, 1).value for r in range(2, ws_dict.max_row + 1)}
-                for item in dict_entries:
-                    cn = COLUMN_SYNONYM_MAP.get(str(item.get("Column_Name", "")).strip(), str(item.get("Column_Name", "")).strip())
-                    if cn and cn != "NaN" and cn not in existing_cols:
-                        item["Column_Name"] = cn
-                        ws_dict.append([sanitize_spreadsheet_cell(item.get(h, "NaN")) if not is_missing_val(item.get(h)) else "NaN" for h in headers_dict])
-                        existing_cols.add(cn)
+            ensure_local_dictionary(wb, [c.value for c in wb["Database"][1]])
 
             ws_evid = wb["Evidence"]
             headers_evid = [c.value for c in ws_evid[1]]
@@ -2817,6 +2987,109 @@ def render_progress_bar(done: int, total: int, width: int = 24) -> str:
     filled = int(round(ratio * width))
     bar = _brand("━" * filled) + _dim("─" * (width - filled))
     return f"{bar} {_bold(f'{ratio * 100.0:5.1f}%')} {_dim(f'({done}/{total})')}"
+
+
+def _as_dict_list(val: Any) -> List[Dict[str, Any]]:
+    if isinstance(val, dict):
+        return [val]
+    if isinstance(val, list):
+        return [v for v in val if isinstance(v, dict)]
+    return []
+
+
+def _record_label(rec: Dict[str, Any]) -> str:
+    return str(rec.get("Record_Label") or "").strip()
+
+
+def _main_screening_entry(pdata: Dict[str, Any], main_path: Path) -> Dict[str, Any]:
+    entries = _as_dict_list(pdata.get("Screening"))
+    for t in entries:
+        if t.get("Document_Type") == "Main article" or t.get("Filename") == main_path.name:
+            return t
+    return entries[0] if entries else {}
+
+
+def _to_int(val: Any) -> int:
+    try:
+        return int(float(str(val).strip()))
+    except (TypeError, ValueError):
+        return 0
+
+
+def complete_missing_records(pdata: Dict[str, Any], main_path: Path, call_ai: Any) -> Dict[str, Any]:
+    """Requests, in small groups, the records the AI identified but did not return (output limit).
+
+    Articles with few records finish in the first call and cost nothing extra; only articles whose
+    Records_List is longer than what came back trigger follow-up calls, each asking for at most
+    RECORDS_PER_CONTINUATION specific records.
+    """
+    db = _as_dict_list(pdata.get("Database"))
+    pdata["Database"] = db
+    evidence = _as_dict_list(pdata.get("Evidence"))
+    pdata["Evidence"] = evidence
+    scr = _main_screening_entry(pdata, main_path)
+    if str(scr.get("Screening_Category") or "Included").strip().lower() in ("out of scope", "review", "duplicate"):
+        return pdata
+    labels: List[str] = []
+    raw_list = scr.get("Records_List")
+    if isinstance(raw_list, list):
+        for x in raw_list:
+            lx = str(x).strip()
+            if lx and lx not in labels:
+                labels.append(lx)
+    identified = max(_to_int(scr.get("Records_Identified")), len(labels))
+    pdata["_identified"] = identified
+
+    calls = 0
+    while len(db) < identified and calls < MAX_CONTINUATION_CALLS and not PAUSE_REQUESTED:
+        done = {_record_label(r) for r in db if _record_label(r)}
+        if labels:
+            missing = [lb for lb in labels if lb not in done]
+            if not done and db:
+                missing = labels[len(db):]
+            if not missing:
+                break
+            target = missing[:RECORDS_PER_CONTINUATION]
+            wanted = "Return exactly these records (use each label verbatim as its \"Record_Label\"):\n" + "\n".join(f"- {lb}" for lb in target)
+        else:
+            already = [_record_label(r) or str(r.get("Original_Code") or r.get("Record_ID") or "") for r in db]
+            target = []
+            wanted = (
+                f"Return the next {min(RECORDS_PER_CONTINUATION, identified - len(db))} record(s) that are NOT among these already extracted ones:\n"
+                + "\n".join(f"- {a}" for a in already if a)
+            )
+        instruction = (
+            "\n\n================================================================================\n"
+            "CONTINUATION REQUEST FOR THIS ARTICLE (the previous answer stopped at the output limit):\n"
+            f"Screening is already done: {identified} records identified, {len(db)} already extracted.\n"
+            "Answer ONLY with a JSON object {\"Database\": [...], \"Evidence\": [...]}: no Screening, no Dictionary, no other records.\n"
+            f"{wanted}\n"
+            f"Number \"Record_ID\" continuing from {RECORD_ID_PREFIX}-{len(db) + 1:03d}. Apply the OUTPUT SIZE RULES "
+            "(omit NaN columns; article-level columns are not needed in these records).\n"
+        )
+        calls += 1
+        _log_step("Completing records", f"{len(db)}/{identified} extracted · requesting {len(target) or 'next'} more (call {calls})")
+        res = call_ai(instruction)
+        if not res:
+            break
+        added = 0
+        for rec in _as_dict_list(res.get("Database")):
+            lb = _record_label(rec)
+            if lb and lb in done:
+                continue
+            db.append(rec)
+            if lb:
+                done.add(lb)
+            added += 1
+        evidence.extend(_as_dict_list(res.get("Evidence")))
+        if added == 0:
+            break
+    if calls:
+        if len(db) >= identified:
+            _log_ok(f"Record completion: {len(db)}/{identified} record(s) after {calls} follow-up call(s)")
+        else:
+            _log_warn(f"Record completion: {len(db)}/{identified} record(s)", f"Stopped after {calls} follow-up call(s); the article is marked PARTIAL.")
+    return pdata
 
 
 def main():
@@ -3007,6 +3280,9 @@ def main():
                     _log_warn(f"No data returned for '{sanitize_filename_for_upload(fn)}' in batch", "Queued for an individual retry.")
                     skipped_for_retry.append((main_path, supps))
                     continue
+                pdata = complete_missing_records(pdata, main_path, lambda extra, _m=main_path, _s=supps: process_batch(
+                    args.provider, api_key, gemini_client, args.model, [(_m, _s)], system_prompt, rate_limiter,
+                    args.base_url, args.timeout_sec, fallback_list, extra_instruction=extra))
                 _log_step("Step 3/3 · Saving", f"Writing '{sanitize_filename_for_upload(fn)}' to Excel & CSV...")
                 excel_manager.append_data(pdata, main_path, supps, model_used=LAST_USED_MODEL or f"{args.provider} / {args.model}")
                 rate_limiter.state["processed_files"][fn] = datetime.datetime.now().isoformat()
@@ -3052,6 +3328,9 @@ def main():
             try:
                 single_ext = process_batch(args.provider, api_key, gemini_client, args.model, [(main_path, supps)], system_prompt, rate_limiter, args.base_url, args.timeout_sec, fallback_list)
                 if single_ext:
+                    single_ext = complete_missing_records(single_ext, main_path, lambda extra, _m=main_path, _s=supps: process_batch(
+                        args.provider, api_key, gemini_client, args.model, [(_m, _s)], system_prompt, rate_limiter,
+                        args.base_url, args.timeout_sec, fallback_list, extra_instruction=extra))
                     _log_step("Step 3/3 · Saving", f"Writing '{sanitize_filename_for_upload(fn)}' to Excel & CSV...")
                     excel_manager.append_data(single_ext, main_path, supps, model_used=LAST_USED_MODEL or f"{args.provider} / {args.model}")
                     rate_limiter.state["processed_files"][fn] = datetime.datetime.now().isoformat()
@@ -3155,6 +3434,7 @@ def render_extractor_script(
         "__CUSTOM_VALIDATION_RULES_REPR__": rules_formatted,
         "__EMBEDDED_PROMPT_REPR__": repr(meta["operational_text"]),
         "__JSON_SCHEMA_REPR__": repr(json_schema),
+        "__LOCAL_DICTIONARY_REPR__": repr(build_local_dictionary(meta)),
     }.items():
         code = code.replace(placeholder, val)
     return code
