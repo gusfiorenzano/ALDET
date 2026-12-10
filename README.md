@@ -93,9 +93,10 @@ python _internal/bin/build_release.py
 The result goes to `release/` together with its `.sha256` file, after a self-test (`--aldet-self-test`) confirms every bundled component loads.
 
 ### Publishing a release
-1. Update `APP_VERSION_NUMBER` / `APP_RELEASE_STAGE` in `_internal/src/launcher.py` and the "What's New" section above, and merge into `main`.
-2. Create and push a tag, e.g. `git tag v2.4.0-beta && git push origin v2.4.0-beta`.
-3. GitHub Actions builds the Windows `.exe` and the Linux `.tar.gz` and attaches them to a new release.
+Work happens on `develop`; `main` only receives merges from `develop`.
+1. On `develop`, update `APP_VERSION_NUMBER` / `APP_RELEASE_STAGE` in `_internal/src/launcher.py` and the "What's New" section above.
+2. Open a pull request from `develop` into `main` and merge it.
+3. GitHub Actions builds the Windows `.exe` and the Linux `.tar.gz` and publishes them as release `v<version>-<stage>` (e.g. `v2.5.0-beta`). If that release already exists, nothing is published, so bump the version to release again.
 
 ---
 
