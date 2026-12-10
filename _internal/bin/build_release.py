@@ -16,6 +16,11 @@ runs this once on Windows and once on Linux. To build locally:
     python -m pip install -r _internal/requirements-build.txt
     python _internal/bin/build_release.py
 
+The build always runs in a clean virtual environment (build/venv-<platform>, created
+and filled from _internal/requirements-build.txt on the first run): building from a big
+environment such as conda base bundles its unrelated packages and, worse, its own Qt
+plugins, which stop the executable from opening. GitHub Actions builds in place.
+
 After building, the executable runs its own self-test (every bundled component must
 import), and a .sha256 checksum is written next to it.
 """
@@ -26,7 +31,9 @@ import re
 import shutil
 import subprocess
 import sys
+import os
 import tarfile
+import venv
 from pathlib import Path
 
 ROOT_DIR = Path(__file__).resolve().parent.parent.parent
@@ -34,6 +41,8 @@ SPEC_FILE = ROOT_DIR / "_internal" / "bin" / "aldet.spec"
 BUILD_DIR = ROOT_DIR / "build"
 DIST_DIR = BUILD_DIR / "dist"
 RELEASE_DIR = ROOT_DIR / "release"
+REQUIREMENTS_FILE = ROOT_DIR / "_internal" / "requirements-build.txt"
+VENV_DIR = BUILD_DIR / f"venv-{sys.platform}"
 
 
 def read_version() -> str:
@@ -70,7 +79,25 @@ def write_linux_archive(built: Path, archive: Path) -> None:
         tar.add(str(built), arcname="ALDET/ALDET", filter=normalize)
 
 
+def run_in_clean_venv() -> None:
+    """Re-runs this script inside build/venv-<platform> unless it already runs in a venv
+    (or on GitHub Actions, whose fresh Python is already clean)."""
+    if os.environ.get("GITHUB_ACTIONS") or sys.prefix != sys.base_prefix:
+        return
+    python = VENV_DIR / ("Scripts/python.exe" if sys.platform == "win32" else "bin/python")
+    if not python.exists():
+        print(f"[Setup] Creating a clean build environment in {VENV_DIR} ...", flush=True)
+        venv.create(VENV_DIR, with_pip=True, clear=True)
+    print("[Setup] Installing build requirements ...", flush=True)
+    subprocess.run(
+        [str(python), "-m", "pip", "install", "-q", "--disable-pip-version-check", "-r", str(REQUIREMENTS_FILE)],
+        check=True,
+    )
+    sys.exit(subprocess.run([str(python), str(Path(__file__).resolve()), *sys.argv[1:]]).returncode)
+
+
 def main() -> None:
+    run_in_clean_venv()
     subprocess.run(
         [
             sys.executable, "-m", "PyInstaller",

@@ -86,11 +86,10 @@ From source, your data stays inside the repository folder (`Projects/`, `.env`),
 PyInstaller builds for the system it runs on (Windows → `.exe`, Linux → Linux binary):
 
 ```bash
-python -m pip install -r _internal/requirements-build.txt
 python _internal/bin/build_release.py
 ```
 
-The result goes to `release/` together with its `.sha256` file, after a self-test (`--aldet-self-test`) confirms every bundled component loads.
+Any Python 3.9+ works, conda included: the script builds inside its own clean environment (`build/venv-<platform>`, created and filled from `_internal/requirements-build.txt` on the first run), so packages from your main environment never end up in the executable. The result goes to `release/` together with its `.sha256` file, after a self-test (`--aldet-self-test`) confirms every bundled component loads.
 
 ### Branch workflow
 - `main` holds released code only. It changes only through a pull request from `develop`, and each merge publishes a release (see below).

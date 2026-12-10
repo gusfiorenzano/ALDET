@@ -49,6 +49,15 @@ datas = [
 for dist in ("PySide6-Essentials", "openpyxl", "requests", "pypdf", "google-genai"):
     datas += copy_metadata(dist)
 
+# Packages ALDET never uses. A build from a big environment (e.g. conda base) would
+# otherwise pull them in through optional imports, making the executable much larger
+# and slower to unpack at every start.
+EXCLUDES = [
+    "tkinter", "_tkinter", "pytest", "IPython", "ipykernel", "jupyter_client", "traitlets",
+    "matplotlib", "numpy", "pandas", "scipy", "PIL", "qtpy", "jinja2", "pygments", "rich",
+    "psutil", "chardet", "dateutil", "pytz", "sympy", "PyQt5", "PyQt6", "PySide2",
+]
+
 a = Analysis(  # noqa: F821
     [str(SRC / "aldet_app.py")],
     pathex=[str(SRC)],
@@ -57,7 +66,7 @@ a = Analysis(  # noqa: F821
     hiddenimports=hiddenimports,
     hookspath=[],
     runtime_hooks=[],
-    excludes=["tkinter", "_tkinter", "pytest", "IPython", "matplotlib", "numpy.tests"],
+    excludes=EXCLUDES,
     noarchive=False,
 )
 pyz = PYZ(a.pure)  # noqa: F821
