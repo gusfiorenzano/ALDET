@@ -20,6 +20,7 @@ SRC = ROOT / "_internal" / "src"
 ASSETS = ROOT / "_internal" / "assets"
 TEMPLATES = ROOT / "_internal" / "templates"
 IS_WINDOWS = sys.platform == "win32"
+IS_MAC = sys.platform == "darwin"
 
 _launcher_text = (SRC / "launcher.py").read_text(encoding="utf-8")
 VERSION = re.search(r'^APP_VERSION_NUMBER = "([^"]+)"', _launcher_text, re.M).group(1)
@@ -61,6 +62,25 @@ a = Analysis(  # noqa: F821
 )
 pyz = PYZ(a.pure)  # noqa: F821
 
+# Loading screen shown by the PyInstaller bootloader itself: a one-file executable
+# first unpacks itself (several seconds on a cold start) before Python, and thus the
+# Qt splash in gui_app, can run. aldet_app closes it once the Qt splash is up.
+# Helper runs set PYINSTALLER_SUPPRESS_SPLASH_SCREEN so only the interface shows it.
+splash = None
+if not IS_MAC:
+    splash = Splash(  # noqa: F821
+        str(ASSETS / "aldet_splash.png"),
+        binaries=a.binaries,
+        datas=a.datas,
+        text_pos=(36, 222),
+        text_size=-12,
+        text_color="#94A3B8",
+        text_default="Unpacking ALDET...",
+        minify_script=True,
+        always_on_top=False,
+    )
+splash_parts = [splash, splash.binaries] if splash is not None else []
+
 version_file = None
 if IS_WINDOWS:
     nums = [int(n) if n.isdigit() else 0 for n in (VERSION.split(".") + ["0"] * 4)[:4]]
@@ -90,6 +110,7 @@ if IS_WINDOWS:
 exe = EXE(  # noqa: F821
     pyz,
     a.scripts,
+    *splash_parts,
     a.binaries,
     a.datas,
     [],

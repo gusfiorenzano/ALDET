@@ -222,9 +222,8 @@ PROVIDERS: Dict[str, Dict[str, Any]] = {
         "key_url": "https://platform.deepseek.com/api_keys",
         "base_url": "https://api.deepseek.com/v1",
         "models": [
-            ("deepseek-flash",  "DeepSeek-V4 Flash - 1M context, native vision & thinking (Recommended)"),
+            ("deepseek-flash",  "DeepSeek-V4.1 Flash - 1M context, native vision & thinking (Recommended)"),
             ("deepseek-v4-pro", "DeepSeek-V4 Pro - 1M context, heavy-duty deep reasoning"),
-            ("deepseek-chat",   "Legacy DeepSeek compatibility alias"),
         ],
         "plans": {
             "standard": {"label": "Standard API Limits (30 RPM / 200k TPM / 3,000 RPD)", "rates": {"_default": {"rpm": 30, "tpm": 200000, "rpd": 3000}}},
@@ -240,18 +239,18 @@ PROVIDERS: Dict[str, Dict[str, Any]] = {
             ("openrouter/free",                     "OpenRouter Free Auto-Router - $0 automatic free model pool (Best for Free Tier)"),
             ("google/gemma-4-31b-it:free",          "Google Gemma 4 31B (:free) - $0 multimodal open model"),
             ("nvidia/nemotron-3.5-super-vl:free",   "NVIDIA Nemotron 3.5 Super VL (:free) - $0 1M-context vision model"),
-            ("nvidia/nemotron-3-ultra:free",        "NVIDIA Nemotron 3 Ultra (:free) - $0 deep-reasoning MoE model"),
+            ("nvidia/nemotron-3-ultra-550b-a55b:free", "NVIDIA Nemotron 3 Ultra 550B (:free) - $0 deep-reasoning MoE model"),
             ("openrouter/auto",                     "OpenRouter Auto (Paid) - dynamically picks best paid model"),
             ("anthropic/claude-sonnet-5.5",         "Claude Sonnet 5.5 via OpenRouter (Paid)"),
             ("openai/gpt-6.2-astra",                "OpenAI GPT-6.2 Astra via OpenRouter (Paid)"),
             ("google/gemini-4-neon",                "Google Gemini 4 Neon via OpenRouter (Paid)"),
-            ("deepseek/deepseek-v4-flash",          "DeepSeek V4 Flash via OpenRouter (Paid)"),
+            ("deepseek/deepseek-v4.1-flash",        "DeepSeek V4.1 Flash via OpenRouter (Paid)"),
         ],
         "free_fallback_chain": [
             "openrouter/free",
             "google/gemma-4-31b-it:free",
             "nvidia/nemotron-3.5-super-vl:free",
-            "nvidia/nemotron-3-ultra:free",
+            "nvidia/nemotron-3-ultra-550b-a55b:free",
         ],
         "plans": {
             "free": {"label": "Free / Starter Tier (10 RPM / 100k TPM / 200 RPD)", "rates": {"_default": {"rpm": 10, "tpm": 100000, "rpd": 200}}},
@@ -533,21 +532,18 @@ def test_api_connection(settings: Dict[str, Any]) -> bool:
             from google import genai
             from google.genai import types
             client = genai.Client(api_key=api_key, http_options=types.HttpOptions(timeout=20000))
-            try:
-                cfg = types.GenerateContentConfig(
-                    max_output_tokens=2,
-                    thinking_config=types.ThinkingConfig(thinking_budget=0),
-                )
-                client.models.generate_content(model=model, contents="OK", config=cfg)
-            except Exception as inner_e:
-                if "thinking" in str(inner_e).lower():
-                    client.models.generate_content(
-                        model=model,
-                        contents="OK",
-                        config=types.GenerateContentConfig(max_output_tokens=2),
-                    )
-                else:
-                    raise
+            # Newer Gemini models reject some request options (e.g. thinking_budget=0 or a
+            # tiny output cap) with a bare "400 INVALID_ARGUMENT": try a lean request
+            # first, then fall back to a plain one with no generation options at all.
+            attempts = (types.GenerateContentConfig(max_output_tokens=16), None)
+            for i, cfg in enumerate(attempts):
+                try:
+                    client.models.generate_content(model=model, contents="OK", config=cfg)
+                    break
+                except Exception as inner_e:
+                    text = str(inner_e)
+                    if i == len(attempts) - 1 or not ("400" in text or "INVALID_ARGUMENT" in text):
+                        raise
         elif provider == "claude":
             import requests
             r = requests.post(

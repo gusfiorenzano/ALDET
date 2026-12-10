@@ -133,8 +133,11 @@ def _register_linux_desktop_entry() -> None:
 
 
 def main() -> None:
+    # Helper scripts re-run this executable: none of them should show the loading screen.
+    os.environ["PYINSTALLER_SUPPRESS_SPLASH_SCREEN"] = "1"
     args = sys.argv[1:]
     if args and args[0] in (app_paths.RUN_SCRIPT_FLAG, app_paths.RUN_MODULE_FLAG, SELF_TEST_FLAG):
+        app_paths.close_boot_splash()
         _attach_std_streams()
         os.environ.setdefault("PYTHONUNBUFFERED", "1")
         if args[0] == SELF_TEST_FLAG:
@@ -160,11 +163,13 @@ def main() -> None:
 
         app = QApplication(sys.argv)
         app.setStyle("Fusion")
+        app_paths.close_boot_splash()
         chosen = location_dialog.ask_data_dir(None, app_paths.BASE_DIR, first_start=True)
         if chosen is None:
             sys.exit(0)
         app_paths.set_data_dir(chosen)
 
+    app_paths.boot_splash_text("Loading interface...")
     _register_linux_desktop_entry()
     import gui_app  # reads the data folder: only after it is chosen
 

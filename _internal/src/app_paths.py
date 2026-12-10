@@ -105,3 +105,24 @@ def module_command(module: str, *args: str) -> List[str]:
     if FROZEN:
         return [sys.executable, RUN_MODULE_FLAG, module, *args]
     return [sys.executable, "-u", str(SRC_DIR / f"{module}.py"), *args]
+
+
+def close_boot_splash() -> None:
+    """Closes the bootloader's loading screen (see aldet.spec), if this run has one."""
+    try:
+        import pyi_splash  # only present in a frozen build with a splash screen
+
+        if pyi_splash.is_alive():
+            pyi_splash.close()
+    except Exception:
+        pass
+
+
+def boot_splash_text(text: str) -> None:
+    try:
+        import pyi_splash
+
+        if pyi_splash.is_alive():
+            pyi_splash.update_text(text)
+    except Exception:
+        pass

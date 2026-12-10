@@ -4804,11 +4804,13 @@ def main() -> None:
 
     instance_server = _claim_single_instance(app)
     if instance_server is None:
+        app_paths.close_boot_splash()
         sys.exit(0)
 
     splash = _build_launch_splash()  # shown while the main window is being built
     splash.show()
     app.processEvents()
+    app_paths.close_boot_splash()  # hand over from the bootloader's loading screen
 
     app_icon = build_app_icon()
     if not app_icon.isNull():
