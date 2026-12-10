@@ -33,7 +33,7 @@
 
 ## Download & Quick Start (Windows & Linux)
 
-Download the single-file program for your operating system from the **[GitHub Releases](../../releases)** page. Nothing else needs to be installed: Python and every component are bundled inside it.
+Download the program for your operating system (a single `.exe` on Windows, a `.tar.gz` holding one program file on Linux) from the **[GitHub Releases](../../releases)** page. Nothing else needs to be installed: Python and every component are bundled inside it.
 
 ### Windows
 1. Download **`ALDET_v2.4.0_Beta_Windows.exe`** (you can rename it to `ALDET.exe`) and put it anywhere, e.g. your Desktop.
@@ -43,15 +43,13 @@ Download the single-file program for your operating system from the **[GitHub Re
 3. Tip: right-click the file → **"Pin to Start"** or **"Send to → Desktop (create shortcut)"**.
 
 ### Linux (x86_64)
-1. Download **`ALDET_v2.4.0_Beta_Linux_x86_64`** and make it executable — in the file manager, right-click → **Properties → Permissions → "Allow executing file as program"**, or:
-   ```bash
-   chmod +x ALDET_v*_Linux_x86_64
-   ```
-2. Double-click it (or run it from a terminal). On first start ALDET adds itself, with its icon, to your applications menu.
+1. Download **`ALDET_v2.4.0_Beta_Linux_x86_64.tar.gz`** and extract it (right-click → **"Extract Here"**, or `tar -xzf ALDET_v*_Linux_x86_64.tar.gz`). You get an **`ALDET`** folder with the program inside.
+2. Open the folder and double-click **`ALDET`** (or run `./ALDET/ALDET` from a terminal). On first start ALDET adds itself, with its icon, to your applications menu.
+   - To update, extract the newer download in the same place: the program is replaced and your projects stay.
    - Built on Ubuntu 22.04: works on Ubuntu 22.04+, Debian 12+, Fedora 36+, Mint 21+ and similar. If the window does not open, install the Qt display library: `sudo apt install libxcb-cursor0`.
 
 ### Where your data lives
-The program file holds no data. On first start ALDET asks where to create its **data folder**, which keeps your projects, API keys (`.env`) and settings; the suggested place is an `ALDET` folder next to the program file (you can pick any other with **Browse...**). ALDET remembers the choice, so updating is just replacing the program file with the newer download.
+The program file holds no data. On first start ALDET asks where to create its **data folder**, which keeps your projects, API keys (`.env`) and settings; the suggested place is an `ALDET` folder next to the program file, or on Linux the extracted `ALDET` folder itself (you can pick any other with **Browse...**). ALDET remembers the choice, so updating is just replacing the program file with the newer download.
 - **Change it later:** **Files & Error Logs** → **Change...** (ALDET offers to copy your projects and settings to the new folder).
 - **Coming from ALDET 2.3 or older:** choose your existing ALDET folder (the one with `Projects/`) and ALDET keeps using it as it is.
 - Advanced: the `ALDET_HOME` environment variable overrides the chosen folder.

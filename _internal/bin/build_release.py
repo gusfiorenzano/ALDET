@@ -3,7 +3,12 @@
 Builds the single-file ALDET executable for the operating system it runs on:
 
     Windows -> release/ALDET_v<version>_<stage>_Windows.exe
-    Linux   -> release/ALDET_v<version>_<stage>_Linux_x86_64
+    Linux   -> release/ALDET_v<version>_<stage>_Linux_x86_64.tar.gz  (holds ALDET/ALDET)
+
+On Linux the program ships inside a .tar.gz because browsers drop the "executable"
+permission of a downloaded file; a tar archive keeps it, so the extracted program
+opens with a double-click. Its folder is named ALDET, which the app then also uses as
+its data folder (see app_paths.default_data_dir).
 
 PyInstaller cannot cross-compile, so GitHub Actions (.github/workflows/release.yml)
 runs this once on Windows and once on Linux. To build locally:
@@ -21,6 +26,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tarfile
 from pathlib import Path
 
 ROOT_DIR = Path(__file__).resolve().parent.parent.parent
@@ -47,6 +53,23 @@ def platform_suffix() -> str:
     raise SystemExit(f"[Error] Unsupported build platform: {sys.platform}")
 
 
+def write_linux_archive(built: Path, archive: Path) -> None:
+    """Packs the executable as ALDET/ALDET, executable for everyone, with neutral ownership."""
+
+    def normalize(info: tarfile.TarInfo) -> tarfile.TarInfo:
+        info.uid = info.gid = 0
+        info.uname = info.gname = ""
+        info.mode = 0o755
+        return info
+
+    with tarfile.open(archive, "w:gz") as tar:
+        folder = tarfile.TarInfo("ALDET")
+        folder.type = tarfile.DIRTYPE
+        folder.mtime = int(built.stat().st_mtime)
+        tar.addfile(normalize(folder))
+        tar.add(str(built), arcname="ALDET/ALDET", filter=normalize)
+
+
 def main() -> None:
     subprocess.run(
         [
@@ -71,7 +94,11 @@ def main() -> None:
 
     RELEASE_DIR.mkdir(parents=True, exist_ok=True)
     target = RELEASE_DIR / f"ALDET_{read_version()}_{platform_suffix()}"
-    shutil.copy2(built, target)
+    if sys.platform == "win32":
+        shutil.copy2(built, target)
+    else:
+        target = target.with_name(target.name + ".tar.gz")
+        write_linux_archive(built, target)
     digest = hashlib.sha256(target.read_bytes()).hexdigest()
     Path(f"{target}.sha256").write_text(f"{digest}  {target.name}\n", encoding="utf-8")
     size_mb = target.stat().st_size / (1024 * 1024)
