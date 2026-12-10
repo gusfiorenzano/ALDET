@@ -50,6 +50,8 @@ from PySide6.QtGui import (
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QCompleter,
+    QStyledItemDelegate,
     QApplication,
     QCheckBox,
     QComboBox,
@@ -249,6 +251,7 @@ QCheckBox::indicator {
 }
 QCheckBox::indicator:hover { border-color: $accent; }
 QCheckBox::indicator:checked { background-color: $primary; border-color: $primary; image: url("$check"); }
+QCheckBox::indicator:indeterminate { background-color: $accent_bg; border: 2px solid $primary; }
 QCheckBox:focus { color: $accent; }
 
 QProgressBar {
@@ -265,6 +268,14 @@ QTableWidget, QListWidget {
     gridline-color: $border; border: 1px solid $border; border-radius: ${card_r}px;
 }
 QTableWidget::item, QListWidget::item { padding: 6px; }
+/* Cell editor: the regular input padding is taller than a table row and would cut the text. */
+QTableView QLineEdit { padding: 0px 6px; border-radius: 0px; }
+QTableView::indicator {
+    width: 16px; height: 16px; border-radius: 4px;
+    border: 1px solid $border_control; background-color: $surface_alt;
+}
+QTableView::indicator:hover { border-color: $accent; }
+QTableView::indicator:checked { background-color: $primary; border-color: $primary; image: url("$check"); }
 QTableWidget::item:selected, QListWidget::item:selected { background-color: $accent_bg; color: #FFFFFF; }
 QHeaderView::section {
     background-color: $raised; color: $text; padding: 7px; border: none;
@@ -531,6 +542,32 @@ def _page_header(lay: QVBoxLayout, page: int, subtitle: str) -> QLabel:
     lay.addWidget(t)
     lay.addWidget(s)
     return s
+
+
+class ColumnTableDelegate(QStyledItemDelegate):
+    """Cell editor of the Prompt Designer's column table: a hint in every empty cell and,
+    in the Group cell, suggestions taken from the groups already in the table."""
+
+    PLACEHOLDERS = {
+        1: "Group, e.g. Outcomes",
+        2: "Column name, e.g. Temperature (°C)",
+        3: "What goes in, what does NOT, allowed values",
+    }
+
+    def createEditor(self, parent, option, index):  # noqa: N802 - Qt override
+        editor = super().createEditor(parent, option, index)
+        if isinstance(editor, QLineEdit):
+            editor.setPlaceholderText(self.PLACEHOLDERS.get(index.column(), ""))
+            if index.column() == 1:
+                model = index.model()
+                groups = sorted({
+                    str(model.index(r, 1).data() or "").strip() for r in range(model.rowCount())
+                } - {""}, key=str.lower)
+                completer = QCompleter(groups, editor)
+                completer.setCaseSensitivity(Qt.CaseInsensitive)
+                completer.setFilterMode(Qt.MatchContains)
+                editor.setCompleter(completer)
+        return editor
 
 
 class FitComboBox(QComboBox):
@@ -2535,6 +2572,12 @@ class MainWindow(QMainWindow):
         self.btn_wiz_save.setObjectName("PrimaryBtn")
         self.btn_wiz_save.setToolTip("Save to Prompts/. You can save at any question; unanswered ones keep sensible defaults.")
         self.btn_wiz_save.clicked.connect(self.action_save_wizard_prompt)
+        btn_save_answers = QPushButton("Save Answers")
+        btn_save_answers.setToolTip(
+            "Save only your answers, without building the prompt or the extraction script. "
+            "Reopen them later from 'Start from'."
+        )
+        btn_save_answers.clicked.connect(self.action_save_wizard_answers)
         bar.addWidget(self.cmb_start_from, 2)
         bar.addWidget(btn_load)
         bar.addWidget(self.lbl_wiz_loaded, 1)
@@ -2542,6 +2585,7 @@ class MainWindow(QMainWindow):
         self.lbl_wiz_saved.setTextFormat(Qt.RichText)
         bar.addWidget(self.lbl_wiz_saved)
         bar.addWidget(btn_preview)
+        bar.addWidget(btn_save_answers)
         bar.addWidget(self.btn_wiz_save)
         lay.addLayout(bar)
 
@@ -2781,25 +2825,42 @@ class MainWindow(QMainWindow):
                 "Group: Outcomes | Follow_Up (months) | Time from baseline to the outcome measurement for this row.",
             ],
         )
-        self.tbl_cols = QTableWidget(0, 3)
+        # Column 0 holds a checkbox per row; the other three are the column definition.
+        self.tbl_cols = QTableWidget(0, 4)
         self.tbl_cols.setAlternatingRowColors(True)
-        self.tbl_cols.setHorizontalHeaderLabels(["Group", "Column name(s) ('; ' separates)", "Extraction rule (what goes in, what does NOT, allowed values)"])
+        self.tbl_cols.setHorizontalHeaderLabels(["", "Group", "Column name(s) ('; ' separates)", "Extraction rule (what goes in, what does NOT, allowed values)"])
         hh = self.tbl_cols.horizontalHeader()
-        hh.setSectionResizeMode(0, QHeaderView.Interactive)
+        hh.setSectionResizeMode(0, QHeaderView.Fixed)
         hh.setSectionResizeMode(1, QHeaderView.Interactive)
-        hh.setSectionResizeMode(2, QHeaderView.Stretch)
-        self.tbl_cols.setColumnWidth(0, 170)
-        self.tbl_cols.setColumnWidth(1, 300)
+        hh.setSectionResizeMode(2, QHeaderView.Interactive)
+        hh.setSectionResizeMode(3, QHeaderView.Stretch)
+        self.tbl_cols.setColumnWidth(0, 34)
+        self.tbl_cols.setColumnWidth(1, 170)
+        self.tbl_cols.setColumnWidth(2, 300)
         self.tbl_cols.setSelectionBehavior(QAbstractItemView.SelectRows)
+        # Click a selected cell, press F2 or just start typing to edit; Tab moves to the next cell.
+        self.tbl_cols.setEditTriggers(
+            QAbstractItemView.DoubleClicked | QAbstractItemView.SelectedClicked
+            | QAbstractItemView.EditKeyPressed | QAbstractItemView.AnyKeyPressed
+        )
+        self.tbl_cols.setItemDelegate(ColumnTableDelegate(self.tbl_cols))
+        self.tbl_cols.verticalHeader().setDefaultSectionSize(36)
+        self.tbl_cols.itemChanged.connect(self._on_col_item_changed)
         col_btns = QHBoxLayout()
+        self.chk_cols_all = QCheckBox("Select all")
+        self.chk_cols_all.setToolTip("Check or uncheck every column in the table.")
+        self.chk_cols_all.clicked.connect(self._on_select_all_cols)
         b_add_c = QPushButton("+ Add Column")
         b_add_c.clicked.connect(self._add_blank_col_row)
-        b_rem_c = QPushButton("Remove Selected")
-        b_rem_c.clicked.connect(self._remove_selected_col_rows)
-        col_hint = QLabel("Double-click a cell to edit it.")
+        self.btn_rem_cols = QPushButton("Remove Checked")
+        self.btn_rem_cols.setToolTip("Removes the checked columns (or, if none is checked, the selected rows).")
+        self.btn_rem_cols.clicked.connect(self._remove_selected_col_rows)
+        col_hint = QLabel("Type in a cell to edit · Tab = next cell")
         col_hint.setObjectName("Muted")
+        col_btns.addWidget(self.chk_cols_all)
+        col_btns.addSpacing(8)
         col_btns.addWidget(b_add_c)
-        col_btns.addWidget(b_rem_c)
+        col_btns.addWidget(self.btn_rem_cols)
         col_btns.addStretch(1)
         col_btns.addWidget(col_hint)
         l.addLayout(col_btns)
@@ -3003,18 +3064,70 @@ class MainWindow(QMainWindow):
         return rows
 
     def _add_col_row(self, name: str, desc: str, group: str = "") -> None:
-        self._add_table_row(self.tbl_cols, [group or prompt_builder.DEFAULT_GROUP, name, desc])
+        tbl = self.tbl_cols
+        tbl.blockSignals(True)
+        self._add_table_row(tbl, ["", group, name, desc])
+        check = QTableWidgetItem()
+        check.setFlags(Qt.ItemIsUserCheckable | Qt.ItemIsEnabled | Qt.ItemIsSelectable)
+        check.setCheckState(Qt.Unchecked)
+        check.setToolTip("Check to select this column.")
+        tbl.setItem(tbl.rowCount() - 1, 0, check)
+        tbl.blockSignals(False)
+        self._sync_col_checks()
 
     def _add_blank_col_row(self) -> None:
-        last_group = ""
-        if self.tbl_cols.rowCount():
-            it = self.tbl_cols.item(self.tbl_cols.rowCount() - 1, 0)
-            last_group = it.text() if it else ""
-        self._add_col_row("", "Extract strictly as reported in the article or supplement; write NaN if unavailable.", last_group)
-        self.tbl_cols.scrollToBottom()
+        """Adds an empty row and puts the cursor in its name cell. Empty group and rule fall back to
+        the defaults when the prompt is built."""
+        tbl = self.tbl_cols
+        self._add_col_row("", "", "")
+        r = tbl.rowCount() - 1
+        tbl.scrollToBottom()
+        tbl.setCurrentCell(r, 2)
+        tbl.setFocus()
+        tbl.editItem(tbl.item(r, 2))
+
+    def _checked_col_rows(self) -> List[int]:
+        return [
+            r for r in range(self.tbl_cols.rowCount())
+            if self.tbl_cols.item(r, 0) and self.tbl_cols.item(r, 0).checkState() == Qt.Checked
+        ]
+
+    def _sync_col_checks(self) -> None:
+        """Keeps 'Select all' and the remove button in step with the row checkboxes."""
+        total = self.tbl_cols.rowCount()
+        n = len(self._checked_col_rows())
+        self.chk_cols_all.blockSignals(True)
+        self.chk_cols_all.setTristate(0 < n < total)
+        self.chk_cols_all.setCheckState(
+            Qt.Checked if total and n == total else (Qt.PartiallyChecked if n else Qt.Unchecked)
+        )
+        self.chk_cols_all.blockSignals(False)
+        self.chk_cols_all.setEnabled(total > 0)
+        self.btn_rem_cols.setText(f"Remove Checked ({n})" if n else "Remove Checked")
+
+    def _on_col_item_changed(self, item: QTableWidgetItem) -> None:
+        if item.column() == 0:
+            self._sync_col_checks()
+
+    def _on_select_all_cols(self) -> None:
+        # A click on a partly checked box selects everything; otherwise it toggles.
+        state = Qt.Unchecked if len(self._checked_col_rows()) == self.tbl_cols.rowCount() else Qt.Checked
+        self.tbl_cols.blockSignals(True)
+        for r in range(self.tbl_cols.rowCount()):
+            it = self.tbl_cols.item(r, 0)
+            if it:
+                it.setCheckState(state)
+        self.tbl_cols.blockSignals(False)
+        self._sync_col_checks()
 
     def _remove_selected_col_rows(self) -> None:
-        self._remove_selected_rows(self.tbl_cols)
+        rows = self._checked_col_rows()
+        if rows:
+            for r in reversed(rows):
+                self.tbl_cols.removeRow(r)
+        else:
+            self._remove_selected_rows(self.tbl_cols)
+        self._sync_col_checks()
 
     def _goto_wizard_step(self, idx: int) -> None:
         last = len(self.WIZ_STEPS) - 1
@@ -3084,10 +3197,19 @@ class MainWindow(QMainWindow):
         cur = self.cmb_start_from.currentData()
         self.cmb_start_from.blockSignals(True)
         self.cmb_start_from.clear()
+        listed = set()
         for p, _, ed in launcher.find_existing_prompts():
             cfg_p = p.with_suffix(".config.json")
             if cfg_p.exists():
+                listed.add(cfg_p.resolve())
                 self.cmb_start_from.addItem(f"My prompt: {p.name}  ({ed})", ("saved", str(cfg_p)))
+        # Answers saved without building a prompt (see action_save_wizard_answers).
+        if launcher.PROMPTS_DIR.exists():
+            answers = [c for c in launcher.PROMPTS_DIR.glob("*.config.json") if c.resolve() not in listed]
+            for cfg_p in sorted(answers, key=lambda c: c.stat().st_mtime, reverse=True):
+                ed = datetime.datetime.fromtimestamp(cfg_p.stat().st_mtime).strftime("%d/%m/%Y %H:%M")
+                name = cfg_p.name[: -len(".config.json")]
+                self.cmb_start_from.addItem(f"My answers (no prompt yet): {name}  ({ed})", ("saved", str(cfg_p)))
         for pk, pdata in prompt_builder.DOMAIN_PRESETS.items():
             kind = "Example" if pk.endswith("_example") else "Template"
             self.cmb_start_from.addItem(f"{kind}: {pdata['label']}", ("preset", pk))
@@ -3173,7 +3295,8 @@ class MainWindow(QMainWindow):
 
         self.tbl_cols.setRowCount(0)
         for cname, cdesc, cgroup in prompt_builder._get_all_user_columns(cfg):
-            self._add_col_row(cname, cdesc, cgroup)
+            self._add_col_row(cname, cdesc, cgroup or prompt_builder.DEFAULT_GROUP)
+        self._sync_col_checks()
 
         self.inp_confusable.setPlainText(self._as_lines(cfg.get("confusable_measurements", [])))
         excl = cfg.get("excluded_columns", [])
@@ -3225,7 +3348,7 @@ class MainWindow(QMainWindow):
         cfg["special_cases"] = self._from_lines(self.inp_special)
 
         cols: List[List[str]] = []
-        for group, name, rule in self._table_values(self.tbl_cols):
+        for _check, group, name, rule in self._table_values(self.tbl_cols):
             if name:
                 cols.append([name, rule or "Extract strictly as reported; write NaN if unavailable.", group or prompt_builder.DEFAULT_GROUP])
         cfg["custom_columns"] = cols if cols else cfg["custom_columns"]
@@ -3282,6 +3405,29 @@ class MainWindow(QMainWindow):
             dlg.exec()
         except Exception as e:
             show_structured_error(self, "Preview Prompt", e, exc=e, open_logs_cb=self.open_developer_logs_tab)
+
+    def action_save_wizard_answers(self) -> bool:
+        """Saves only the answers (Prompts/<name>.config.json): no prompt text, no extraction script."""
+        try:
+            cfg, fname = self._collect_cfg_from_wizard_widgets()
+            launcher.ensure_workspace_dirs()
+            out_docx = launcher.PROMPTS_DIR / fname
+            if not launcher._is_within_dir(out_docx, launcher.PROMPTS_DIR):
+                raise ValueError("Invalid target prompt filename.")
+            out_cfg = out_docx.with_suffix(".config.json")
+            out_cfg.write_text(json.dumps(cfg, indent=2, ensure_ascii=False), encoding="utf-8")
+            self.wizard_filename = out_docx.name
+            self.refresh_wizard_prompt_selector()
+            self._wiz_saved_sig = self._wizard_signature()
+            self._wiz_saved_name = out_cfg.name
+            self._refresh_wizard_save_status()
+            self.lbl_wiz_loaded.setText(
+                f"Answers saved as Prompts/{out_cfg.name}. Click Save Prompt when you want to build the prompt."
+            )
+            return True
+        except Exception as e:
+            show_structured_error(self, "Save Answers", e, exc=e, open_logs_cb=self.open_developer_logs_tab)
+            return False
 
     def action_save_wizard_prompt(self, quiet: bool = False) -> bool:
         """Saves the designer answers as a prompt. quiet=True skips the 'what next' dialog."""
