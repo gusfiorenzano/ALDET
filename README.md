@@ -1,6 +1,6 @@
 # ALDET — Academic Literature Data Extractor
 
-![Version](https://img.shields.io/badge/Version-v2.4.0-0891B2?style=flat-square)
+![Version](https://img.shields.io/badge/Version-v2.5.0-0891B2?style=flat-square)
 ![Release Stage](https://img.shields.io/badge/Release_Stage-Beta-38BDF8?style=flat-square)
 ![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?style=flat-square)
 ![GUI](https://img.shields.io/badge/GUI-PySide6--Essentials-41CD52?style=flat-square)
@@ -12,6 +12,17 @@
 > **Development Note:** This project was **vibe-coded** — designed iteratively through human-in-the-loop research workflows, testing, and prompt/code refinement.
 
 ---
+
+## What's New in v2.5.0 (Beta)
+
+- **No more missing records** — articles with many formulations/conditions are now extracted completely. The AI first lists every record it identifies; if the answer hits the model's output limit, ALDET keeps the complete records and asks only for the missing ones, a few at a time (articles with few records still take a single request).
+- **Honest status** — `Processing_Status` is `PARTIAL` (with a note in `Pending_Issues`) whenever fewer records were extracted than identified, instead of always `COMPLETE`.
+- **Fewer tokens per record** — the Dictionary sheet is built locally from your protocol instead of being rewritten by the AI on every request; empty columns are omitted from the AI answer and article-level columns (title, authors, year, DOI) are written once per article.
+- **One article per request** with a larger output budget (65,536 tokens, falling back to 32,768 automatically when a model does not accept it). Truncated answers are detected on Gemini, Claude and OpenAI-compatible providers.
+
+## What's New in v2.4.1 (Beta)
+
+- **Linux: opens with a double-click** — the Linux program now comes in a `.tar.gz`. Extract it and double-click `ALDET` inside the `ALDET` folder; no more changing file permissions by hand (browsers drop them on download, which made file managers ask which app to open it with). Your projects live in that same folder, so updating is extracting the newer download in the same place.
 
 ## What's New in v2.4.0 (Beta)
 
@@ -36,14 +47,14 @@
 Download the program for your operating system (a single `.exe` on Windows, a `.tar.gz` holding one program file on Linux) from the **[GitHub Releases](../../releases)** page. Nothing else needs to be installed: Python and every component are bundled inside it.
 
 ### Windows
-1. Download **`ALDET_v2.4.0_Beta_Windows.exe`** (you can rename it to `ALDET.exe`) and put it anywhere, e.g. your Desktop.
+1. Download **`ALDET_v2.5.0_Beta_Windows.exe`** (you can rename it to `ALDET.exe`) and put it anywhere, e.g. your Desktop.
 2. Double-click it. The first start of each session takes a few seconds while the program unpacks itself.
    - Windows SmartScreen may warn about an unrecognized app the first time: click **"More info" → "Run anyway"**.
    - Opening it again while it is running brings the existing window forward.
 3. Tip: right-click the file → **"Pin to Start"** or **"Send to → Desktop (create shortcut)"**.
 
 ### Linux (x86_64)
-1. Download **`ALDET_v2.4.0_Beta_Linux_x86_64.tar.gz`** and extract it (right-click → **"Extract Here"**, or `tar -xzf ALDET_v*_Linux_x86_64.tar.gz`). You get an **`ALDET`** folder with the program inside.
+1. Download **`ALDET_v2.5.0_Beta_Linux_x86_64.tar.gz`** and extract it (right-click → **"Extract Here"**, or `tar -xzf ALDET_v*_Linux_x86_64.tar.gz`). You get an **`ALDET`** folder with the program inside.
 2. Open the folder and double-click **`ALDET`** (or run `./ALDET/ALDET` from a terminal). On first start ALDET adds itself, with its icon, to your applications menu.
    - To update, extract the newer download in the same place: the program is replaced and your projects stay.
    - Built on Ubuntu 22.04: works on Ubuntu 22.04+, Debian 12+, Fedora 36+, Mint 21+ and similar. If the window does not open, install the Qt display library: `sudo apt install libxcb-cursor0`.
@@ -84,7 +95,7 @@ The result goes to `release/` together with its `.sha256` file, after a self-tes
 ### Publishing a release
 1. Update `APP_VERSION_NUMBER` / `APP_RELEASE_STAGE` in `_internal/src/launcher.py` and the "What's New" section above, and merge into `main`.
 2. Create and push a tag, e.g. `git tag v2.4.0-beta && git push origin v2.4.0-beta`.
-3. GitHub Actions builds the Windows `.exe` and the Linux binary and attaches them to a new release.
+3. GitHub Actions builds the Windows `.exe` and the Linux `.tar.gz` and attaches them to a new release.
 
 ---
 
