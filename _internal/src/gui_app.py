@@ -3020,12 +3020,25 @@ class MainWindow(QMainWindow):
             [],
         )
         self.chk_roles = QCheckBox("Also ask the AI to suggest each variable's role (predictor, outcome...) in the Dictionary")
+        # The fields hold only the name; the extension is fixed and shown beside them.
         self.inp_xlsx_name = QLineEdit()
         self.inp_docx_name = QLineEdit()
         f = QFormLayout()
         f.setSpacing(12)
-        f.addRow("Excel file (in Results/):", self.inp_xlsx_name)
-        f.addRow("Prompt file (in Prompts/):", self.inp_docx_name)
+        for label, field, ext in (
+            ("Excel file (in Results/):", self.inp_xlsx_name, ".xlsx"),
+            ("Prompt file (in Prompts/):", self.inp_docx_name, ".docx"),
+        ):
+            field.setPlaceholderText("File name, without extension")
+            row = QHBoxLayout()
+            row.setSpacing(6)
+            row.addWidget(field, 1)
+            suffix = QLabel(ext)
+            suffix.setObjectName("Muted")
+            suffix.setToolTip("The file type is fixed.")
+            suffix.setFixedWidth(suffix.fontMetrics().horizontalAdvance(".xlsx.") + 4)
+            row.addWidget(suffix)
+            f.addRow(label, row)
         l.addLayout(f)
         l.addWidget(self.chk_roles)
         nxt = QLabel(
@@ -3041,6 +3054,11 @@ class MainWindow(QMainWindow):
         l.addWidget(nxt)
         l.addStretch(1)
         self.wiz_stack.addWidget(_wrap_vertical_scroll(w))
+
+    @staticmethod
+    def _strip_ext(name: str, ext: str) -> str:
+        name = str(name or "").strip()
+        return name[: -len(ext)] if name.lower().endswith(ext) else name
 
     @staticmethod
     def _add_table_row(tbl: QTableWidget, values: List[str]) -> None:
@@ -3142,9 +3160,9 @@ class MainWindow(QMainWindow):
         self.btn_wiz_save.setProperty("attention", "true" if idx == last else "false")
         self.btn_wiz_save.style().unpolish(self.btn_wiz_save)
         self.btn_wiz_save.style().polish(self.btn_wiz_save)
-        if idx == last and self.inp_xlsx_name.text().strip() in ("", "Extracted_Research_Database.xlsx"):
+        if idx == last and self.inp_xlsx_name.text().strip() in ("", "Extracted_Research_Database"):
             slug = re.sub(r"[^a-z0-9]+", "_", self.inp_domain.text().lower()).strip("_")[:35] or "research"
-            self.inp_xlsx_name.setText(f"Database_{slug}.xlsx")
+            self.inp_xlsx_name.setText(f"Database_{slug}")
         for i, b in enumerate(self.step_pills):
             b.setProperty("active", "true" if i == idx else "false")
             b.style().unpolish(b)
@@ -3325,8 +3343,8 @@ class MainWindow(QMainWindow):
         self.inp_fewshot.setPlainText(cfg.get("few_shot_example", ""))
 
         self.chk_roles.setChecked(bool(cfg.get("classify_variable_roles", False)))
-        self.inp_xlsx_name.setText(cfg.get("excel_filename", "Extracted_Research_Database.xlsx"))
-        self.inp_docx_name.setText(self.wizard_filename)
+        self.inp_xlsx_name.setText(self._strip_ext(cfg.get("excel_filename", "Extracted_Research_Database.xlsx"), ".xlsx"))
+        self.inp_docx_name.setText(self._strip_ext(self.wizard_filename, ".docx"))
         self._wiz_saved_sig = self._wizard_signature()
 
     def _collect_cfg_from_wizard_widgets(self) -> Tuple[Dict[str, Any], str]:
