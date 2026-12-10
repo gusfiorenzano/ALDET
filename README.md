@@ -85,6 +85,11 @@ python _internal/bin/build_release.py
 
 The result goes to `release/` together with its `.sha256` file, after a self-test (`--aldet-self-test`) confirms every bundled component loads.
 
+### Branch workflow
+- `main` holds released code only. It changes only through a pull request from `develop`, and each merge publishes a release (see below).
+- `develop` is the everyday base. Small changes can go straight to it.
+- Bigger or experimental work goes on a short-lived branch created from `develop` (e.g. `fix/...`, `feature/...`), merged back into `develop` through a pull request, and then deleted.
+
 ### Publishing a release
 1. Update `APP_VERSION_NUMBER` / `APP_RELEASE_STAGE` in `_internal/src/launcher.py` and the "What's New" section above, and merge into `main`.
 2. Create and push a tag, e.g. `git tag v2.4.0-beta && git push origin v2.4.0-beta`.
