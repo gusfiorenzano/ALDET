@@ -414,7 +414,10 @@ import shutil
 import unicodedata
 import re
 import zipfile
+import builtins
+import threading
 import xml.etree.ElementTree as ET
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from pathlib import Path
 from typing import List, Dict, Any, Optional, Tuple
 
@@ -474,6 +477,10 @@ FALLBACK_OUTPUT_TOKENS = 32768
 # ALDET asks only for the missing records, RECORDS_PER_CONTINUATION at a time.
 RECORDS_PER_CONTINUATION = 8
 MAX_CONTINUATION_CALLS = 15
+# Articles extracted at the same time (--workers). 0 = automatic: about one article per 3
+# requests/min of the plan, so the RPM limit, not waiting for each answer, sets the pace.
+MAX_PARALLEL_ARTICLES = 8
+AUTO_PARALLEL_CAP = 4
 HTTP_TIMEOUT_MS = 300000
 
 DEFAULT_INPUT_DIR = "Articles"
@@ -487,8 +494,29 @@ EXTRACT_FROM_FIGURES = __EXTRACT_FROM_FIGURES__
 EXTRACT_FROM_CHARTS = __EXTRACT_FROM_CHARTS__
 
 PAUSE_REQUESTED = False
-LAST_API_ERROR = ""
-LAST_USED_MODEL = ""
+
+class _ThreadState(threading.local):
+    """Per-thread status: several articles can be extracted at the same time (--workers)."""
+
+    def __init__(self) -> None:
+        self.last_api_error = ""
+        self.last_used_model = ""
+        self.tag = ""  # e.g. "[#3]": marks the lines a parallel worker prints
+
+
+_TS = _ThreadState()
+_PRINT_LOCK = threading.RLock()
+_LINE_START_RE = re.compile(r"^(\s*)(?=\S)", re.MULTILINE)
+
+
+def print(*args, **kwargs) -> None:  # noqa: A001 - shadows the builtin for this script only
+    """Thread-safe print; a parallel worker's lines start with its batch tag."""
+    tag = _TS.tag
+    if tag and args and kwargs.get("file") is None:
+        text = kwargs.pop("sep", " ").join(str(a) for a in args)
+        args = (_LINE_START_RE.sub(lambda m: m.group(1) + tag + " ", text),)
+    with _PRINT_LOCK:
+        builtins.print(*args, **kwargs)
 EXHAUSTED_MODELS: set = set()
 _ANSI_STRIP_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 
@@ -645,7 +673,8 @@ def _handle_pause_signal(signum, frame):
     else:
         print()
         _log_err("Force Exit", "Exiting immediately.")
-        sys.exit(130)
+        sys.stdout.flush()
+        os._exit(130)  # worker threads would keep sys.exit() waiting
 
 
 def parse_schedule_time(time_str: str, reference: Optional[datetime.datetime] = None) -> datetime.datetime:
@@ -797,6 +826,10 @@ class RateLimiter:
         self.last_call_tokens = 0
         self.request_timestamps: List[float] = []
         self.token_history: List[Tuple[float, int]] = []
+        # Parallel workers share this limiter: _lock guards the counters and the state file,
+        # _slot_lock makes workers queue for request slots one at a time.
+        self._lock = threading.RLock()
+        self._slot_lock = threading.Lock()
         self.state = self.load_state()
 
     def load_state(self) -> Dict[str, Any]:
@@ -819,42 +852,52 @@ class RateLimiter:
         return {"date": today_str, "requests_today": 0, "tokens_today": 0, "processed_files": {}}
 
     def save_state(self):
-        state_p = Path(self.state_file)
-        state_p.parent.mkdir(parents=True, exist_ok=True)
-        tmp_p = state_p.with_suffix(".json.tmp")
-        with open(tmp_p, 'w', encoding='utf-8') as f:
-            json.dump(self.state, f, indent=2, ensure_ascii=False)
-        os.replace(tmp_p, state_p)
+        with self._lock:
+            state_p = Path(self.state_file)
+            state_p.parent.mkdir(parents=True, exist_ok=True)
+            tmp_p = state_p.with_suffix(".json.tmp")
+            with open(tmp_p, 'w', encoding='utf-8') as f:
+                json.dump(self.state, f, indent=2, ensure_ascii=False)
+            os.replace(tmp_p, state_p)
+
+    def mark_processed(self, filename: str) -> None:
+        with self._lock:
+            self.state["processed_files"][filename] = datetime.datetime.now().isoformat()
+            self.state["last_completed_article"] = filename
+            self.save_state()
 
     def can_make_request(self) -> bool:
-        today_str = datetime.date.today().isoformat()
-        if self.state.get("date") != today_str:
-            self.state["date"] = today_str
-            self.state["requests_today"] = 0
-            self.state["tokens_today"] = 0
-            self.save_state()
-        return self.state["requests_today"] < self.daily_limit
+        with self._lock:
+            today_str = datetime.date.today().isoformat()
+            if self.state.get("date") != today_str:
+                self.state["date"] = today_str
+                self.state["requests_today"] = 0
+                self.state["tokens_today"] = 0
+                self.save_state()
+            return self.state["requests_today"] < self.daily_limit
 
     def record_request(self, estimated_tokens: int = 0):
-        self.state["requests_today"] = int(self.state.get("requests_today", 0)) + 1
-        if estimated_tokens > 0:
-            self.state["tokens_today"] = int(self.state.get("tokens_today", 0)) + int(estimated_tokens)
-            self.token_history.append((time.monotonic(), estimated_tokens))
-        self.last_call_tokens = estimated_tokens
-        self.save_state()
+        with self._lock:
+            self.state["requests_today"] = int(self.state.get("requests_today", 0)) + 1
+            if estimated_tokens > 0:
+                self.state["tokens_today"] = int(self.state.get("tokens_today", 0)) + int(estimated_tokens)
+                self.token_history.append((time.monotonic(), estimated_tokens))
+            self.last_call_tokens = estimated_tokens
+            self.save_state()
 
     def update_actual_tokens(self, actual_tokens: int, estimated_tokens: int):
-        effective_tok = max(actual_tokens, estimated_tokens)
-        self.last_call_tokens = effective_tok
-        if actual_tokens > 0:
-            delta = int(actual_tokens) - int(estimated_tokens)
-            self.state["tokens_today"] = max(0, int(self.state.get("tokens_today", 0)) + delta)
-            self.save_state()
-        if not self.token_history:
-            self.token_history.append((time.monotonic(), effective_tok))
-            return
-        last_ts, _ = self.token_history[-1]
-        self.token_history[-1] = (last_ts, effective_tok)
+        with self._lock:
+            effective_tok = max(actual_tokens, estimated_tokens)
+            self.last_call_tokens = effective_tok
+            if actual_tokens > 0:
+                delta = int(actual_tokens) - int(estimated_tokens)
+                self.state["tokens_today"] = max(0, int(self.state.get("tokens_today", 0)) + delta)
+                self.save_state()
+            if not self.token_history:
+                self.token_history.append((time.monotonic(), effective_tok))
+                return
+            last_ts, _ = self.token_history[-1]
+            self.token_history[-1] = (last_ts, effective_tok)
 
     def _prune_token_window(self, now: float):
         self.token_history = [(ts, tok) for ts, tok in self.token_history if now - ts < 62.0]
@@ -865,47 +908,49 @@ class RateLimiter:
         self.last_request_duration = max(0.0, float(duration_sec))
 
     def wait_for_slot(self, estimated_tokens: int = 0):
-        """Dynamic RPM + TPM rate limiter that measures real request time and waits only the exact remainder."""
-        now = time.monotonic()
-        self._prune_token_window(now)
-
-        if self.last_call_start > 0:
-            real_elapsed = now - self.last_call_start
-            proportional_delay = (float(self.last_call_tokens) / float(max(self.tpm_limit, 1))) * 60.0 if self.last_call_tokens > 0 else 0.0
-            required_interval = max(self.interval, proportional_delay)
-            if real_elapsed < required_interval:
-                sleep_needed = required_interval - real_elapsed
-                print(f"    {_dim(f'[RPM Sync] Request took {self.last_request_duration:.1f}s — waiting {sleep_needed:.1f}s for {self.rpm} RPM window...')}", flush=True)
+        """Dynamic RPM + TPM rate limiter: spaces request starts by 60/RPM seconds and keeps the
+        60-second request and token windows under their limits. Parallel workers queue here."""
+        with self._slot_lock:
+            with self._lock:
+                self._prune_token_window(time.monotonic())
+                since_last = time.monotonic() - self.last_call_start if self.last_call_start > 0 else None
+                proportional_delay = (float(self.last_call_tokens) / float(max(self.tpm_limit, 1))) * 60.0 if self.last_call_tokens > 0 else 0.0
+                required_interval = max(self.interval, proportional_delay)
+            if since_last is not None and since_last < required_interval:
+                sleep_needed = required_interval - since_last
+                print(f"    {_dim(f'[RPM Sync] waiting {sleep_needed:.1f}s for the {self.rpm} requests/min limit...')}", flush=True)
                 time.sleep(sleep_needed)
 
-        while True:
-            now = time.monotonic()
-            self._prune_token_window(now)
-            if len(self.request_timestamps) < self.rpm:
-                break
-            oldest_req = self.request_timestamps[0]
-            wait_rpm = max(0.5, 60.2 - (now - oldest_req))
-            print(f"    {_dim(f'[RPM Sync] {len(self.request_timestamps)}/{self.rpm} requests in last 60s — waiting {wait_rpm:.1f}s...')}", flush=True)
-            time.sleep(wait_rpm)
-
-        if estimated_tokens > 0:
             while True:
-                now = time.monotonic()
-                self._prune_token_window(now)
-                used_tpm = sum(tok for _, tok in self.token_history)
-                if used_tpm == 0 or (used_tpm + estimated_tokens <= self.tpm_limit):
-                    break
-                oldest_ts = self.token_history[0][0]
-                wait_tpm = max(1.0, 62.5 - (now - oldest_ts))
-                print(
-                    f"    {_dim(f'[TPM Sync] Token window near limit ({used_tpm:,}/{self.tpm_limit:,} TPM) — pausing {wait_tpm:.1f}s...')}",
-                    flush=True
-                )
-                time.sleep(wait_tpm)
+                with self._lock:
+                    now = time.monotonic()
+                    self._prune_token_window(now)
+                    if len(self.request_timestamps) < self.rpm:
+                        break
+                    wait_rpm = max(0.5, 60.2 - (now - self.request_timestamps[0]))
+                    n_req = len(self.request_timestamps)
+                print(f"    {_dim(f'[RPM Sync] {n_req}/{self.rpm} requests in last 60s — waiting {wait_rpm:.1f}s...')}", flush=True)
+                time.sleep(wait_rpm)
 
-        now = time.monotonic()
-        self.last_call_start = now
-        self.request_timestamps.append(now)
+            if estimated_tokens > 0:
+                while True:
+                    with self._lock:
+                        now = time.monotonic()
+                        self._prune_token_window(now)
+                        used_tpm = sum(tok for _, tok in self.token_history)
+                        if used_tpm == 0 or (used_tpm + estimated_tokens <= self.tpm_limit):
+                            break
+                        wait_tpm = max(1.0, 62.5 - (now - self.token_history[0][0]))
+                    print(
+                        f"    {_dim(f'[TPM Sync] Token window near limit ({used_tpm:,}/{self.tpm_limit:,} TPM) — pausing {wait_tpm:.1f}s...')}",
+                        flush=True
+                    )
+                    time.sleep(wait_tpm)
+
+            with self._lock:
+                now = time.monotonic()
+                self.last_call_start = now
+                self.request_timestamps.append(now)
 
 
 def normalize_text_for_matching(text: str) -> str:
@@ -1138,6 +1183,43 @@ def upload_file_safely(client: Any, file_path: Path, max_retries: int = 4) -> An
                     time.sleep((6.0 * (1.5 ** attempt)) + random.uniform(1.0, 3.0))
                 else:
                     raise
+
+
+# Gemini uploads kept for the whole article: the follow-up calls that complete its records
+# reuse them instead of sending the file again. release_uploads() deletes them afterwards.
+_UPLOAD_CACHE: Dict[str, Any] = {}
+_UPLOAD_LOCK = threading.Lock()
+
+
+def _upload_key(file_path: Path) -> str:
+    return str(Path(file_path).resolve())
+
+
+def is_uploaded(file_path: Path) -> bool:
+    with _UPLOAD_LOCK:
+        return _upload_key(file_path) in _UPLOAD_CACHE
+
+
+def upload_cached(client: Any, file_path: Path) -> Any:
+    key = _upload_key(file_path)
+    with _UPLOAD_LOCK:
+        up = _UPLOAD_CACHE.get(key)
+    if up is None:
+        up = upload_file_safely(client, file_path)
+        with _UPLOAD_LOCK:
+            _UPLOAD_CACHE[key] = up
+    return up
+
+
+def release_uploads(client: Any, paths: List[Path]) -> None:
+    for fp in paths:
+        with _UPLOAD_LOCK:
+            up = _UPLOAD_CACHE.pop(_upload_key(fp), None)
+        if up is not None and client is not None:
+            try:
+                client.files.delete(name=up.name)
+            except Exception:
+                pass
 
 
 def match_item_to_paper(item: Dict[str, Any], batch: List[Tuple[Path, List[Path]]]) -> Optional[str]:
@@ -1975,6 +2057,7 @@ MANDATORY RULES FOR COMPLETE READING WITHOUT SKIPPING ANY DOCUMENT OR RECORD:
 
 
 _GEMINI_PROMPT_CACHE: Dict[Tuple[str, str], Optional[str]] = {}
+_GEMINI_PROMPT_CACHE_LOCK = threading.Lock()
 
 
 def _get_gemini_prompt_cache_name(client: Any, model: str, system_prompt: str) -> Optional[str]:
@@ -1982,6 +2065,11 @@ def _get_gemini_prompt_cache_name(client: Any, model: str, system_prompt: str) -
     if not system_prompt or len(system_prompt) < 4200:
         return None
     cache_key = (model, hashlib.sha256(system_prompt.encode("utf-8", errors="ignore")).hexdigest()[:16])
+    with _GEMINI_PROMPT_CACHE_LOCK:
+        return _create_gemini_prompt_cache(client, model, system_prompt, cache_key)
+
+
+def _create_gemini_prompt_cache(client: Any, model: str, system_prompt: str, cache_key: Tuple[str, str]) -> Optional[str]:
     if cache_key in _GEMINI_PROMPT_CACHE:
         return _GEMINI_PROMPT_CACHE[cache_key]
     try:
@@ -2026,9 +2114,8 @@ def _gemini_add_document(client: Any, fpath: Path, content_parts: List[Any], upl
 
 def retry_after_api_error(err: Any, attempt: int, max_retries: int, err_text: str = "", retry_after: Optional[str] = None) -> bool:
     """Records an API error; waits with exponential backoff and returns True if another attempt is left."""
-    global LAST_API_ERROR
     cat, detail = describe_api_error(err)
-    LAST_API_ERROR = f"{cat}: {detail}"
+    _TS.last_api_error = f"{cat}: {detail}"
     if attempt < max_retries - 1:
         wait_s = compute_backoff_seconds(err_text or str(err), attempt, retry_after_header=retry_after)
         _log_warn(f"{cat} (Attempt {attempt + 1}/{max_retries})", f"{detail} Exponential backoff: {wait_s:.1f}s...")
@@ -2039,21 +2126,20 @@ def retry_after_api_error(err: Any, attempt: int, max_retries: int, err_text: st
 
 
 def process_batch_with_gemini(client: Any, model: str, batch: List[Tuple[Path, List[Path]]], system_prompt: str, rate_limiter: RateLimiter, max_retries: int = 4, extra_instruction: str = "") -> Optional[Dict[str, Any]]:
-    global LAST_API_ERROR
     uploaded_files = []
     content_parts: List[Any] = []
     try:
         for pkg_idx, (main_path, supplement_paths) in enumerate(batch, 1):
             clean_main = sanitize_filename_for_upload(main_path.name)
             if main_path.suffix.lower() in NATIVE_UPLOAD_EXTENSIONS:
-                _log_step(f"Step 1/3 · Uploading ({pkg_idx}/{len(batch)})", f"{clean_main}")
+                verb = "Reusing upload" if is_uploaded(main_path) else "Uploading"
+                _log_step(f"Step 1/3 · {verb} ({pkg_idx}/{len(batch)})", f"{clean_main}")
                 try:
-                    up = upload_file_safely(client, main_path)
-                    uploaded_files.append(up)
+                    up = upload_cached(client, main_path)
                     content_parts.append(up)
                 except Exception as e:
                     cat, detail = describe_api_error(e)
-                    LAST_API_ERROR = f"Upload failed ({cat}): {detail}"
+                    _TS.last_api_error = f"Upload failed ({cat}): {detail}"
                     _log_err(f"Could not upload '{clean_main}' — {cat}", detail)
                     return None
             else:
@@ -2065,10 +2151,9 @@ def process_batch_with_gemini(client: Any, model: str, batch: List[Tuple[Path, L
                     _log_step("Step 1/3 · Supplement", f"{clean_supp} (converted to text)")
                     _gemini_add_document(client, s_path, content_parts, uploaded_files)
                     continue
-                _log_step("Step 1/3 · Supplement", f"{clean_supp}")
+                _log_step("Step 1/3 · Supplement", f"{clean_supp}" + (" (reusing upload)" if is_uploaded(s_path) else ""))
                 try:
-                    up = upload_file_safely(client, s_path)
-                    uploaded_files.append(up)
+                    up = upload_cached(client, s_path)
                     content_parts.append(up)
                 except Exception as e:
                     cat, detail = describe_api_error(e)
@@ -2147,7 +2232,7 @@ def process_batch_with_gemini(client: Any, model: str, batch: List[Tuple[Path, L
                 rate_limiter.record_request_duration(time.monotonic() - start_gen_t)
                 err_msg = str(e)
                 cat, detail = describe_api_error(err_msg)
-                LAST_API_ERROR = f"{cat}: {detail}"
+                _TS.last_api_error = f"{cat}: {detail}"
                 if cache_name and ("cachedcontent" in err_msg.lower() or "cached_content" in err_msg.lower() or "not found" in err_msg.lower()):
                     cache_name = None
                     _GEMINI_PROMPT_CACHE.pop(
@@ -2169,7 +2254,7 @@ def process_batch_with_gemini(client: Any, model: str, batch: List[Tuple[Path, L
                 rate_limiter.record_request_duration(time.monotonic() - start_gen_t)
                 if len(batch) > 1 and any(k in str(e).lower() for k in ["timeout", "timed out", "unterminated", "eof"]):
                     cat, detail = describe_api_error(e)
-                    LAST_API_ERROR = f"{cat}: {detail}"
+                    _TS.last_api_error = f"{cat}: {detail}"
                     _log_warn(f"{cat} on multi-article batch", "Will split and retry each article individually for reliability.")
                     return None
                 if not retry_after_api_error(e, attempt, max_retries):
@@ -2285,7 +2370,6 @@ def process_batch_with_claude(api_key: str, model: str, batch: List[Tuple[Path, 
 
 
 def process_batch_with_openai(api_key: str, model: str, batch: List[Tuple[Path, List[Path]]], system_prompt: str, rate_limiter: RateLimiter, base_url: str = "https://api.openai.com/v1", timeout_sec: int = 300, max_retries: int = 4, prefer_text_pdf: bool = False, extra_instruction: str = "") -> Optional[Dict[str, Any]]:
-    global LAST_API_ERROR
     _log_step("Step 1/3 · Preparing", f"Preparing {len(batch)} article package(s)...")
     full_instruction = build_batch_instruction(batch, system_prompt) + extra_instruction
 
@@ -2340,7 +2424,7 @@ def process_batch_with_openai(api_key: str, model: str, batch: List[Tuple[Path, 
             if resp.status_code in (429, 500, 502, 503):
                 if resp.status_code == 429 and any(k in resp.text.lower() for k in ("per day", "daily", "rpd")):
                     cat, detail = describe_api_error(f"HTTP {resp.status_code}")
-                    LAST_API_ERROR = f"{cat}: {detail}"
+                    _TS.last_api_error = f"{cat}: {detail}"
                     EXHAUSTED_MODELS.add(model)
                     _log_warn(f"Daily Quota Reached for '{model}'", "Rolling over to backup model if configured.")
                     return None
@@ -2366,7 +2450,6 @@ def process_batch_with_openai(api_key: str, model: str, batch: List[Tuple[Path, 
 
 
 def process_batch(provider: str, api_key: str, gemini_client: Any, model: str, batch: List[Tuple[Path, List[Path]]], system_prompt: str, rate_limiter: RateLimiter, base_url: str = "", timeout_sec: int = 300, fallback_models: Optional[List[str]] = None, extra_instruction: str = "") -> Optional[Dict[str, Any]]:
-    global LAST_USED_MODEL
     models_to_try = [model] + [m for m in (fallback_models or []) if m and m != model]
     active_models = [m for m in models_to_try if m not in EXHAUSTED_MODELS]
     if not active_models:
@@ -2386,7 +2469,7 @@ def process_batch(provider: str, api_key: str, gemini_client: Any, model: str, b
             url = base_url or PROVIDER_DEFAULT_URLS.get(provider, "https://api.openai.com/v1")
             result = process_batch_with_openai(api_key, current_model, batch, system_prompt, rate_limiter, base_url=url, timeout_sec=timeout_sec, prefer_text_pdf=(provider in ("deepseek", "custom")), extra_instruction=extra_instruction)
         if result is not None:
-            LAST_USED_MODEL = f"{provider} / {current_model}"
+            _TS.last_used_model = f"{provider} / {current_model}"
             return result
     if all(m in EXHAUSTED_MODELS for m in models_to_try):
         rate_limiter.state["requests_today"] = rate_limiter.daily_limit
@@ -2730,7 +2813,7 @@ class ExcelManager:
 
     def append_data(self, extraction_result: Dict[str, Any], main_path: Path, supplement_paths: List[Path], model_used: str = ""):
         wb = openpyxl.load_workbook(self.excel_path)
-        model_label = model_used or LAST_USED_MODEL or f"{DEFAULT_PROVIDER} / {DEFAULT_MODEL}"
+        model_label = model_used or _TS.last_used_model or f"{DEFAULT_PROVIDER} / {DEFAULT_MODEL}"
         try:
             raw_records = extraction_result.get("Database", [])
             if not isinstance(raw_records, list):
@@ -3117,6 +3200,7 @@ def main():
     parser.add_argument("--daily-limit", type=int, default=FREE_TIER_DAILY_LIMIT)
     parser.add_argument("--rpm", type=int, default=FREE_TIER_RPM)
     parser.add_argument("--tpm", type=int, default=FREE_TIER_TPM)
+    parser.add_argument("--workers", type=int, default=0, help="Articles extracted at the same time (0 = automatic)")
     parser.add_argument("--audit-sample", action="store_true")
     parser.add_argument("--audit-percent", type=int, default=AUDIT_SAMPLE_PERCENT)
     parser.add_argument("--audit-seed", type=int, default=42)
@@ -3215,6 +3299,12 @@ def main():
     print(f"    {_dim('AI Engine   ')} {_bold(args.provider.upper())} {_dim('→')} {_brand(args.model)}   {_dim('(Fallback: ' + (', '.join(fallback_list) if fallback_list else 'Disabled') + ')')}")
     print(f"    {_dim('Queue       ')} {_ok(f'{already_done} done')}  {_dim('·')}  {_bold(f'{len(pending_papers)} queued')}  {_dim(f'({len(batches)} batch(es))')}")
     print(f"    {_dim('Output      ')} {args.output}  {_dim('(+ .csv copy)')}")
+    workers = int(args.workers or 0)
+    if workers <= 0:
+        workers = min(AUTO_PARALLEL_CAP, max(1, int(args.rpm) // 3))
+    workers = max(1, min(MAX_PARALLEL_ARTICLES, workers, len(batches) or 1))
+    if workers > 1:
+        print(f"    {_dim('Parallel    ')} {_bold(f'{workers} articles at a time')}  {_dim(f'(within {args.rpm} requests/min · lines tagged [#batch])')}")
     print()
     print(_divider())
 
@@ -3240,72 +3330,109 @@ def main():
             eta_label = _dim("ETA: calculating...")
         return f"{bar}  {_dim(f'· Batches {done_batches}/{total_batches} ·')}  {eta_label}"
 
-    for b_idx, batch in enumerate(batches, 1):
-        if PAUSE_REQUESTED:
-            stop_reason = "paused"
-            break
-        if stop_dt and datetime.datetime.now() >= stop_dt:
-            stop_reason = "scheduled_stop"
-            break
-        if not rate_limiter.can_make_request():
-            stop_reason = "daily_limit"
-            break
+    def _ai_for(main_path: Path, supps: List[Path]) -> Any:
+        return lambda extra: process_batch(
+            args.provider, api_key, gemini_client, args.model, [(main_path, supps)], system_prompt, rate_limiter,
+            args.base_url, args.timeout_sec, fallback_list, extra_instruction=extra)
 
-        print()
-        print(f"  {_bold(f'BATCH {b_idx}/{total_batches}')}   {_overall_progress_line(batches_completed)}")
-        for p_idx, (m_path, s_paths) in enumerate(batch, 1):
-            s_list = ", ".join(sanitize_filename_for_upload(s.name) for s in s_paths) if s_paths else "None"
-            print(f"    {_dim(f'Article {p_idx}:')} {_bold(sanitize_filename_for_upload(m_path.name))}   {_dim(f'(Supplements: {s_list})')}")
-        print()
-
+    def _run_batch(b_idx: int, batch: List[Tuple[Path, List[Path]]]) -> Tuple[Optional[List[Tuple[Path, List[Path], Optional[Dict[str, Any]]]]], str, str]:
+        """Worker thread: asks the AI for one batch and completes its records. Returns
+        (papers, failure reason, model used); the main thread writes Excel and the state."""
+        _TS.tag = _dim(f"[#{b_idx}]") if workers > 1 else ""
+        _TS.last_api_error = ""
+        _TS.last_used_model = ""
         try:
             batch_ext = process_batch(args.provider, api_key, gemini_client, args.model, batch, system_prompt, rate_limiter, args.base_url, args.timeout_sec, fallback_list)
             if not batch_ext:
-                reason = LAST_API_ERROR or "AI provider returned an empty or failed response"
-                if len(batch) > 1:
-                    _log_warn(f"Batch {b_idx} did not complete ({reason[:120]})", "Queued these articles to be retried individually at the end of the run.")
-                    skipped_for_retry.extend(batch)
-                else:
-                    fn0 = batch[0][0].name
-                    record_failed_file(args.failed_file, fn0, reason)
-                    failed_session.append((fn0, reason))
-                    _log_err(f"Failed: '{sanitize_filename_for_upload(fn0)}'", f"{reason} (Saved to failed log — retry later via Option [3])")
-                continue
-
+                return None, _TS.last_api_error or "AI provider returned an empty or failed response", ""
             per_paper = split_batch_extraction_by_paper(batch_ext, batch)
+            papers: List[Tuple[Path, List[Path], Optional[Dict[str, Any]]]] = []
             for main_path, supps in batch:
-                fn = main_path.name
-                pdata = per_paper.get(fn, {})
+                pdata = per_paper.get(main_path.name, {})
                 if not pdata.get("Screening") and not pdata.get("Database") and len(batch) > 1:
-                    _log_warn(f"No data returned for '{sanitize_filename_for_upload(fn)}' in batch", "Queued for an individual retry.")
-                    skipped_for_retry.append((main_path, supps))
+                    papers.append((main_path, supps, None))  # retried on its own later
                     continue
-                pdata = complete_missing_records(pdata, main_path, lambda extra, _m=main_path, _s=supps: process_batch(
-                    args.provider, api_key, gemini_client, args.model, [(_m, _s)], system_prompt, rate_limiter,
-                    args.base_url, args.timeout_sec, fallback_list, extra_instruction=extra))
-                _log_step("Step 3/3 · Saving", f"Writing '{sanitize_filename_for_upload(fn)}' to Excel & CSV...")
-                excel_manager.append_data(pdata, main_path, supps, model_used=LAST_USED_MODEL or f"{args.provider} / {args.model}")
-                rate_limiter.state["processed_files"][fn] = datetime.datetime.now().isoformat()
-                rate_limiter.state["last_completed_article"] = fn
-                rate_limiter.save_state()
-                clear_failed_file(args.failed_file, fn)
-                processed_count += 1
-                n_rec = len(pdata.get("Database", []))
-                _log_ok(f"Saved '{sanitize_filename_for_upload(fn)}' — {_bold(f'{n_rec} record(s)')} written")
+                papers.append((main_path, supps, complete_missing_records(pdata, main_path, _ai_for(main_path, supps))))
+            return papers, "", _TS.last_used_model
+        finally:
+            release_uploads(gemini_client, [fp for m, sp in batch for fp in [m] + list(sp)])
+            _TS.tag = ""
 
-            batches_completed += 1
-            print(f"  {_dim(f'Batch {b_idx}/{total_batches} finished')}  {_overall_progress_line(batches_completed)}")
-            print(_divider())
-        except Exception as e:
-            cat, detail = describe_api_error(e)
-            _log_err(f"Unexpected Batch Error ({cat})", detail)
-            if len(batch) > 1:
-                _log_warn("Recovering batch", "Queued these articles for individual retry.")
-                skipped_for_retry.extend(batch)
-            else:
-                fn0 = batch[0][0].name
-                record_failed_file(args.failed_file, fn0, f"{cat}: {detail}")
-                failed_session.append((fn0, f"{cat}: {detail}"))
+    batch_queue = iter(enumerate(batches, 1))
+    in_flight: Dict[Any, Tuple[int, List[Tuple[Path, List[Path]]]]] = {}
+    pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="aldet-article")
+    try:
+        while True:
+            while len(in_flight) < workers and stop_reason == "completed":
+                if PAUSE_REQUESTED:
+                    stop_reason = "paused"
+                    break
+                if stop_dt and datetime.datetime.now() >= stop_dt:
+                    stop_reason = "scheduled_stop"
+                    break
+                if not rate_limiter.can_make_request():
+                    stop_reason = "daily_limit"
+                    break
+                nxt = next(batch_queue, None)
+                if nxt is None:
+                    break
+                b_idx, batch = nxt
+                print()
+                print(f"  {_bold(f'BATCH {b_idx}/{total_batches}')}   {_overall_progress_line(batches_completed)}")
+                for p_idx, (m_path, s_paths) in enumerate(batch, 1):
+                    s_list = ", ".join(sanitize_filename_for_upload(s.name) for s in s_paths) if s_paths else "None"
+                    print(f"    {_dim(f'Article {p_idx}:')} {_bold(sanitize_filename_for_upload(m_path.name))}   {_dim(f'(Supplements: {s_list})')}")
+                print()
+                in_flight[pool.submit(_run_batch, b_idx, batch)] = (b_idx, batch)
+            if not in_flight:
+                break
+            # Short timeout: keeps Ctrl+C / the Pause button responsive while workers run.
+            finished, _ = wait(list(in_flight), timeout=0.5, return_when=FIRST_COMPLETED)
+            for fut in finished:
+                b_idx, batch = in_flight.pop(fut)
+                try:
+                    papers, reason, model_used = fut.result()
+                except Exception as e:
+                    cat, detail = describe_api_error(e)
+                    _log_err(f"Unexpected Batch Error ({cat})", detail)
+                    if len(batch) > 1:
+                        _log_warn("Recovering batch", "Queued these articles for individual retry.")
+                        skipped_for_retry.extend(batch)
+                    else:
+                        fn0 = batch[0][0].name
+                        record_failed_file(args.failed_file, fn0, f"{cat}: {detail}")
+                        failed_session.append((fn0, f"{cat}: {detail}"))
+                    continue
+                if papers is None:
+                    if PAUSE_REQUESTED or not rate_limiter.can_make_request():
+                        continue  # stopped, not failed: the articles stay queued for the next run
+                    if len(batch) > 1:
+                        _log_warn(f"Batch {b_idx} did not complete ({reason[:120]})", "Queued these articles to be retried individually at the end of the run.")
+                        skipped_for_retry.extend(batch)
+                    else:
+                        fn0 = batch[0][0].name
+                        record_failed_file(args.failed_file, fn0, reason)
+                        failed_session.append((fn0, reason))
+                        _log_err(f"Failed: '{sanitize_filename_for_upload(fn0)}'", f"{reason} (Saved to failed log — retry later via Option [3])")
+                    continue
+                for main_path, supps, pdata in papers:
+                    fn = main_path.name
+                    if pdata is None:
+                        _log_warn(f"No data returned for '{sanitize_filename_for_upload(fn)}' in batch", "Queued for an individual retry.")
+                        skipped_for_retry.append((main_path, supps))
+                        continue
+                    _log_step("Step 3/3 · Saving", f"Writing '{sanitize_filename_for_upload(fn)}' to Excel & CSV...")
+                    excel_manager.append_data(pdata, main_path, supps, model_used=model_used or f"{args.provider} / {args.model}")
+                    rate_limiter.mark_processed(fn)
+                    clear_failed_file(args.failed_file, fn)
+                    processed_count += 1
+                    n_rec = len(pdata.get("Database", []))
+                    _log_ok(f"Saved '{sanitize_filename_for_upload(fn)}' — {_bold(f'{n_rec} record(s)')} written")
+                batches_completed += 1
+                print(f"  {_dim(f'Batch {b_idx}/{total_batches} finished')}  {_overall_progress_line(batches_completed)}")
+                print(_divider())
+    finally:
+        pool.shutdown(wait=True)
 
     if skipped_for_retry and not PAUSE_REQUESTED:
         print()
@@ -3326,21 +3453,22 @@ def main():
                 continue
             print(f"\n    {_dim('Retrying individually:')} {_bold(sanitize_filename_for_upload(fn))}")
             try:
-                single_ext = process_batch(args.provider, api_key, gemini_client, args.model, [(main_path, supps)], system_prompt, rate_limiter, args.base_url, args.timeout_sec, fallback_list)
+                try:
+                    single_ext = process_batch(args.provider, api_key, gemini_client, args.model, [(main_path, supps)], system_prompt, rate_limiter, args.base_url, args.timeout_sec, fallback_list)
+                    if single_ext:
+                        single_ext = complete_missing_records(single_ext, main_path, _ai_for(main_path, supps))
+                finally:
+                    release_uploads(gemini_client, [main_path] + list(supps))
                 if single_ext:
-                    single_ext = complete_missing_records(single_ext, main_path, lambda extra, _m=main_path, _s=supps: process_batch(
-                        args.provider, api_key, gemini_client, args.model, [(_m, _s)], system_prompt, rate_limiter,
-                        args.base_url, args.timeout_sec, fallback_list, extra_instruction=extra))
                     _log_step("Step 3/3 · Saving", f"Writing '{sanitize_filename_for_upload(fn)}' to Excel & CSV...")
-                    excel_manager.append_data(single_ext, main_path, supps, model_used=LAST_USED_MODEL or f"{args.provider} / {args.model}")
-                    rate_limiter.state["processed_files"][fn] = datetime.datetime.now().isoformat()
-                    rate_limiter.save_state()
+                    excel_manager.append_data(single_ext, main_path, supps, model_used=_TS.last_used_model or f"{args.provider} / {args.model}")
+                    rate_limiter.mark_processed(fn)
                     clear_failed_file(args.failed_file, fn)
                     processed_count += 1
                     n_rec = len(single_ext.get("Database", []))
                     _log_ok(f"Recovered '{sanitize_filename_for_upload(fn)}' — {_bold(f'{n_rec} record(s)')} saved")
                 else:
-                    reason = LAST_API_ERROR or "Individual retry returned no data"
+                    reason = _TS.last_api_error or "Individual retry returned no data"
                     record_failed_file(args.failed_file, fn, reason)
                     failed_session.append((fn, reason))
                     _log_err(f"Still failed: '{sanitize_filename_for_upload(fn)}'", reason)
