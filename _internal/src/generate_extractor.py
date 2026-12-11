@@ -19,7 +19,7 @@ The generated script:
       3. Dictionary (variable metadata and definitions)
       4. Screening  (file inventory, inclusion/exclusion, DOI/title duplicate block)
       5. Evidence   (full per-value provenance and audit trail)
-      6. Audit      (created upon 100% or Pilot completion: full copied Database rows
+      6. Audit      (created in the app's Audit & Results step: full copied Database rows
                      + brown-headed Audit review columns with clickable dropdown)
 """
 
@@ -3609,10 +3609,10 @@ def main():
 
     print()
     print(_divider())
+    # The Audit sheet is never added here: the user creates it in the Audit & Results step,
+    # choosing the sample size, once the extraction is where they want it.
     if all_completed or pilot_completed:
-        sample_human_verification(excel_path=args.output, seed=args.audit_seed, percent=args.audit_percent)
-    else:
-        print(f"  {_dim(f'Audit sheet will be generated automatically once all articles finish (or anytime from Audit & Results).')}")
+        print(f"  {_dim('Next: open the Audit & Results step to create the Audit sheet (a random sample to check by hand).')}")
 
 
 if __name__ == "__main__":
