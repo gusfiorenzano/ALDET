@@ -44,6 +44,29 @@ def normalize_filename(name: str) -> str:
     return stem + ext.lower()
 
 
+# Small words left out of names built from a research topic (English, Portuguese, Spanish).
+_TOPIC_STOPWORDS = {
+    "a", "an", "the", "of", "in", "on", "at", "to", "for", "by", "with", "from", "and", "or", "as", "into",
+    "its", "their", "e", "g", "eg", "ie", "de", "da", "do", "das", "dos", "em", "na", "no", "nas", "nos",
+    "para", "com", "por", "pelo", "pela", "o", "os", "as", "um", "uma", "y", "el", "la", "los", "las",
+    "en", "con", "del", "al", "sobre", "entre",
+}
+
+
+def topic_slug(text: str, max_words: int = 5, max_chars: int = 40) -> str:
+    """Short file-name stem from a research topic:
+    'Effect of exercise on blood pressure in older adults' -> 'Effect_Exercise_Blood_Pressure_Older'."""
+    plain = "".join(ch for ch in unicodedata.normalize("NFKD", text or "") if not unicodedata.combining(ch))
+    words = [w for w in re.findall(r"[A-Za-z0-9]+", plain) if w.lower() not in _TOPIC_STOPWORDS]
+    out = ""
+    for w in words[:max_words]:
+        w = w if w.isupper() else w[:1].upper() + w[1:]
+        if len(out) + len(w) + 1 > max_chars:
+            break
+        out = f"{out}_{w}" if out else w
+    return out
+
+
 def _is_candidate(path: Path) -> bool:
     return path.is_file() and not path.name.startswith(".") and not path.name.startswith("~$")
 

@@ -568,9 +568,9 @@ class ColumnTableDelegate(QStyledItemDelegate):
         1: "Group, e.g. Outcomes",
         2: "Column name, e.g. Temperature (°C)",
         3: "Empty = automatic from the column name",
-        5: "e.g. Covalent; Physical_coating; None",
+        5: "e.g. Yes; No; Not_reported",
         6: "What goes in and what does NOT",
-        7: "e.g. Modification_type != None",
+        7: "e.g. Design = RCT",
     }
     TYPE_COLUMN = 4
 
@@ -697,6 +697,7 @@ class MainWindow(QMainWindow):
         self._ext_total_n: int = 0
         self._ext_output_name: str = ""
         self._ext_state_file: Optional[Path] = None
+        self._ext_pick_prompt: Optional[Path] = None  # newly saved prompt, selected on the Extraction page
         self._ext_failed_file: Optional[Path] = None
         self._ext_pause_file: Optional[Path] = None  # the running script watches it (see _send_pause_signal)
         self._ext_out_decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
@@ -1407,6 +1408,7 @@ class MainWindow(QMainWindow):
         self.wizard_filename = "prompt_data_extraction_custom.md"
         self.wizard_step = 0
         self.editor_current_docx = None
+        self._ext_pick_prompt = None
         self._clear_editor_silently()
         self.ext_log.clear()
         self._ext_log_file_path = None
@@ -2604,7 +2606,7 @@ class MainWindow(QMainWindow):
             lay, PAGE_DESIGNER,
             "Answer a few questions in plain words and ALDET writes the instructions (the <i>prompt</i>) for the AI. "
             "<b>Only steps 1 and 2 are needed</b>; the optional steps already have safe defaults. "
-            "Not sure where to start? Pick an <b>Example</b> below and click <b>Use</b>, then adapt it.",
+            "Every box shows a short example in grey: write your own answer in its place.",
         )
 
         bar = QHBoxLayout()
@@ -2612,7 +2614,7 @@ class MainWindow(QMainWindow):
         bar.addWidget(QLabel("Start from:"))
         self.cmb_start_from = FitComboBox()
         self.cmb_start_from.setToolTip(
-            "A ready-made template for your kind of study, a complete example, one of your saved prompts, or a blank form."
+            "One of your saved prompts or drafts, or a blank form."
         )
         btn_load = QPushButton("Use")
         btn_load.setToolTip("Fill the form with the choice on the left.")
@@ -2759,13 +2761,15 @@ class MainWindow(QMainWindow):
         self.inp_field = QLineEdit()
         self.inp_field.setPlaceholderText("e.g. Food Science, Nursing, Economics, Materials Science")
         self.inp_domain = QLineEdit()
-        self.inp_domain.setPlaceholderText("e.g. Pickering emulsions stabilized by lignin particles")
+        self.inp_domain.setPlaceholderText("e.g. Effect of physical exercise on blood pressure in older adults")
         self.inp_goal = self._lines_box(
-            "e.g. Compare how particle size and concentration change the stability of the emulsions."
+            "e.g. Compare how the type, dose and duration of the intervention change the main outcome."
         )
         self.cmb_analysis = FitComboBox()
         for key, (label, _) in prompt_builder.INTENDED_ANALYSIS.items():
             self.cmb_analysis.addItem(label, key)
+        self.inp_field.textChanged.connect(self._autofill_file_names)
+        self.inp_domain.textChanged.connect(self._autofill_file_names)
         f = QFormLayout()
         f.setSpacing(10)
         f.addRow("Your research area:", self.inp_field)
@@ -2783,7 +2787,7 @@ class MainWindow(QMainWindow):
             "parentheses) and, in plain words, what the AI should write there. The AI fills only these columns. "
             "<span style='color:#94A3B8;'>Title, authors, year, DOI and IDs are added automatically: no need to list them.</span>",
             ["Temperature (°C)  →  The temperature of the test, as a single number.",
-             "Lignin source  →  The plant or industrial process the lignin came from (e.g. kraft, organosolv)."],
+             "Country  →  The country where the data were collected, exactly as written in the article."],
         )
         # Column 0 holds a checkbox per row; the others are the column definition (one schema row).
         self.tbl_cols = QTableWidget(0, len(self.COL_HEADERS))
@@ -2796,7 +2800,7 @@ class MainWindow(QMainWindow):
             (self.COL_KEY, "JSON key the AI writes. Filled from the column name (grey) unless you type your own."),
             (self.COL_TYPE, "text, number (decimal) or integer. Number columns accept a single number only: no units, ±, ranges."),
             (self.COL_ALLOWED, "Closed list of values separated by '; '. Empty = free text or number."),
-            (self.COL_REQ, "Optional condition checked by ALDET, e.g. 'Modification_type != None', 'Design = RCT' or 'Dose filled'."),
+            (self.COL_REQ, "Optional condition checked by ALDET, e.g. 'Design = RCT', 'Comparator != None' or 'Dose filled'."),
         ):
             self.tbl_cols.horizontalHeaderItem(c).setToolTip(tip)
         hh = self.tbl_cols.horizontalHeader()
@@ -2827,9 +2831,6 @@ class MainWindow(QMainWindow):
         self.btn_rem_cols = QPushButton("Remove Checked")
         self.btn_rem_cols.setToolTip("Removes the checked columns (or, if none is checked, the selected rows).")
         self.btn_rem_cols.clicked.connect(self._remove_selected_col_rows)
-        b_import = QPushButton("Import from File…")
-        b_import.setToolTip("Reads the COLUMNS tables of a Markdown prompt (e.g. one written by hand) into this table.")
-        b_import.clicked.connect(self.action_import_md_columns)
         b_add_c.setObjectName("PrimaryBtn")
         self.chk_cols_advanced = QCheckBox("Show advanced settings")
         self.chk_cols_advanced.setToolTip(
@@ -2846,7 +2847,6 @@ class MainWindow(QMainWindow):
         col_btns.addWidget(self.chk_cols_all)
         col_btns.addStretch(1)
         col_btns.addWidget(self.chk_cols_advanced)
-        col_btns.addWidget(b_import)
         l.addLayout(col_btns)
         l.addWidget(self.tbl_cols, 1)
         l.addWidget(self.lbl_cols_count)
@@ -2864,16 +2864,24 @@ class MainWindow(QMainWindow):
             optional=True,
         )
         self.inp_unit = QLineEdit()
-        self.inp_unit.setPlaceholderText("e.g. tested emulsion formulation")
+        self.inp_unit.setPlaceholderText("e.g. patient group, tested sample, interview participant, policy case")
         self.inp_prefix = QLineEdit()
+        self.inp_prefix.setPlaceholderText("REC")
         self.inp_prefix.setMaximumWidth(160)
         self.cmb_arm_split = FitComboBox()
         self.cmb_arm_split.addItem("One row for EVERY group, dose & condition (Recommended)", "disaggregate_all")
         self.cmb_arm_split.addItem("Only primary groups + controls", "primary_and_control")
         self.cmb_arm_split.addItem("One summary row per article", "study_level_summary")
-        self.inp_newrow = self._lines_box("A new row is created when ... changes")
-        self.inp_notnewrow = self._lines_box("NOT a new row: e.g. the same sample measured over time, replicates")
-        self.inp_special = self._lines_box("Special cases, one rule per line: controls, failed results, later processing stages...")
+        self.inp_newrow = self._lines_box(
+            "e.g. the dose, the material or the patient group changes. Empty = a general rule that fits any study."
+        )
+        self.inp_notnewrow = self._lines_box(
+            "e.g. the same sample measured at several times; replicates. Empty = a general rule that fits any study."
+        )
+        self.inp_special = self._lines_box(
+            "One rule per line, e.g. Keep control groups as their own rows. "
+            "Empty = general rules (controls, null results, missing data)."
+        )
         f = QFormLayout()
         f.setSpacing(8)
         f.addRow("One row = one:", self.inp_unit)
@@ -2892,14 +2900,14 @@ class MainWindow(QMainWindow):
             4, "Which articles count for your review?",
             "Articles that do not fit are skipped and listed in the <b>Screening</b> sheet, so you can check them. "
             "Leave a box empty to keep the default shown in grey.",
-            ["Include: experimental studies that measure emulsion stability.",
-             "Skip: review articles, patents, studies without lignin.",
-             "Borderline: dissolved (non-particle) lignin only -> skip"],
+            ["Include: original studies that measure the outcome you are studying.",
+             "Skip: review articles, editorials, conference abstracts.",
+             "Borderline: only a subgroup matches your topic -> include, extract that subgroup only"],
             optional=True,
         )
         self.inp_inc = self._lines_box("Default if empty: primary studies reporting original findings on the topic.")
         self.inp_exc = self._lines_box("Default if empty: reviews without original data, editorials, and off-topic studies.")
-        self.inp_borderline = self._lines_box("e.g. Dissolved (non-particulate) lignin only -> Out of scope")
+        self.inp_borderline = self._lines_box("e.g. Only the abstract is available -> Out of scope")
         for label, box in (("Include articles that:", self.inp_inc), ("Skip articles that:", self.inp_exc),
                            ("Doubtful cases, one per line as 'case -> decision':", self.inp_borderline)):
             l.addWidget(QLabel(label))
@@ -2920,12 +2928,18 @@ class MainWindow(QMainWindow):
         self.cmb_rigor.addItem("Strict literal only — zero inference (Recommended)", "strict_literal")
         self.cmb_rigor.addItem("Allow exact calculations (formula noted)", "deterministic_math")
         self.cmb_rigor.addItem("Anchored qualitative synthesis (each tied to a verbatim quote)", "qualitative_synthesis")
-        self.inp_assumptions = self._lines_box("Never assume ... (e.g. room temperature = 25 °C)")
-        self.inp_confusable = self._lines_box("Measurement A vs. measurement B (e.g. particle size vs. droplet size)")
-        self.inp_domain_rules = self._lines_box(
-            "e.g. Interfacial failure = coalescence, free-oil release or breaking; creaming alone is not failure."
+        self.inp_assumptions = self._lines_box(
+            "e.g. Never assume 'room temperature' means 25 °C. Empty = general rules (no unstated defaults, "
+            "no outside knowledge)."
         )
-        self.inp_pitfalls = self._lines_box("Traps specific to your field")
+        self.inp_confusable = self._lines_box("Measurement A vs. measurement B (e.g. baseline value vs. follow-up value)")
+        self.inp_domain_rules = self._lines_box(
+            "e.g. Treatment failure = relapse or death within 12 months; loss to follow-up is not failure."
+        )
+        self.inp_pitfalls = self._lines_box(
+            "Traps specific to your field, e.g. Never mix values per person with values per household. "
+            "Empty = general rules (no cited results, no merged groups)."
+        )
         self.inp_fewshot = self._lines_box(
             "Optional worked example: a tricky source sentence and the exact values you expect."
         )
@@ -3076,7 +3090,8 @@ class MainWindow(QMainWindow):
             "The defaults are safe; skip them if unsure.\n"
             "6. Name the files and click Save Prompt.\n\n"
             "Tips\n"
-            "• Start from an Example or Template ('Start from' → Use) and change it to fit your research.\n"
+            "• Each box shows a grey example; empty optional boxes keep a safe default.\n"
+            "• To change a prompt you saved, pick it in 'Start from' and click Use.\n"
             "• Not finished? 'Save Draft' keeps your answers for later.\n"
             "• 'Preview' shows the full text the AI will receive.\n"
             "• Test on a few articles first, check the results, then improve the columns with errors.",
@@ -3185,7 +3200,9 @@ class MainWindow(QMainWindow):
         self.chk_cols_all.setEnabled(total > 0)
         self.btn_rem_cols.setText(f"Remove Checked ({n})" if n else "Remove Checked")
         if hasattr(self, "lbl_cols_count"):
-            txt = f"{total} column(s) · click a cell and type to edit"
+            txt = (f"{total} column(s) · click a cell and type to edit" if total else
+                   "<span style='color:#FBBF24;'>No columns yet.</span> Click <b>+ Add Column</b> and write your "
+                   "first one, like the examples above.")
             adv = self._cols_with_advanced_settings()
             if adv and hasattr(self, "chk_cols_advanced") and not self.chk_cols_advanced.isChecked():
                 txt += f" · <span style='color:#FBBF24;'>{adv} with advanced settings (hidden)</span>"
@@ -3216,52 +3233,6 @@ class MainWindow(QMainWindow):
                          cell(self.COL_GROUP) or prompt_builder.DEFAULT_GROUP, cell(self.COL_TYPE) or "text",
                          cell(self.COL_ALLOWED), cell(self.COL_REQ), key])
         return cols
-
-    def action_import_md_columns(self) -> None:
-        """Reads the COLUMNS tables of a Markdown prompt into the table (replace or add)."""
-        start = str(launcher.PROMPTS_DIR) if launcher.PROMPTS_DIR.exists() else str(Path.home())
-        path, _ = QFileDialog.getOpenFileName(self, "Import Columns from a Markdown Prompt", start, "Markdown prompt (*.md)")
-        if not path:
-            return
-        try:
-            rows = prompt_builder.parse_markdown_columns(Path(path).read_text(encoding="utf-8-sig"))
-        except Exception as e:
-            show_structured_error(self, "Import Columns", e, exc=e, open_logs_cb=self.open_developer_logs_tab)
-            return
-        auto = {h.lower() for h in prompt_builder.mandatory_headers()}
-        skipped = [r["header"] for r in rows if r["header"].lower() in auto]
-        rows = [r for r in rows if r["header"].lower() not in auto]
-        if not rows:
-            QMessageBox.information(
-                self, "No Columns Found",
-                "This file has no | Key | Excel_header | Type | Allowed | Rule | table with columns to import.",
-            )
-            return
-        box = QMessageBox(self)
-        box.setWindowTitle("Import Columns")
-        box.setIcon(QMessageBox.Question)
-        box.setText(f"{len(rows)} column(s) found in {Path(path).name}.")
-        box.setInformativeText(
-            (f"{len(skipped)} column(s) that ALDET adds by itself were skipped (IDs, bibliography, provenance).\n\n"
-             if skipped else "")
-            + "Replace the current columns, or add these after them (names already in the table are skipped)?"
-        )
-        b_rep = box.addButton("Replace", QMessageBox.AcceptRole)
-        b_add = box.addButton("Add", QMessageBox.ActionRole)
-        box.addButton(QMessageBox.Cancel)
-        box.exec()
-        if box.clickedButton() not in (b_rep, b_add):
-            return
-        if box.clickedButton() == b_rep:
-            self.tbl_cols.setRowCount(0)
-        present = {r[0].lower() for r in self._col_rows()}
-        for r in rows:
-            if r["header"].lower() in present:
-                continue
-            present.add(r["header"].lower())
-            self._add_col_row(r["header"], r["rule"], r["group"], r["type"], r["allowed"], r["required_if"], r["key"])
-        self._sync_col_checks()
-        self._refresh_wizard_save_status()
 
     def _on_select_all_cols(self) -> None:
         # A click on a partly checked box selects everything; otherwise it toggles.
@@ -3296,13 +3267,31 @@ class MainWindow(QMainWindow):
         self.btn_wiz_save.setProperty("attention", "true" if idx == last else "false")
         self.btn_wiz_save.style().unpolish(self.btn_wiz_save)
         self.btn_wiz_save.style().polish(self.btn_wiz_save)
-        if idx == last and self.inp_xlsx_name.text().strip() in ("", "Extracted_Research_Database"):
-            slug = re.sub(r"[^a-z0-9]+", "_", self.inp_domain.text().lower()).strip("_")[:35] or "research"
-            self.inp_xlsx_name.setText(f"Database_{slug}")
+        if idx == last:
+            self._autofill_file_names()
         for i, b in enumerate(self.step_pills):
             b.setProperty("active", "true" if i == idx else "false")
             b.style().unpolish(b)
             b.style().polish(b)
+
+    # Names that only stand in for a real one: the topic-based names replace them.
+    _PLACEHOLDER_XLSX = ("", "Extracted_Research_Database")
+    _PLACEHOLDER_PROMPT = ("", "prompt_data_extraction_custom")
+
+    def _autofill_file_names(self) -> None:
+        """Names the Excel table and the prompt after the topic (step 1) while the researcher has not
+        typed names of their own. A loaded prompt keeps its names, so its progress and files stay linked."""
+        slug = filenames.topic_slug(self.inp_domain.text()) or filenames.topic_slug(self.inp_field.text())
+        if not slug:
+            return
+        for field, placeholders, name in (
+            (self.inp_xlsx_name, self._PLACEHOLDER_XLSX, f"{slug}_Database"),
+            (self.inp_docx_name, self._PLACEHOLDER_PROMPT, f"{slug}_Prompt"),
+        ):
+            cur = field.text().strip()
+            if cur in placeholders or cur == str(field.property("autoName") or ""):
+                field.setText(name)
+                field.setProperty("autoName", name)
 
     def _wizard_signature(self) -> str:
         try:
@@ -3364,9 +3353,6 @@ class MainWindow(QMainWindow):
                 ed = datetime.datetime.fromtimestamp(cfg_p.stat().st_mtime).strftime("%d/%m/%Y %H:%M")
                 name = cfg_p.name[: -len(".config.json")]
                 self.cmb_start_from.addItem(f"My answers (no prompt yet): {name}  ({ed})", ("saved", str(cfg_p)))
-        for pk, pdata in prompt_builder.DOMAIN_PRESETS.items():
-            kind = "Example" if pk.endswith("_example") else "Template"
-            self.cmb_start_from.addItem(f"{kind}: {pdata['label']}", ("preset", pk))
         self.cmb_start_from.addItem("Blank form", ("blank", ""))
         if cur is not None:
             i = self.cmb_start_from.findData(cur)
@@ -3388,23 +3374,12 @@ class MainWindow(QMainWindow):
                 self.wizard_filename = cfg_p.with_suffix("").with_suffix(".md").name
                 self._load_cfg_into_wizard_widgets()
                 self.lbl_wiz_loaded.setText(f"Loaded {self.wizard_filename} — saving updates it.")
-            elif kind == "preset":
-                # Templates replace the discipline answers (rows, columns, pitfalls...) and keep the
-                # topic you already typed; worked examples fill every answer.
-                current, _ = self._collect_cfg_from_wizard_widgets()
-                self.wizard_cfg = prompt_builder.apply_preset(current, value)
-                self._load_cfg_into_wizard_widgets()
-                label = prompt_builder.DOMAIN_PRESETS.get(value, {}).get("label", value)
-                if value.endswith("_example"):
-                    self.lbl_wiz_loaded.setText(f"Example loaded: {label}. Adapt each answer to your research.")
-                else:
-                    self.lbl_wiz_loaded.setText(f"Template applied: {label}. Your topic answers were kept.")
             else:
                 self.wizard_cfg = prompt_builder.get_default_config()
                 self.wizard_filename = "prompt_data_extraction_custom.md"
                 self._load_cfg_into_wizard_widgets()
                 self.lbl_wiz_loaded.setText("Blank form.")
-            # A template or saved prompt already answers the topic: open it on its columns.
+            # A saved prompt already answers the topic: open it on its columns.
             self._goto_wizard_step(0 if kind == "blank" else self.WIZ_COLUMNS_STEP)
         except Exception as e:
             show_structured_error(self, "Load Prompt", e, exc=e, open_logs_cb=self.open_developer_logs_tab)
@@ -3429,9 +3404,13 @@ class MainWindow(QMainWindow):
         base = prompt_builder.get_default_config()
 
         def _own(key: str) -> str:
-            # Defaults are shown as grey placeholders, so the researcher never has to delete them first.
+            # Defaults stay out of the boxes (empty boxes keep them), so the researcher never has to delete them first.
             val = str(cfg.get(key, "") or "")
             return "" if val.strip() == str(base.get(key, "")).strip() else val
+
+        def _own_lines(key: str) -> str:
+            val = [str(v).strip() for v in (cfg.get(key) or [])] if not isinstance(cfg.get(key), str) else [cfg[key]]
+            return "" if val == [str(v).strip() for v in base.get(key, [])] else self._as_lines(val)
 
         self.inp_field.setText(_own("research_field"))
         self.inp_domain.setText(_own("research_domain"))
@@ -3441,12 +3420,12 @@ class MainWindow(QMainWindow):
         self.inp_exc.setPlainText(_own("exclusion_criteria"))
         self.inp_borderline.setPlainText(self._as_lines(cfg.get("borderline_cases", [])))
 
-        self.inp_unit.setText(cfg.get("unit_of_observation", ""))
-        self.inp_prefix.setText(cfg.get("record_id_prefix", "REC"))
+        self.inp_unit.setText(_own("unit_of_observation"))
+        self.inp_prefix.setText(_own("record_id_prefix"))
         self._set_combo_by_data(self.cmb_arm_split, cfg.get("arm_splitting_policy", "disaggregate_all"))
-        self.inp_newrow.setPlainText(cfg.get("new_row_triggers", base["new_row_triggers"]))
-        self.inp_notnewrow.setPlainText(cfg.get("not_new_row", base["not_new_row"]))
-        self.inp_special.setPlainText(self._as_lines(cfg.get("special_cases", base["special_cases"])))
+        self.inp_newrow.setPlainText(_own("new_row_triggers"))
+        self.inp_notnewrow.setPlainText(_own("not_new_row"))
+        self.inp_special.setPlainText(_own_lines("special_cases"))
 
         self.tbl_cols.setRowCount(0)
         for col in prompt_builder.get_schema_columns(cfg):
@@ -3462,7 +3441,7 @@ class MainWindow(QMainWindow):
             self._add_table_row(self.tbl_derived, [dname, drule])
 
         self._set_combo_by_data(self.cmb_rigor, cfg.get("extraction_rigor", "strict_literal"))
-        self.inp_assumptions.setPlainText(self._as_lines(cfg.get("forbidden_assumptions", base["forbidden_assumptions"])))
+        self.inp_assumptions.setPlainText(_own_lines("forbidden_assumptions"))
 
         self.chk_units.setChecked(bool(cfg.get("auto_convert_units", True)))
         self._set_combo_by_data(self.cmb_vocab, cfg.get("vocabulary_normalization", "controlled_synonyms"))
@@ -3473,11 +3452,14 @@ class MainWindow(QMainWindow):
         self._set_combo_by_data(self.cmb_supp, cfg.get("supplement_priority", "cross_check_prefer_tables"))
         self._set_combo_by_data(self.cmb_conflict, cfg.get("conflict_resolution", "flag_never_guess"))
 
-        self.inp_pitfalls.setPlainText(self._as_lines(cfg.get("custom_pitfalls", [])))
+        self.inp_pitfalls.setPlainText(_own_lines("custom_pitfalls"))
         self.inp_fewshot.setPlainText(cfg.get("few_shot_example", ""))
 
         self.inp_xlsx_name.setText(self._strip_ext(cfg.get("excel_filename", "Extracted_Research_Database.xlsx"), ".xlsx"))
         self.inp_docx_name.setText(self._strip_ext(self._strip_ext(self.wizard_filename, ".docx"), ".md"))
+        for field in (self.inp_xlsx_name, self.inp_docx_name):
+            field.setProperty("autoName", "")
+        self._autofill_file_names()  # only replaces placeholder names (blank form or draft)
         self._wiz_saved_sig = self._wizard_signature()
 
     def _collect_cfg_from_wizard_widgets(self) -> Tuple[Dict[str, Any], str]:
@@ -3496,10 +3478,10 @@ class MainWindow(QMainWindow):
         cfg["arm_splitting_policy"] = self.cmb_arm_split.currentData() or "disaggregate_all"
         cfg["new_row_triggers"] = " ".join(self.inp_newrow.toPlainText().split()) or cfg["new_row_triggers"]
         cfg["not_new_row"] = " ".join(self.inp_notnewrow.toPlainText().split()) or cfg["not_new_row"]
-        cfg["special_cases"] = self._from_lines(self.inp_special)
+        cfg["special_cases"] = self._from_lines(self.inp_special) or cfg["special_cases"]
 
         cols = self._col_rows()
-        cfg["custom_columns"] = cols if cols else cfg["custom_columns"]
+        cfg["custom_columns"] = cols
 
         cfg["confusable_measurements"] = self._from_lines(self.inp_confusable)
         cfg["domain_rules"] = self._from_lines(self.inp_domain_rules)
@@ -3511,7 +3493,7 @@ class MainWindow(QMainWindow):
 
         cfg["extraction_rigor"] = self.cmb_rigor.currentData() or "strict_literal"
         cfg["auto_create_new_columns"] = False  # the Markdown prompt is a closed schema
-        cfg["forbidden_assumptions"] = self._from_lines(self.inp_assumptions)
+        cfg["forbidden_assumptions"] = self._from_lines(self.inp_assumptions) or cfg["forbidden_assumptions"]
 
         cfg["auto_convert_units"] = self.chk_units.isChecked()
         cfg["vocabulary_normalization"] = self.cmb_vocab.currentData() or "controlled_synonyms"
@@ -3522,7 +3504,7 @@ class MainWindow(QMainWindow):
         cfg["supplement_priority"] = self.cmb_supp.currentData() or "cross_check_prefer_tables"
         cfg["conflict_resolution"] = self.cmb_conflict.currentData() or "flag_never_guess"
 
-        cfg["custom_pitfalls"] = self._from_lines(self.inp_pitfalls)
+        cfg["custom_pitfalls"] = self._from_lines(self.inp_pitfalls) or cfg["custom_pitfalls"]
         cfg["few_shot_example"] = " ".join(self.inp_fewshot.toPlainText().split())
 
         cfg["output_language"] = "English"  # all extracted text is always written in English
@@ -3581,6 +3563,14 @@ class MainWindow(QMainWindow):
 
     def action_save_wizard_prompt(self, quiet: bool = False) -> bool:
         """Saves the designer answers as a prompt. quiet=True skips the 'what next' dialog."""
+        if not self._col_rows():
+            QMessageBox.warning(
+                self, "No Columns Yet",
+                "Add at least one column in step 2: each one becomes a column of your Excel table.\n\n"
+                "Not finished? Use Save Draft to keep your answers for later.",
+            )
+            self._goto_wizard_step(self.WIZ_COLUMNS_STEP)
+            return False
         try:
             cfg, fname = self._collect_cfg_from_wizard_widgets()
             launcher.ensure_workspace_dirs()
@@ -3594,6 +3584,7 @@ class MainWindow(QMainWindow):
                 raise RuntimeError(f"Failed to compile extraction script from '{saved_docx.name}'.")
             self.wizard_filename = saved_docx.name
             self.editor_current_docx = saved_docx
+            self._ext_pick_prompt = saved_docx
             self.refresh_wizard_prompt_selector()
             self._wiz_saved_sig = self._wizard_signature()
             self._wiz_saved_name = saved_docx.name
@@ -3925,6 +3916,7 @@ class MainWindow(QMainWindow):
             if not launcher.generate_script_from_prompt(target_docx, script_path, settings):
                 raise RuntimeError(f"Saved text, but failed to compile extractor script from '{target_docx.name}'.")
             self.editor_current_docx = target_docx
+            self._ext_pick_prompt = target_docx
             self._editor_loaded_mtime = self._prompt_mtime(target_docx)
             self._editor_dirty = False
             self._populate_section_jump(raw)
@@ -3940,6 +3932,7 @@ class MainWindow(QMainWindow):
         if not launcher.generate_script_from_prompt(saved_docx, script_path, settings):
             raise RuntimeError(f"Saved text, but failed to compile extractor script from '{saved_docx.name}'.")
         self.editor_current_docx = saved_docx
+        self._ext_pick_prompt = saved_docx
         self._editor_dirty = False
         self._populate_section_jump(raw)
         QMessageBox.information(
@@ -4229,8 +4222,13 @@ class MainWindow(QMainWindow):
 
     def refresh_extract_page(self) -> None:
         n_art = len(launcher._list_input_article_files(launcher.ARTICLES_DIR))
+        n_read = launcher.count_reusable_article_reads()
+        read_txt = (
+            f"<b>{n_read}</b> already uploaded for this project <span style='color:#94A3B8;'>(every prompt "
+            "reuses them for up to 48 h, so they are not sent again)</span> &nbsp;·&nbsp; " if n_read else ""
+        )
         self.lbl_ext_articles_badge.setText(
-            f"<b>{n_art}</b> file(s) in Articles/ &nbsp;·&nbsp; "
+            f"<b>{n_art}</b> file(s) in Articles/ &nbsp;·&nbsp; {read_txt}"
             f"<a href='articles' style='color:#38BDF8;'>add or check files ({step_label(PAGE_ARTICLES)})</a>"
         )
 
@@ -4247,7 +4245,17 @@ class MainWindow(QMainWindow):
                 tags.append(f"{fail_n} failed")
             tag_str = f" · {' · '.join(tags)}" if tags else ""
             self.cmb_ext_prompt.addItem(f"{p.name}  [{origin} · {ed}{tag_str}]", str(p))
-        if cur_data:
+        # A prompt just saved in the Designer or the Editor is selected; otherwise the choice is kept.
+        picked = False
+        if self._ext_pick_prompt is not None:
+            want = self._ext_pick_prompt.resolve()
+            for i in range(self.cmb_ext_prompt.count()):
+                if Path(self.cmb_ext_prompt.itemData(i)).resolve() == want:
+                    self.cmb_ext_prompt.setCurrentIndex(i)
+                    picked = True
+                    break
+            self._ext_pick_prompt = None
+        if cur_data and not picked:
             idx = self.cmb_ext_prompt.findData(cur_data)
             if idx >= 0:
                 self.cmb_ext_prompt.setCurrentIndex(idx)
@@ -5192,8 +5200,11 @@ class MainWindow(QMainWindow):
         self.chk_manage_all.toggled.connect(
             lambda on: self._set_all_manage_checks(Qt.Checked if on else Qt.Unchecked)
         )
-        self.btn_clear_pdf_cache = QPushButton("Clear Cached PDF Texts (0)")
-        self.btn_clear_pdf_cache.setToolTip("Delete locally cached cleaned PDF texts stored in _internal/state/.pdf_cache/")
+        self.btn_clear_pdf_cache = QPushButton("Clear Article Read Cache")
+        self.btn_clear_pdf_cache.setToolTip(
+            "Articles already read for this project (texts in _internal/state/.pdf_cache/ and the record of "
+            "uploaded files). Every prompt of the project reuses them."
+        )
         self.btn_clear_pdf_cache.clicked.connect(self.action_clear_pdf_cache)
         b_del = QPushButton("Delete Checked Files")
         b_del.setObjectName("DangerBtn")
@@ -5283,23 +5294,27 @@ class MainWindow(QMainWindow):
 
         pdf_cache_dir = launcher.STATE_DIR / ".pdf_cache"
         cached_files = [f for f in pdf_cache_dir.glob("*.txt") if f.is_file()] if pdf_cache_dir.exists() else []
-        cache_kb = sum(f.stat().st_size for f in cached_files) / 1024.0
-        self.btn_clear_pdf_cache.setEnabled(len(cached_files) > 0)
-        self.btn_clear_pdf_cache.setText(f"Clear Cached PDF Texts ({len(cached_files)} · {cache_kb:.1f} KB)")
+        n_up = launcher.count_reusable_article_reads()
+        self.btn_clear_pdf_cache.setEnabled(bool(cached_files) or launcher.get_article_upload_registry().exists())
+        self.btn_clear_pdf_cache.setText(f"Clear Article Read Cache ({len(cached_files)} text · {n_up} uploaded)")
 
         self.txt_dev_log.setPlainText(diagnostics.read_recent_error_log())
 
     def action_clear_pdf_cache(self) -> None:
         pdf_cache_dir = launcher.STATE_DIR / ".pdf_cache"
         cached_files = [f for f in pdf_cache_dir.glob("*.txt") if f.is_file()] if pdf_cache_dir.exists() else []
+        registry = launcher.get_article_upload_registry()
+        if registry.exists():
+            cached_files.append(registry)
         if not cached_files:
-            QMessageBox.information(self, "PDF Cache Empty", "No cached PDF article texts found.")
+            QMessageBox.information(self, "Read Cache Empty", "No article has been read and cached for this project yet.")
             return
         ans = QMessageBox.question(
             self,
-            "Clear Cached PDF Texts",
-            f"Delete {len(cached_files)} cached PDF text file(s) from _internal/state/.pdf_cache/?\n\n"
-            "Your original files in Articles/ will NOT be touched (only the local text cache is cleared).",
+            "Clear Article Read Cache",
+            "Forget every article this project has already read (converted texts and the record of uploaded "
+            "files)? The next extraction, with any prompt, reads and sends every article again.\n\n"
+            "Your original files in Articles/ are NOT touched.",
             QMessageBox.Yes | QMessageBox.No,
         )
         if ans == QMessageBox.Yes:

@@ -102,181 +102,8 @@ def get_default_config() -> Dict[str, Any]:
             "Never confuse cited third-party results from the Introduction or Discussion with the article's own original findings.",
             "Never merge distinct groups, conditions, or series into a single row or a min-max range.",
         ],
-        "custom_columns": [
-            ["Study_Design; Methodology",
-             "Overall research design (e.g., RCT, cohort, survey, case study, ethnography, lab experiment, archival analysis) and core methodology.",
-             "Study Design and Context"],
-            ["Population_or_Subject_or_Corpus; Sample_Size",
-             "Who or what was studied (participants, corpus, specimens, materials) and the reported sample size (N). Never infer unstated attributes.",
-             "Study Design and Context"],
-            ["Context_or_Setting; Study_Period; Location",
-             "Institutional, geographic, historical, clinical, or laboratory setting and study period, only when explicitly stated.",
-             "Study Design and Context"],
-            ["Condition_or_Intervention_or_Factor; Comparator_or_Control",
-             "Exact condition, intervention, policy, exposure, or factor examined in this row, plus its control or comparator (NaN if none).",
-             "Conditions and Variables"],
-            ["Key_Variables_or_Parameters",
-             "Other contextual parameters or covariates explicitly reported for this row.",
-             "Conditions and Variables"],
-            ["Primary_Outcome; Outcome_Unit_or_Scale",
-             "Main measured result or qualitative finding of this row and its exact unit, scale, or category.",
-             "Outcomes and Results"],
-            ["Secondary_Outcome; Assessment_Method_or_Instrument",
-             "Additional reported outcome and the exact instrument, assay, survey, or coding framework used to obtain it.",
-             "Outcomes and Results"],
-            ["Observation_Duration (declared unit); Key_Event_Time (declared unit); Observed_Event",
-             "Follow-up or observation window, time of any notable event, and a concise description of what occurred (NaN if not reported).",
-             "Outcomes and Results"],
-            ["Author_Conclusion",
-             "The authors' own interpretation, strictly supported by their reported results.",
-             "Outcomes and Results"],
-        ],
+        "custom_columns": [],  # written by the researcher in the Prompt Designer
     }
-
-
-# Each preset is a partial configuration: applying it overwrites only the keys it defines.
-DOMAIN_PRESETS: Dict[str, Dict[str, Any]] = {
-    "universal": {
-        "label": "Universal Cross-Disciplinary (Default)",
-    },
-    "clinical": {
-        "label": "Clinical, Medical & Health Sciences (RCTs / Cohorts)",
-        "research_field": "Clinical and Health Sciences",
-        "intended_analysis": "meta_analysis",
-        "unit_of_observation": "treatment arm, patient cohort, or clinical subgroup",
-        "record_id_prefix": "ARM",
-        "data_focus": "Quantitative",
-        "new_row_triggers": "the intervention, comparator, dose/regimen, population subgroup, or outcome time point analysed as a separate arm changes",
-        "not_new_row": "the same arm reported at several follow-up times (use time-qualified outcome columns), sensitivity re-analyses of the same arm, and pooled totals already split by arm",
-        "special_cases": [
-            "Keep placebo, usual-care, and active-comparator arms as their own rows, tagged in Record_Type.",
-            "Keep trials with null or negative results; never drop them.",
-            "Crossover trials: extract each period only when the authors report period-specific results; otherwise extract the pooled estimate and flag it in Notes.",
-        ],
-        "confusable_measurements": [
-            "Intention-to-treat (ITT) vs. per-protocol (PP) results: never mix them in one row; record which population was analysed.",
-            "Standard deviation (SD) vs. standard error (SE) vs. 95% confidence interval (CI): never relabel one as another.",
-            "Baseline (pre-intervention) values vs. post-intervention or change-from-baseline values.",
-        ],
-        "forbidden_assumptions": [
-            "Never assume an SD when only an SE, CI, or p-value is reported; record what is printed and flag it.",
-            "Never assume blinding, randomization, or allocation concealment that the authors did not describe.",
-            "Never infer age, sex, or diagnosis distributions of an arm from the whole-sample description.",
-        ],
-        "custom_columns": [
-            ["Study_Design; Blinding; Randomization_Method", "Exact design (e.g., double-blind RCT, prospective cohort, case-control) and allocation details as described.", "Study Design and Population"],
-            ["Population_Diagnosis; Diagnostic_Criteria", "Target condition and the formal diagnostic criteria used (e.g., DSM-5, ICD-11, biopsy-confirmed).", "Study Design and Population"],
-            ["N_Randomized; N_Analyzed; Attrition (%)", "Randomized N, analysed N for this arm, and dropout percentage as reported.", "Study Design and Population"],
-            ["Mean_Age (years); Female (%)", "Age and sex distribution reported for this arm (NaN if only reported for the whole sample).", "Study Design and Population"],
-            ["Intervention_or_Exposure; Dose (declared unit); Dose_Unit; Route; Doses_per_Week (count); Duration (weeks)", "Exact drug/therapy/exposure and its regimen for this arm; Dose_Unit exactly as reported (e.g., mg/kg).", "Intervention and Comparator"],
-            ["Comparator", "Control or active comparator regimen of this arm's contrast (NaN if single-arm).", "Intervention and Comparator"],
-            ["Primary_Outcome_Name; Outcome_Timepoint (weeks); Outcome_Value; Outcome_Unit", "Primary endpoint, follow-up time point, value, and unit for this arm.", "Outcomes"],
-            ["Effect_Measure; Effect_Estimate; CI_Lower; CI_Upper; P_Value", "Effect measure (allowed values: OR, RR, HR, MD, SMD, RD) and its estimate with confidence limits, exactly as reported.", "Outcomes"],
-            ["Adverse_Events (%); Serious_Adverse_Events (%)", "Incidence of adverse events and serious adverse events in this arm.", "Outcomes"],
-            ["Analysis_Population", "Allowed values: ITT, mITT, PP, As-treated, or NaN.", "Outcomes"],
-        ],
-        "custom_pitfalls": [
-            "Never mix Intention-to-Treat (ITT) and Per-Protocol (PP) numbers in the same row.",
-            "Do not combine baseline values with post-intervention outcomes.",
-        ],
-    },
-    "experimental": {
-        "label": "Experimental Sciences, Chemistry, Materials & Engineering",
-        "research_field": "Experimental Sciences and Engineering",
-        "intended_analysis": "statistical_modeling",
-        "unit_of_observation": "tested formulation, synthesis condition, or experimental run",
-        "record_id_prefix": "EXP",
-        "data_focus": "Quantitative",
-        "new_row_triggers": "the composition, concentration, material or its modification, pH, phase ratio, or processing condition actually changes",
-        "not_new_row": "repeated measurements of the same sample over time (use time-qualified columns such as Property_D7), stress tests on the same sample, technical replicates, and factor combinations that were not actually tested",
-        "special_cases": [
-            "Keep blank, reference, and control formulations as their own rows, tagged in Record_Type.",
-            "Keep failed preparations (e.g., the material did not form) as rows with the outcome recorded as failure, not as NaN.",
-            "When a sample is later converted into another product (film, coating, composite), extract only the stage defined by the research topic.",
-        ],
-        "confusable_measurements": [
-            "Properties of the starting material vs. properties of the final product or system.",
-            "Different measurement techniques for the same property (e.g., DLS vs. microscopy size) go in separate columns.",
-        ],
-        "forbidden_assumptions": [
-            "Never assume room temperature = 25 °C, density = 1 g/cm³, or any other unreported default.",
-            "Never infer sample morphology, composition, or source from the literature, trade names, or another technique.",
-        ],
-        "custom_columns": [
-            ["Material_or_System; Source_or_Supplier", "Exact material/system tested and its source or supplier as reported.", "Materials"],
-            ["Preparation_Method; Equipment", "Concise standardized name of the preparation route and the equipment used for it.", "Preparation and Processing"],
-            ["Concentration (wt%); Ratio (declared basis)", "Concentrations and ratios with their explicit basis (wt%, vol%, mol/L); never mix bases.", "Preparation and Processing"],
-            ["Process_Temperature (°C); Process_Time (min); pH", "Operating conditions reported for this exact run.", "Preparation and Processing"],
-            ["Characterization_Techniques", "Analytical techniques used (e.g., SEM, XRD, FTIR, DLS), written identically across rows.", "Characterization"],
-            ["Primary_Property; Primary_Property_Unit", "Main measured property of this run and its unit.", "Results"],
-            ["Stability_Outcome; Monitoring_Time (days)", "Stability result and how long it was monitored.", "Results"],
-        ],
-        "custom_pitfalls": [
-            "Never confuse wt/wt%, wt/vol%, and mol% — always verify the denominator/basis.",
-            "Extract each tested concentration, temperature, or pH point as its own row rather than a range.",
-        ],
-    },
-    "social_qual": {
-        "label": "Social Sciences, Humanities, Law, Policy & Education",
-        "research_field": "Social Sciences and Humanities",
-        "intended_analysis": "qualitative_synthesis",
-        "unit_of_observation": "empirical case, policy instrument, institutional site, or participant group",
-        "record_id_prefix": "CASE",
-        "data_focus": "Mixed (both quantitative and qualitative)",
-        "new_row_triggers": "the case, site, policy instrument, participant group, or historical period analysed changes",
-        "not_new_row": "several quotes or themes from the same case (keep them in Evidence), and repeated mentions of the same case across sections",
-        "special_cases": [
-            "Keep comparison cases and counter-examples discussed with original data as their own rows.",
-            "Mixed-methods studies: extract the quantitative and qualitative strands of the same case in the same row.",
-        ],
-        "confusable_measurements": [
-            "Participants' own words or primary archival text vs. the authors' interpretation of them.",
-            "Findings about the studied context vs. generalizations the authors make beyond it.",
-        ],
-        "forbidden_assumptions": [
-            "Never assume demographic, institutional, or geographic details that are not stated.",
-            "Never generalize country- or institution-specific findings beyond the studied context.",
-        ],
-        "custom_columns": [
-            ["Theoretical_Framework; Epistemological_Approach", "Explicit theoretical lens, conceptual framework, or legal doctrine guiding the study.", "Design and Theory"],
-            ["Data_Collection_Method; Corpus_or_Participants; Sample_Size", "Interviews, survey, ethnography, archival corpus or judicial rulings, and their size.", "Design and Theory"],
-            ["Country_or_Region; Period_Start (year); Period_End (year)", "Geographic scope and exact timeframe analysed.", "Context"],
-            ["Phenomenon_or_Policy_Analyzed", "Specific program, law, practice, or intervention examined in this case.", "Context"],
-            ["Analysis_Strategy", "How the data were analysed (e.g., thematic analysis, grounded theory, difference-in-differences, doctrinal analysis).", "Findings"],
-            ["Key_Findings; Supporting_Quote", "Main findings of this case, each anchored to a short verbatim quote recorded in Evidence.", "Findings"],
-            ["Author_Stated_Limitations; Implications", "Limitations acknowledged by the authors and the implications they state.", "Findings"],
-        ],
-        "custom_pitfalls": [
-            "Strictly distinguish participant quotes or primary text from the authors' commentary.",
-        ],
-    },
-}
-
-DISCIPLINE_KEYS = (
-    "intended_analysis", "data_focus", "unit_of_observation", "record_id_prefix", "new_row_triggers",
-    "not_new_row", "borderline_cases", "special_cases", "confusable_measurements", "excluded_columns",
-    "derived_outcomes", "forbidden_assumptions", "custom_columns", "custom_pitfalls", "few_shot_example",
-    "domain_rules",
-)
-TOPIC_KEYS = ("research_field", "research_domain", "research_goal", "inclusion_criteria", "exclusion_criteria", "excel_filename")
-
-
-def apply_preset(cfg: Dict[str, Any], preset_key: str) -> Dict[str, Any]:
-    """Returns cfg with a template applied: discipline answers are replaced; the topic answers the
-    researcher already typed (field, topic, goal, criteria) are kept unless the template is a worked example."""
-    preset = DOMAIN_PRESETS.get(preset_key, DOMAIN_PRESETS["universal"])
-    base = get_default_config()
-    out = dict(cfg)
-    values = {k: base[k] for k in DISCIPLINE_KEYS}
-    values.update({k: v for k, v in preset.items() if k != "label"})
-    full_example = preset_key.endswith("_example")
-    for k, v in values.items():
-        if k in TOPIC_KEYS and not full_example:
-            current = str(out.get(k) or "").strip()
-            if current and current != str(base.get(k, "")).strip():
-                continue
-        out[k] = json.loads(json.dumps(v))  # deep copy
-    return out
 
 
 INTENDED_ANALYSIS: Dict[str, Tuple[str, str]] = {
@@ -1099,47 +926,6 @@ def mandatory_headers(cfg: Optional[Dict[str, Any]] = None) -> List[str]:
     return [r["header"] for r in front + back]
 
 
-def parse_markdown_columns(text: str) -> List[Dict[str, str]]:
-    """Column rows of every | Key | Excel_header | Type | Allowed | Rule | table of a Markdown prompt.
-    The group is the nearest '###' heading above the table (the default group otherwise)."""
-    text = re.sub(r"<!--.*?-->", "", text or "", flags=re.DOTALL)
-    rows: List[Dict[str, str]] = []
-    group = DEFAULT_GROUP
-    headers: List[str] = []
-    for ln in text.splitlines():
-        st = ln.strip()
-        if st.startswith("### "):
-            group = st[4:].strip() or DEFAULT_GROUP
-            headers = []
-            continue
-        if st.startswith("#"):
-            group = DEFAULT_GROUP
-            headers = []
-            continue
-        if not st.startswith("|"):
-            headers = []
-            continue
-        cells = [c.strip() for c in st.strip("|").split("|")]
-        if re.fullmatch(r"[\s:|-]+", st):
-            continue
-        if not headers:
-            headers = [c.lower() for c in cells]
-            continue
-        if "key" not in headers or "excel_header" not in headers:
-            continue
-        cell = lambda name: cells[headers.index(name)] if name in headers and headers.index(name) < len(cells) else ""
-        header = cell("excel_header") or cell("key")
-        if not header:
-            continue
-        t = _normalize_type(cell("type"))
-        rows.append({
-            "header": header, "key": cell("key") or column_key(header),
-            "type": t if t in SCHEMA_TYPES else "text", "allowed": cell("allowed"),
-            "rule": cell("rule"), "group": group, "required_if": cell("required_if"),
-        })
-    return rows
-
-
 def _md_cell(text: Any) -> str:
     return _clean_cell(text)
 
@@ -1154,7 +940,7 @@ HOW TO EDIT (for humans; this comment is not sent to the AI):
 - COLUMNS tables: one row per column, cells separated by "|". Never use "|" inside a cell.
   Key = JSON key (no spaces); Excel_header = spreadsheet header; Type = text, number or integer;
   Allowed = permitted values separated by "; " (empty = free); Rule = short extraction rule;
-  Required_if = optional condition checked in code, e.g. "Modification_type != None",
+  Required_if = optional condition checked in code, e.g. "Design = RCT",
   "Intervention = Drug" or "Dose filled". Adding or removing a row adds or removes the column.
 - ALDET checks types, allowed values and Required_if after every answer and asks the AI once
   to fix what failed; what is still wrong is blanked and written to Pending_Issues.
@@ -1685,7 +1471,7 @@ def analyze_prompt_quality(raw_text: str) -> Tuple[int, List[Dict[str, Any]]]:
     checks.append(_check(
         any(k in low for k in ("allowed values", "closed vocabulary", "only one of", "1, 0, or nan")), 2,
         "Closed vocabularies for categories",
-        "Free-text categories come back as dozens of spellings ('Ultrasonic', 'Sonication', 'US') that cannot be grouped.",
+        "Free-text categories come back as dozens of spellings ('RCT', 'Randomised trial', 'randomized controlled study') that cannot be grouped.",
         "For each categorical column, list the allowed values in its rule; for yes/no columns use 1, 0, or NaN.",
         "Study_Design | Allowed values: RCT, Cohort, Case-control, Cross-sectional, Case study, or NaN.",
     ))

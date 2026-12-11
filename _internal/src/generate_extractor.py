@@ -224,7 +224,7 @@ def parse_prompt_metadata(
     schema_keys: Dict[str, str] = {}      # JSON key -> spreadsheet header
     col_types: Dict[str, str] = {}        # header -> number | integer | text
     col_allowed: Dict[str, List[str]] = {}  # header -> closed vocabulary
-    col_required_if: Dict[str, str] = {}  # header -> condition checked in code (e.g. "Modification_type != None")
+    col_required_if: Dict[str, str] = {}  # header -> condition checked in code (e.g. "Comparator != None")
 
     for etype, content in op_elements:
         if etype == "p":
@@ -958,7 +958,7 @@ SCHEMA_REQUIRED_IF: Dict[str, str] = __SCHEMA_REQUIRED_IF_REPR__
 # AI with the list of problems, in groups, before anything still wrong is blanked and flagged.
 SCHEMA_REPAIR_MAX_CALLS = 3
 SCHEMA_REPAIR_RECORDS_PER_CALL = 8
-# "None" is a real category when a column allows it (e.g. Modification_type = None).
+# "None" is a real category when a column allows it (e.g. Comparator = None).
 _NONE_IS_VALUE = any(str(a).strip().lower() == "none" for vals in SCHEMA_ALLOWED_VALUES.values() for a in vals)
 CUSTOM_VALIDATION_RULES = __CUSTOM_VALIDATION_RULES_REPR__
 EMBEDDED_OPERATIONAL_PROMPT = __EMBEDDED_PROMPT_REPR__
@@ -1381,19 +1381,95 @@ def upload_file_safely(client: Any, file_path: Path, max_retries: int = 4) -> An
                     raise
 
 
-# Gemini uploads kept for the whole article: the follow-up calls that complete its records
-# reuse them instead of sending the file again. release_uploads() deletes them afterwards.
+# Gemini uploads are kept for the whole article (the follow-up calls that complete its records
+# reuse them) and recorded per project in UPLOAD_REGISTRY_FILE, so later runs and other prompts of
+# the same project reuse an article already read instead of sending it again. Gemini deletes
+# uploaded files by itself after 48 hours; an entry close to that is uploaded again.
 _UPLOAD_CACHE: Dict[str, Any] = {}
 _UPLOAD_LOCK = threading.Lock()
+UPLOAD_REGISTRY_FILE = Path("_internal/state/article_uploads.json")
+UPLOAD_LIFETIME_S = 47 * 3600       # Gemini keeps a file 48 h
+UPLOAD_MIN_LEFT_S = 2 * 3600        # reuse only while this much time is left
+_HASHES: Dict[Tuple[str, float, int], str] = {}
 
 
 def _upload_key(file_path: Path) -> str:
     return str(Path(file_path).resolve())
 
 
+def _file_hash(file_path: Path) -> str:
+    st = file_path.stat()
+    k = (_upload_key(file_path), st.st_mtime, st.st_size)
+    if k not in _HASHES:
+        _HASHES[k] = _compute_file_sha256(file_path)
+    return _HASHES[k]
+
+
+def _load_upload_registry() -> Dict[str, Any]:
+    try:
+        data = json.loads(UPLOAD_REGISTRY_FILE.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _save_upload_registry(reg: Dict[str, Any]) -> None:
+    try:
+        UPLOAD_REGISTRY_FILE.parent.mkdir(parents=True, exist_ok=True)
+        tmp = UPLOAD_REGISTRY_FILE.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(reg, indent=2, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, UPLOAD_REGISTRY_FILE)
+    except Exception:
+        pass
+
+
+def _registry_entry(file_path: Path) -> Optional[Dict[str, Any]]:
+    """The project's record of this file's upload, if it can still be reused."""
+    try:
+        entry = _load_upload_registry().get(_file_hash(file_path))
+    except Exception:
+        return None
+    if not isinstance(entry, dict) or float(entry.get("expires", 0)) - time.time() < UPLOAD_MIN_LEFT_S:
+        return None
+    return entry
+
+
 def is_uploaded(file_path: Path) -> bool:
     with _UPLOAD_LOCK:
-        return _upload_key(file_path) in _UPLOAD_CACHE
+        if _upload_key(file_path) in _UPLOAD_CACHE:
+            return True
+    return _registry_entry(file_path) is not None
+
+
+def _reuse_registered_upload(client: Any, file_path: Path) -> Any:
+    entry = _registry_entry(file_path)
+    if entry is None:
+        return None
+    try:
+        up = client.files.get(name=entry["name"])
+        state_obj = getattr(up, "state", None)
+        state = str(getattr(state_obj, "name", state_obj) or "").upper()
+        return None if state and "ACTIVE" not in state else up
+    except Exception:
+        return None  # deleted or expired on the server: upload again
+
+
+def _register_upload(file_path: Path, up: Any) -> None:
+    try:
+        key, size = _file_hash(file_path), file_path.stat().st_size
+    except Exception:
+        return
+    exp = getattr(up, "expiration_time", None)
+    expires = exp.timestamp() if hasattr(exp, "timestamp") else time.time() + UPLOAD_LIFETIME_S
+    with _UPLOAD_LOCK:
+        now = time.time()
+        reg = {k: v for k, v in _load_upload_registry().items()
+               if isinstance(v, dict) and float(v.get("expires", 0)) > now}
+        reg[key] = {
+            "name": getattr(up, "name", ""), "file": file_path.name, "size": size,
+            "uploaded": datetime.datetime.now().isoformat(timespec="seconds"), "expires": expires,
+        }
+        _save_upload_registry(reg)
 
 
 def upload_cached(client: Any, file_path: Path) -> Any:
@@ -1401,21 +1477,21 @@ def upload_cached(client: Any, file_path: Path) -> Any:
     with _UPLOAD_LOCK:
         up = _UPLOAD_CACHE.get(key)
     if up is None:
-        up = upload_file_safely(client, file_path)
+        up = _reuse_registered_upload(client, file_path)
+        if up is None:
+            up = upload_file_safely(client, file_path)
+            _register_upload(file_path, up)
         with _UPLOAD_LOCK:
             _UPLOAD_CACHE[key] = up
     return up
 
 
 def release_uploads(client: Any, paths: List[Path]) -> None:
+    """Forgets the article's uploads for this run only. The files stay on the server, recorded in
+    UPLOAD_REGISTRY_FILE, for the project's other runs and prompts; Gemini deletes them after 48 h."""
     for fp in paths:
         with _UPLOAD_LOCK:
-            up = _UPLOAD_CACHE.pop(_upload_key(fp), None)
-        if up is not None and client is not None:
-            try:
-                client.files.delete(name=up.name)
-            except Exception:
-                pass
+            _UPLOAD_CACHE.pop(_upload_key(fp), None)
 
 
 def match_item_to_paper(item: Dict[str, Any], batch: List[Tuple[Path, List[Path]]]) -> Optional[str]:

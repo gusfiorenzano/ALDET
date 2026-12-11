@@ -446,6 +446,31 @@ def get_resume_count(state_path: Optional[Path] = None) -> int:
         return 0
 
 
+def get_article_upload_registry() -> Path:
+    """Per-project record of articles already uploaded to the AI (written by the extraction script)."""
+    return STATE_DIR / "article_uploads.json"
+
+
+def count_reusable_article_reads() -> int:
+    """Files in Articles/ whose upload the project can still reuse with any prompt (matched by name
+    and size, so nothing is hashed here; the extraction script checks the exact file hash)."""
+    try:
+        reg = json.loads(get_article_upload_registry().read_text(encoding="utf-8"))
+    except Exception:
+        return 0
+    now = time.time() + 2 * 3600  # same margin as the extraction script
+    live = {(v.get("file"), v.get("size")) for v in reg.values()
+            if isinstance(v, dict) and float(v.get("expires", 0)) > now}
+    n = 0
+    for f in _list_input_article_files(ARTICLES_DIR):
+        try:
+            if (f.name, f.stat().st_size) in live:
+                n += 1
+        except OSError:
+            pass
+    return n
+
+
 def get_failed_count(failed_path: Path) -> int:
     if not failed_path.exists():
         return 0
