@@ -75,75 +75,94 @@ class AuditSession:
 
         self.path = Path(path)
         self.articles_dir = Path(articles_dir)
-        wb = openpyxl.load_workbook(self.path)
+        self._files_index: Optional[tuple] = None
+        # Read-only mode streams the sheets (several times faster than a full load); the notes,
+        # Excel comments that read-only mode skips, are read straight from the file.
+        wb = openpyxl.load_workbook(self.path, read_only=True, data_only=True)
         try:
             if "Audit" not in wb.sheetnames or "Database" not in wb.sheetnames:
                 raise ValueError("This workbook has no Audit sheet yet. Click Create Audit Sheet first.")
-            ws_au, ws_db = wb["Audit"], wb["Database"]
-            au_headers = [_cell_text(c.value) for c in ws_au[1]]
-            db_headers = [_cell_text(c.value) for c in ws_db[1]]
-            missing = [h for h in ("Audit_Status",) if h not in au_headers]
-            if missing:
-                raise ValueError("The Audit sheet has no Audit_Status column. Click Create Audit Sheet to make a new one.")
-            self.columns = [h for h in au_headers if h and h not in aldet_shared.ALL_AUDIT_COLUMNS]
-            self._au_col = {h: i + 1 for i, h in enumerate(au_headers) if h}
-            db_col = {h: i + 1 for i, h in enumerate(db_headers) if h}
-            self.source_col = _find_header(self.columns, "Source_File")
-            self.supp_col = _find_header(self.columns, "Supplements_Consulted")
-            self.article_col = _find_header(self.columns, "Article_ID")
-            self.record_col = _find_header(self.columns, "Record_ID")
-
-            # Database rows by (Article_ID, Record_ID), as Column Accuracy matches them.
-            by_key: Dict[tuple, int] = {}
-            a_db, r_db = db_col.get(self.article_col or ""), db_col.get(self.record_col or "")
-            if r_db:
-                for r in range(2, ws_db.max_row + 1):
-                    k = (_cell_text(ws_db.cell(r, a_db).value) if a_db else "", _cell_text(ws_db.cell(r, r_db).value))
-                    if k[1]:
-                        by_key.setdefault(k, r)
-
-            self.rows: List[AuditRow] = []
-            for r in range(2, ws_au.max_row + 1):
-                vals = {h: ws_au.cell(r, c).value for h, c in self._au_col.items()}
-                if not any(_cell_text(v) for h, v in vals.items() if h in self.columns):
-                    continue
-                key = (_cell_text(vals.get(self.article_col)) if self.article_col else "",
-                       _cell_text(vals.get(self.record_col)) if self.record_col else "")
-                db_r = by_key.get(key) if key[1] else None
-                if db_r is None:
-                    m = re.search(r"\d+", _cell_text(vals.get("Database_Row")))
-                    db_r = int(m.group()) if m and int(m.group()) <= ws_db.max_row else None
-                original = ({h: ws_db.cell(db_r, db_col[h]).value for h in self.columns if h in db_col}
-                            if db_r else {})
-                for h in self.columns:
-                    original.setdefault(h, vals.get(h))
-                notes = {}
-                for h in self.columns:
-                    cm = ws_au.cell(r, self._au_col[h]).comment
-                    if cm is not None and cm.text.strip():
-                        notes[h] = cm.text.strip()
-                date_v = vals.get("Audit_Date")
-                self.rows.append(AuditRow(
-                    sheet_row=r,
-                    audit_id=_cell_text(vals.get("Audit_ID")) or f"Row {r}",
-                    db_row=db_r,
-                    status=_cell_text(vals.get("Audit_Status")).upper() or STATUS_PENDING,
-                    date=date_v.strftime("%Y-%m-%d") if hasattr(date_v, "strftime") else _cell_text(date_v),
-                    observation=_cell_text(vals.get("Observations")),
-                    original=original,
-                    values={h: vals.get(h) for h in self.columns},
-                    notes=notes,
-                ))
+            au_rows = list(wb["Audit"].iter_rows(values_only=True))
+            db_rows = list(wb["Database"].iter_rows(values_only=True))
         finally:
             wb.close()
+        if not au_rows:
+            raise ValueError("The Audit sheet is empty. Click Create Audit Sheet to make a new one.")
+        au_headers = [_cell_text(v) for v in au_rows[0]]
+        db_headers = [_cell_text(v) for v in (db_rows[0] if db_rows else [])]
+        if "Audit_Status" not in au_headers:
+            raise ValueError("The Audit sheet has no Audit_Status column. Click Create Audit Sheet to make a new one.")
+        self.columns = [h for h in au_headers if h and h not in aldet_shared.ALL_AUDIT_COLUMNS]
+        self._au_col = {h: i + 1 for i, h in enumerate(au_headers) if h}
+        db_col = {h: i for i, h in enumerate(db_headers) if h}
+        self.source_col = _find_header(self.columns, "Source_File")
+        self.supp_col = _find_header(self.columns, "Supplements_Consulted")
+        self.article_col = _find_header(self.columns, "Article_ID")
+        self.record_col = _find_header(self.columns, "Record_ID")
+
+        def at(row: tuple, i: Optional[int]) -> Any:
+            return row[i] if i is not None and i < len(row) else None
+
+        # Database rows by (Article_ID, Record_ID), as Column Accuracy matches them.
+        by_key: Dict[tuple, int] = {}
+        a_db, r_db = db_col.get(self.article_col or ""), db_col.get(self.record_col or "")
+        if r_db is not None:
+            for n, row in enumerate(db_rows[1:], start=2):
+                k = (_cell_text(at(row, a_db)), _cell_text(at(row, r_db)))
+                if k[1]:
+                    by_key.setdefault(k, n)
+        comments = _read_sheet_comments(self.path, "Audit")
+
+        self.rows: List[AuditRow] = []
+        for n, row in enumerate(au_rows[1:], start=2):
+            vals = {h: at(row, c - 1) for h, c in self._au_col.items()}
+            if not any(_cell_text(v) for h, v in vals.items() if h in self.columns):
+                continue
+            key = (_cell_text(vals.get(self.article_col)) if self.article_col else "",
+                   _cell_text(vals.get(self.record_col)) if self.record_col else "")
+            db_r = by_key.get(key) if key[1] else None
+            if db_r is None:
+                m = re.search(r"\d+", _cell_text(vals.get("Database_Row")))
+                db_r = int(m.group()) if m and 2 <= int(m.group()) <= len(db_rows) else None
+            original = ({h: at(db_rows[db_r - 1], db_col[h]) for h in self.columns if h in db_col}
+                        if db_r else {})
+            for h in self.columns:
+                original.setdefault(h, vals.get(h))
+            notes = {h: comments[(n, self._au_col[h])] for h in self.columns if (n, self._au_col[h]) in comments}
+            date_v = vals.get("Audit_Date")
+            self.rows.append(AuditRow(
+                sheet_row=n,
+                audit_id=_cell_text(vals.get("Audit_ID")) or f"Row {n}",
+                db_row=db_r,
+                status=_cell_text(vals.get("Audit_Status")).upper() or STATUS_PENDING,
+                date=date_v.strftime("%Y-%m-%d") if hasattr(date_v, "strftime") else _cell_text(date_v),
+                observation=_cell_text(vals.get("Observations")),
+                original=original,
+                values={h: vals.get(h) for h in self.columns},
+                notes=notes,
+            ))
 
     # ------------------------------------------------------------------ files of a row
+    def _index(self) -> tuple:
+        """Files in Articles/ and the supplement links, built once per session (matching is slow)."""
+        if self._files_index is None:
+            present: Dict[str, Path] = {}
+            if self.articles_dir.is_dir():
+                present = {p.name: p for p in self.articles_dir.iterdir()
+                           if p.is_file() and not p.name.startswith((".", "~$"))}
+            links = filenames.match_supplements(sorted(present))
+            supps: Dict[str, List[str]] = {}
+            for s_name, m in sorted(links.items()):
+                if m:
+                    supps.setdefault(m, []).append(s_name)
+            self._files_index = (present, {n.lower(): p for n, p in present.items()}, supps)
+        return self._files_index
+
     def files_for(self, row: AuditRow) -> List[Path]:
         """The row's main article first, then its supplements (only files that exist in Articles/)."""
-        if not self.articles_dir.is_dir():
+        present, by_lower, supps = self._index()
+        if not present:
             return []
-        present = {p.name: p for p in self.articles_dir.iterdir() if p.is_file() and not p.name.startswith((".", "~$"))}
-        by_lower = {n.lower(): p for n, p in present.items()}
 
         def find(name: str) -> Optional[Path]:
             name = name.strip()
@@ -168,10 +187,9 @@ class AuditSession:
             if p is not None and p not in out:
                 out.append(p)
         if main is not None:  # supplements in Articles/ linked to this article by name, even if not listed
-            links = filenames.match_supplements(sorted(present))
-            for s, m in sorted(links.items()):
-                if m == main.name and present[s] not in out:
-                    out.append(present[s])
+            for s_name in supps.get(main.name, []):
+                if present[s_name] not in out:
+                    out.append(present[s_name])
         return out
 
     # ------------------------------------------------------------------ editing
@@ -214,11 +232,27 @@ class AuditSession:
         return sum(1 for r in self.rows if r.reviewed), len(self.rows)
 
     # ------------------------------------------------------------------ saving
-    def save(self) -> int:
-        """Writes the changed rows into the workbook (atomic replace). Returns how many rows were written.
-        Raises PermissionError when the file is open in Excel; the changes are kept for a new try."""
-        dirty = [r for r in self.rows if r.dirty]
-        if not dirty:
+    def take_changes(self) -> List[Dict[str, Any]]:
+        """Copies of the changed rows, which are then marked clean. Pass them to write_changes()
+        (in a background thread if you like); give them back with restore_changes() if it fails."""
+        out = []
+        for r in self.rows:
+            if r.dirty:
+                out.append({"sheet_row": r.sheet_row, "values": dict(r.values), "notes": dict(r.notes),
+                            "status": r.status, "date": r.date, "observation": r.observation})
+                r.dirty = False
+        return out
+
+    def restore_changes(self, changes: List[Dict[str, Any]]) -> None:
+        rows = {c["sheet_row"] for c in changes}
+        for r in self.rows:
+            if r.sheet_row in rows:
+                r.dirty = True
+
+    def write_changes(self, changes: List[Dict[str, Any]]) -> int:
+        """Writes the changes into the workbook (atomic replace). Safe to run outside the GUI thread.
+        Raises PermissionError when the file is open in Excel."""
+        if not changes:
             return 0
         import openpyxl
         from openpyxl.comments import Comment
@@ -232,21 +266,21 @@ class AuditSession:
                     c = ws.max_column + 1
                     ws.cell(1, c, name)
                     col[name] = c
-            for row in dirty:
-                r = row.sheet_row
+            for ch in changes:
+                r = ch["sheet_row"]
                 for h in self.columns:
                     if h not in col:
                         continue
                     cell = ws.cell(r, col[h])
-                    if _cell_text(cell.value) != _cell_text(row.values.get(h)):
-                        cell.value = row.values.get(h)
-                    note = row.notes.get(h, "")
+                    if _cell_text(cell.value) != _cell_text(ch["values"].get(h)):
+                        cell.value = ch["values"].get(h)
+                    note = ch["notes"].get(h, "")
                     old = cell.comment.text.strip() if cell.comment is not None else ""
                     if note != old:
                         cell.comment = Comment(note, NOTE_AUTHOR, width=320, height=120) if note else None
-                ws.cell(r, col["Audit_Status"], row.status)
-                ws.cell(r, col["Audit_Date"], row.date or None)
-                ws.cell(r, col["Observations"], row.observation or None)
+                ws.cell(r, col["Audit_Status"], ch["status"])
+                ws.cell(r, col["Audit_Date"], ch["date"] or None)
+                ws.cell(r, col["Observations"], ch["observation"] or None)
             tmp = self.path.with_suffix(".tmp.xlsx")
             try:
                 wb.save(tmp)
@@ -256,9 +290,55 @@ class AuditSession:
                     tmp.unlink(missing_ok=True)
         finally:
             wb.close()
-        for row in dirty:
-            row.dirty = False
-        return len(dirty)
+        return len(changes)
+
+    def save(self) -> int:
+        """Writes every change now (in this thread). On failure the changes stay pending."""
+        changes = self.take_changes()
+        try:
+            return self.write_changes(changes)
+        except Exception:
+            self.restore_changes(changes)
+            raise
+
+
+def _read_sheet_comments(path: Path, sheet_name: str) -> Dict[tuple, str]:
+    """{(row, column): text} of the Excel comments of one sheet, read from the .xlsx itself."""
+    import posixpath
+    import zipfile
+    import xml.etree.ElementTree as ET
+
+    from openpyxl.utils.cell import coordinate_from_string, column_index_from_string
+
+    ns = {"m": "http://schemas.openxmlformats.org/spreadsheetml/2006/main",
+          "r": "http://schemas.openxmlformats.org/officeDocument/2006/relationships",
+          "rel": "http://schemas.openxmlformats.org/package/2006/relationships"}
+    out: Dict[tuple, str] = {}
+    try:
+        with zipfile.ZipFile(path) as z:
+            wbx = ET.fromstring(z.read("xl/workbook.xml"))
+            rid = next((s.get(f"{{{ns['r']}}}id") for s in wbx.iter(f"{{{ns['m']}}}sheet") if s.get("name") == sheet_name), None)
+            rels = ET.fromstring(z.read("xl/_rels/workbook.xml.rels"))
+            target = next((r.get("Target") for r in rels.iter(f"{{{ns['rel']}}}Relationship") if r.get("Id") == rid), None)
+            if not target:
+                return out
+            sheet_path = target.lstrip("/") if target.startswith("/") else posixpath.normpath(posixpath.join("xl", target))
+            sheet_rels = posixpath.join(posixpath.dirname(sheet_path), "_rels", posixpath.basename(sheet_path) + ".rels")
+            if sheet_rels not in z.namelist():
+                return out
+            for rel in ET.fromstring(z.read(sheet_rels)).iter(f"{{{ns['rel']}}}Relationship"):
+                if not rel.get("Type", "").endswith("/comments"):
+                    continue
+                t = rel.get("Target", "")
+                cpath = t.lstrip("/") if t.startswith("/") else posixpath.normpath(posixpath.join(posixpath.dirname(sheet_path), t))
+                for cm in ET.fromstring(z.read(cpath)).iter(f"{{{ns['m']}}}comment"):
+                    text = "".join(x.text or "" for x in cm.iter(f"{{{ns['m']}}}t")).strip()
+                    if text:
+                        letters, row = coordinate_from_string(cm.get("ref", "A1").split(":")[0])
+                        out[(row, column_index_from_string(letters))] = text
+    except (KeyError, zipfile.BadZipFile, ET.ParseError, ValueError):
+        return out
+    return out
 
 
 def review_notes(wb: Any) -> Dict[str, Any]:

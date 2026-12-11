@@ -9,10 +9,10 @@ and a general observation. Right: the row's main article and supplements (pdf_vi
 from pathlib import Path
 from typing import Optional
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QThread, Qt
 from PySide6.QtGui import QColor, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
-    QAbstractItemView, QComboBox, QDialog, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QListWidget,
+    QAbstractItemView, QApplication, QComboBox, QDialog, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QListWidget,
     QListWidgetItem, QMessageBox, QPlainTextEdit, QPushButton, QSplitter, QTableWidget, QTableWidgetItem,
     QVBoxLayout, QWidget,
 )
@@ -31,6 +31,21 @@ def _text(v) -> str:
     return "" if v is None else str(v)
 
 
+class _SaveThread(QThread):
+    """Writes a batch of review changes into the workbook without freezing the window
+    (openpyxl needs a few seconds to rewrite a large workbook)."""
+
+    def __init__(self, session: AuditSession, changes: list) -> None:
+        super().__init__()
+        self.session, self.changes, self.error = session, changes, None
+
+    def run(self) -> None:
+        try:
+            self.session.write_changes(self.changes)
+        except Exception as e:  # reported in the GUI thread (finished signal)
+            self.error = e
+
+
 class AuditReviewDialog(QDialog):
     def __init__(self, workbook: Path, articles_dir: Path, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
@@ -41,11 +56,24 @@ class AuditReviewDialog(QDialog):
         self.setWindowFlags(self.windowFlags() | Qt.WindowMaximizeButtonHint | Qt.WindowMinimizeButtonHint)
         self.resize(1400, 860)
 
+        self._save_thread: Optional[_SaveThread] = None
+        self._save_again = False
+        self._save_warned = False
+
         root = QVBoxLayout(self)
+        top = QHBoxLayout()
+        self.btn_back = QPushButton("←  Back to ALDET")
+        self.btn_back.setToolTip("Close this window and return to ALDET. Your review is saved.")
+        self.btn_back.clicked.connect(self.reject)
         self.lbl_progress = QLabel("")
         self.lbl_progress.setTextFormat(Qt.RichText)
         self.lbl_progress.setWordWrap(True)
-        root.addWidget(self.lbl_progress)
+        self.lbl_saved = QLabel("")
+        self.lbl_saved.setTextFormat(Qt.RichText)
+        top.addWidget(self.btn_back)
+        top.addWidget(self.lbl_progress, 1)
+        top.addWidget(self.lbl_saved)
+        root.addLayout(top)
 
         split = QSplitter(Qt.Horizontal)
         root.addWidget(split, 1)
@@ -70,10 +98,6 @@ class AuditReviewDialog(QDialog):
         detail = QWidget()
         dl = QVBoxLayout(detail)
         dl.setContentsMargins(0, 4, 0, 0)
-        self.lbl_row = QLabel("")
-        self.lbl_row.setTextFormat(Qt.RichText)
-        self.lbl_row.setWordWrap(True)
-        dl.addWidget(self.lbl_row)
         crow = QHBoxLayout()
         self.inp_col_filter = QLineEdit()
         self.inp_col_filter.setPlaceholderText("Filter columns by name")
@@ -217,15 +241,15 @@ class AuditReviewDialog(QDialog):
 
     # ------------------------------------------------------------------ one row
     def _select(self, r: Optional[AuditRow]) -> None:
-        if self.row is not None and self.row.dirty and not self._save():
-            self._highlight_in_list(self.row)  # stay on the unsaved row
-            return
+        if self.row is not None and self.row.dirty:
+            self._request_save()
         self.row = r
         self._loading = True
+        self.tbl.setUpdatesEnabled(False)
         self.tbl.setRowCount(0)
         self.inp_obs.setPlainText("")
         if r is None:
-            self.lbl_row.setText("No Audit rows in this workbook.")
+            self.tbl.setUpdatesEnabled(True)
             self._loading = False
             self.viewer.set_files([])
             return
@@ -242,6 +266,7 @@ class AuditReviewDialog(QDialog):
             self.tbl.setItem(i, 1, val)
             self.tbl.setItem(i, 2, note)
             self._paint_changed(i)
+        self.tbl.setUpdatesEnabled(True)
         self.inp_obs.setPlainText(r.observation)
         self._loading = False
         self._apply_col_filter()
@@ -252,17 +277,8 @@ class AuditReviewDialog(QDialog):
         self.viewer.set_files(files, f"The file of this row ({src or 'not named'}) is not in Articles/.")
 
     def _update_row_header(self) -> None:
-        r = self.row
-        if r is None:
-            return
-        changed = len(r.changed_columns(self.session.columns))
-        st = f"<span style='color:{STATUS_COLOR.get(r.status, '#94A3B8')};font-weight:700;'>{r.status}</span>"
-        when = f" on {r.date}" if r.date and r.reviewed else ""
-        self.lbl_row.setText(
-            f"<b>{r.audit_id}</b> · Database row {r.db_row or '?'} · {st}{when}"
-            + (f" · <span style='color:#FBBF24;'>{changed} value(s) corrected</span>" if changed else "")
-        )
-        self.btn_reopen.setEnabled(r.reviewed)
+        if self.row is not None:
+            self.btn_reopen.setEnabled(self.row.reviewed)
 
     def _paint_changed(self, i: int) -> None:
         r = self.row
@@ -322,29 +338,72 @@ class AuditReviewDialog(QDialog):
         self.tbl.item(i, 1).setText(_text(self.row.original.get(col)))  # itemChanged records it
 
     # ------------------------------------------------------------------ status & saving
-    def _save(self) -> bool:
-        try:
-            self.session.save()
-            return True
-        except PermissionError:
+    def _request_save(self) -> None:
+        """Saves the pending changes in the background; a save asked for meanwhile runs right after."""
+        if self._save_thread is not None and self._save_thread.isRunning():
+            self._save_again = True
+            return
+        changes = self.session.take_changes()
+        if not changes:
+            return
+        self.lbl_saved.setText("<span style='color:#94A3B8;'>Saving…</span>")
+        t = _SaveThread(self.session, changes)
+        t.finished.connect(lambda t=t: self._on_saved(t))
+        self._save_thread = t
+        t.start()
+
+    def _on_saved(self, t: _SaveThread) -> None:
+        if t.error is None:
+            self.lbl_saved.setText("<span style='color:#34D399;'>✓ Saved in the workbook</span>")
+            self._save_warned = False
+        else:
+            self.session.restore_changes(t.changes)
+            self.lbl_saved.setText("<span style='color:#F87171;font-weight:700;'>Not saved</span>")
+            if not self._save_warned:  # one warning, not one per row
+                self._save_warned = True
+                self._warn_save_failed(t.error)
+        t.deleteLater()
+        if self._save_thread is t:
+            self._save_thread = None
+        if self._save_again:
+            self._save_again = False
+            self._request_save()
+
+    def _warn_save_failed(self, error: Exception) -> None:
+        if isinstance(error, PermissionError):
             QMessageBox.warning(
                 self, "Workbook Is Open",
                 f"'{self.session.path.name}' is open in Excel (or another program), so ALDET cannot save.\n\n"
-                "Close it there and try again. Your changes here are kept.",
+                "Close it there; your changes here are kept and saved with the next row you mark.",
             )
+        else:
+            QMessageBox.critical(self, "Could Not Save", f"Saving the review failed:\n{error}\n\nYour changes here are kept.")
+
+    def _save_now(self) -> bool:
+        """Waits for a background save, then writes what is left (used when closing)."""
+        if self._save_thread is not None:
+            self._save_thread.wait()
+            QApplication.processEvents()
+        if not self.session.has_changes:
+            return True
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            self.session.save()
+            return True
         except Exception as e:
-            QMessageBox.critical(self, "Could Not Save", f"Saving the review failed:\n{e}\n\nYour changes here are kept.")
-        return False
+            QApplication.restoreOverrideCursor()
+            self._warn_save_failed(e)
+            return False
+        finally:
+            if QApplication.overrideCursor() is not None:
+                QApplication.restoreOverrideCursor()
 
     def _mark_and_next(self) -> None:
         if self.row is None:
             return
         r = self.row
-        old_status, old_date = r.status, r.date
         self.session.mark_audited(r)
-        if not self._save():
-            r.status, r.date = old_status, old_date
-            return
+        self._request_save()
         self._refresh_list_item(r)
         self._update_row_header()
         rows = self.session.rows
@@ -367,13 +426,13 @@ class AuditReviewDialog(QDialog):
         if self.row is None:
             return
         self.session.reopen(self.row)
-        if self._save():
-            self._refresh_list_item(self.row)
-            self._update_row_header()
+        self._request_save()
+        self._refresh_list_item(self.row)
+        self._update_row_header()
 
     def reject(self) -> None:
         """Esc, the window's close button and Close all end here (QDialog routes closeEvent to reject)."""
-        if self.session.has_changes and not self._save():
+        if not self._save_now():
             ans = QMessageBox.question(
                 self, "Close Without Saving?",
                 "Some changes could not be saved (the workbook is open elsewhere). Close anyway and lose them?",

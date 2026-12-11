@@ -4856,6 +4856,7 @@ class MainWindow(QMainWindow):
         if not p_str or not Path(p_str).exists():
             QMessageBox.warning(self, "No Workbook Selected", "Select an existing .xlsx workbook first.")
             return
+        QApplication.setOverrideCursor(Qt.WaitCursor)
         try:
             from audit_review import AuditReviewDialog
             dlg = AuditReviewDialog(Path(p_str), launcher.ARTICLES_DIR, self)
@@ -4868,6 +4869,8 @@ class MainWindow(QMainWindow):
         except Exception as e:
             show_structured_error(self, "Review Audit", e, exc=e, open_logs_cb=self.open_developer_logs_tab)
             return
+        finally:
+            QApplication.restoreOverrideCursor()
         MainWindow._polish_interaction(dlg)
         dlg.exec()
         self._preview_selected_workbook_summary()
