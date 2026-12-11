@@ -12,7 +12,7 @@ import random
 import re
 import zipfile
 from pathlib import Path
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urlparse
 
 # ------------------------------------------------------------------ secrets
@@ -176,6 +176,13 @@ def _acc_same(a: Any, b: Any) -> bool:
         return " ".join(str(a).split()).casefold() == " ".join(str(b).split()).casefold()
 
 
+def values_agree(ai: Any, truth: Any) -> bool:
+    """True when an audited cell still matches the AI's value (both empty counts as agreeing)."""
+    if _acc_is_empty(ai) and _acc_is_empty(truth):
+        return True
+    return not _acc_is_empty(ai) and not _acc_is_empty(truth) and _acc_same(ai, truth)
+
+
 def _short(v: Any, n: int = 40) -> str:
     s = "" if _acc_is_empty(v) else " ".join(str(v).split())
     return (s[: n - 1] + "…") if len(s) > n else (s or "empty")
@@ -297,28 +304,56 @@ def write_accuracy_sheet(wb: Any, rows: List[Dict[str, Any]]) -> None:
 
 
 def accuracy_report_text(overview: Dict[str, Any], rows: List[Dict[str, Any]], rules: Dict[str, str],
-                         max_columns: int = 15) -> str:
-    """Plain-text report of the weakest columns, with their current rules and error examples,
-    ready to paste into any AI chat to ask for better rules."""
+                         notes: Optional[Dict[str, Any]] = None, max_columns: int = 15,
+                         max_notes: int = 8, max_observations: int = 30) -> str:
+    """Plain-text report of the weakest columns, with their current rules, error examples and the
+    reviewer's notes (audit_session.review_notes), ready to paste into any AI chat to ask for better rules."""
+    notes = notes or {}
+    col_notes: Dict[str, List[str]] = notes.get("columns", {}) or {}
+    observations: List[str] = notes.get("observations", []) or []
     weak = [d for d in rows if d["Accuracy_%"] < 100.0][:max_columns]
     lines = [
         "I extract data from scientific articles with an AI and a closed column schema. A human audit of "
         f"{overview['reviewed_records']} records measured the accuracy of each column. Below are the weakest "
-        "columns, their current extraction rule and examples of errors (AI value → correct value).",
+        "columns, their current extraction rule, examples of errors (AI value → correct value) and the reviewer's "
+        "notes.",
         "For each column, propose a rewritten rule (one or two sentences, in English) that would prevent these "
-        "errors. Do not add columns and do not change keys. Missing values must stay null.",
+        "errors. Do not add columns and do not change keys. Missing values must stay null. If the reviewer's "
+        "observations show a problem with how records (rows) are split or found, also propose a rule for it.",
         "",
     ]
+
+    def _notes_of(column: str) -> List[str]:
+        got = col_notes.get(column, [])
+        return got[:max_notes] + ([f"(+{len(got) - max_notes} more)"] if len(got) > max_notes else [])
+
     for d in weak:
         lines.append(f"## {d['Column']} — accuracy {d['Accuracy_%']}% over {d['Audited_records']} records "
                      f"(wrong {d['Wrong_value']}, missed {d['Missed']}, invented {d['Invented']})")
         lines.append(f"Current rule: {rules.get(d['Column'], '(not found)')}")
         if d.get("Examples"):
             lines.append("Errors: " + d["Examples"])
+        for n in _notes_of(d["Column"]):
+            lines.append(f"Reviewer note: {n}")
         lines.append("")
     if not weak:
         lines.append("(Every audited column was 100% correct.)")
-    return "\n".join(lines)
+        lines.append("")
+    weak_names = {d["Column"] for d in weak}
+    others = [c for c in col_notes if c not in weak_names]
+    if others:
+        lines.append("## Reviewer notes on other columns")
+        for c in others:
+            lines.append(f"{c} (current rule: {rules.get(c, '(not found)')}):")
+            lines.extend(f"- {n}" for n in _notes_of(c))
+        lines.append("")
+    if observations:
+        lines.append("## Reviewer observations on whole records")
+        lines.extend(f"- {o}" for o in observations[:max_observations])
+        if len(observations) > max_observations:
+            lines.append(f"- (+{len(observations) - max_observations} more)")
+        lines.append("")
+    return "\n".join(lines).rstrip() + "\n"
 
 
 def dictionary_rules(wb: Any) -> Dict[str, str]:

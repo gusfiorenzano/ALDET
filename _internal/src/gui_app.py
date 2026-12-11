@@ -90,6 +90,7 @@ from PySide6.QtWidgets import (
 
 import aldet_shared
 import app_paths
+import audit_session
 import diagnostics
 import filenames
 import launcher
@@ -4705,11 +4706,13 @@ class MainWindow(QMainWindow):
         _page_header(lay, PAGE_AUDIT, "Open your Excel table. To check the AI's work, ALDET can add an 'Audit' sheet with a "
                      "random sample of rows for you to compare against the articles.")
         how = QLabel(
-            "<b>Pilot check, column by column:</b> in the Audit sheet, correct every wrong cell directly in the row "
-            "(type the right value, or clear the cell when the article does not report it), set <i>Audit_Status</i> "
-            "to VERIFIED or DIVERGENT (add a note in <i>Observations</i> if useful), save and close Excel, then click "
-            "<b>Column Accuracy</b>. ALDET compares each "
-            "reviewed row with the AI's original and shows which columns need a better rule in the prompt."
+            "<b>Pilot check, column by column:</b> click <b>Create Audit Sheet</b>, then <b>Review Audit</b>: each "
+            "sampled row is shown beside its article (search it, switch to the supplements). Correct the wrong values, "
+            "add a note to a column or to the whole row, and click <b>Mark Audited &amp; Next</b>. Then click "
+            "<b>Column Accuracy</b>: ALDET compares each reviewed row with the AI's original and shows which columns "
+            "need a better rule, with your notes, ready to paste into an AI chat. "
+            "<span style='color:#94A3B8;'>You can also review the Audit sheet in Excel: correct the cells, set "
+            "<i>Audit_Status</i> to VERIFIED or DIVERGENT, save and close it.</span>"
         )
         how.setTextFormat(Qt.RichText)
         how.setWordWrap(True)
@@ -4734,23 +4737,27 @@ class MainWindow(QMainWindow):
         self.spn_audit_pct.setMaximumWidth(110)
         self.spn_audit_seed.setMaximumWidth(120)
         btn_open_wb = QPushButton("Open in Excel")
-        btn_open_wb.setObjectName("PrimaryBtn")
         btn_open_wb.clicked.connect(self.action_open_selected_audit_wb)
         btn_run_aud = QPushButton("Create Audit Sheet")
         btn_run_aud.clicked.connect(self.action_run_audit)
+        btn_review = QPushButton("Review Audit")
+        btn_review.setObjectName("PrimaryBtn")
+        btn_review.setToolTip("Check the Audit rows here, each one beside its article and supplements.")
+        btn_review.clicked.connect(self.action_review_audit)
         btn_acc = QPushButton("Column Accuracy")
         btn_acc.setToolTip("Compare the reviewed Audit rows with the AI's original rows: accuracy of every column.")
         btn_acc.clicked.connect(self.action_column_accuracy)
 
         cg.addWidget(QLabel("Workbook:"), 0, 0)
-        cg.addWidget(self.cmb_audit_xlsx, 0, 1, 1, 4)
-        cg.addWidget(btn_open_wb, 0, 5)
+        cg.addWidget(self.cmb_audit_xlsx, 0, 1, 1, 5)
+        cg.addWidget(btn_open_wb, 0, 6)
         cg.addWidget(QLabel("Audit sample:"), 1, 0)
         cg.addWidget(self.spn_audit_pct, 1, 1)
         cg.addWidget(QLabel("Seed:"), 1, 2)
         cg.addWidget(self.spn_audit_seed, 1, 3)
         cg.addWidget(btn_run_aud, 1, 4)
-        cg.addWidget(btn_acc, 1, 5)
+        cg.addWidget(btn_review, 1, 5)
+        cg.addWidget(btn_acc, 1, 6)
         cg.setColumnStretch(1, 1)
         lay.addWidget(card)
 
@@ -4843,6 +4850,28 @@ class MainWindow(QMainWindow):
         except Exception:
             return 0
 
+    def action_review_audit(self) -> None:
+        """Opens the Review Audit window for the selected workbook's Audit sheet."""
+        p_str = self.cmb_audit_xlsx.currentData()
+        if not p_str or not Path(p_str).exists():
+            QMessageBox.warning(self, "No Workbook Selected", "Select an existing .xlsx workbook first.")
+            return
+        try:
+            from audit_review import AuditReviewDialog
+            dlg = AuditReviewDialog(Path(p_str), launcher.ARTICLES_DIR, self)
+        except ValueError as e:
+            QMessageBox.information(self, "No Audit Sheet", str(e))
+            return
+        except PermissionError:
+            QMessageBox.warning(self, "Workbook Is Open", "Close the workbook in Excel first, then click Review Audit again.")
+            return
+        except Exception as e:
+            show_structured_error(self, "Review Audit", e, exc=e, open_logs_cb=self.open_developer_logs_tab)
+            return
+        MainWindow._polish_interaction(dlg)
+        dlg.exec()
+        self._preview_selected_workbook_summary()
+
     def action_column_accuracy(self) -> None:
         """Pilot check: accuracy of every column from the reviewed Audit rows, saved as a sheet and shown here."""
         p_str = self.cmb_audit_xlsx.currentData()
@@ -4866,6 +4895,7 @@ class MainWindow(QMainWindow):
                     )
                     return
                 rules = aldet_shared.dictionary_rules(wb)
+                notes = audit_session.review_notes(wb)
                 aldet_shared.write_accuracy_sheet(wb, rows)
                 saved = True
                 try:
@@ -4879,10 +4909,10 @@ class MainWindow(QMainWindow):
         except Exception as e:
             show_structured_error(self, "Column Accuracy", e, exc=e, open_logs_cb=self.open_developer_logs_tab)
             return
-        self._show_accuracy_dialog(path, overview, rows, rules, saved)
+        self._show_accuracy_dialog(path, overview, rows, rules, saved, notes)
 
     def _show_accuracy_dialog(self, path: Path, overview: Dict[str, Any], rows: List[Dict[str, Any]],
-                              rules: Dict[str, str], saved: bool) -> None:
+                              rules: Dict[str, str], saved: bool, notes: Optional[Dict[str, Any]] = None) -> None:
         dlg = QDialog(self)
         dlg.setWindowTitle(f"Column Accuracy — {path.name}")
         dlg.resize(1000, 640)
@@ -4926,10 +4956,11 @@ class MainWindow(QMainWindow):
         btns = QHBoxLayout()
         b_copy = QPushButton("Copy Report for an AI Chat")
         b_copy.setObjectName("PrimaryBtn")
-        b_copy.setToolTip("Copies the weakest columns, their current rules and the errors, with a request for better rules.")
+        b_copy.setToolTip("Copies the weakest columns, their current rules, the errors and your review notes, "
+                          "with a request for better rules.")
 
         def _copy() -> None:
-            QApplication.clipboard().setText(aldet_shared.accuracy_report_text(overview, rows, rules))
+            QApplication.clipboard().setText(aldet_shared.accuracy_report_text(overview, rows, rules, notes))
             b_copy.setText("Copied ✓")
 
         b_copy.clicked.connect(_copy)

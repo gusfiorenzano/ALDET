@@ -13,7 +13,7 @@ import re
 import sys
 from pathlib import Path
 
-from PyInstaller.utils.hooks import collect_submodules, copy_metadata
+from PyInstaller.utils.hooks import collect_data_files, collect_dynamic_libs, collect_submodules, copy_metadata
 
 ROOT = Path(SPECPATH).resolve().parent.parent  # noqa: F821 - SPECPATH is set by PyInstaller
 SRC = ROOT / "_internal" / "src"
@@ -46,8 +46,12 @@ datas = [
     (str(TEMPLATES), "_internal/templates"),
 ]
 # Package versions shown on ALDET's Requirements page (importlib.metadata).
-for dist in ("PySide6-Essentials", "openpyxl", "requests", "pypdf", "google-genai"):
+for dist in ("PySide6-Essentials", "openpyxl", "requests", "pypdf", "pypdfium2", "google-genai"):
     datas += copy_metadata(dist)
+# PDF viewer of the Review Audit screen: PDFium's shared library and its version files.
+binaries = collect_dynamic_libs("pypdfium2_raw")
+datas += collect_data_files("pypdfium2") + collect_data_files("pypdfium2_raw")
+hiddenimports += collect_submodules("pypdfium2") + collect_submodules("pypdfium2_raw")
 
 # Packages ALDET never uses. A build from a big environment (e.g. conda base) would
 # otherwise pull them in through optional imports, making the executable much larger
@@ -61,7 +65,7 @@ EXCLUDES = [
 a = Analysis(  # noqa: F821
     [str(SRC / "aldet_app.py")],
     pathex=[str(SRC)],
-    binaries=[],
+    binaries=binaries,
     datas=datas,
     hiddenimports=hiddenimports,
     hookspath=[],
