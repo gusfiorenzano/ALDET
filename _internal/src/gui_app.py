@@ -3635,18 +3635,24 @@ class MainWindow(QMainWindow):
             txt_candidate = p.with_suffix(".txt")
             use_txt = (
                 not force_docx
+                and p.suffix.lower() != ".md"
                 and txt_candidate.exists()
                 and 0 < txt_candidate.stat().st_size <= MAX_PROMPT_EDIT_BYTES
                 and (not p.exists() or txt_candidate.stat().st_mtime >= p.stat().st_mtime - 1.0)
             )
-            if use_txt:
+            if p.suffix.lower() == ".md":
+                # Markdown prompts are edited as they are, comments and tables included.
+                if p.stat().st_size > MAX_PROMPT_EDIT_BYTES:
+                    raise ValueError(f"File '{p.name}' exceeds 5 MB editor safety limit.")
+                raw = p.read_text(encoding="utf-8", errors="replace")
+            elif use_txt:
                 raw = txt_candidate.read_text(encoding="utf-8", errors="replace")
             else:
                 if p.stat().st_size > MAX_PROMPT_EDIT_BYTES:
                     raise ValueError(f"File '{p.name}' exceeds 5 MB editor safety limit.")
                 import generate_extractor
                 _, raw = generate_extractor.read_prompt_elements(p)
-            self.editor_current_docx = p if p.suffix.lower() == ".docx" else p.with_suffix(".docx")
+            self.editor_current_docx = p if p.suffix.lower() in (".docx", ".md") else p.with_suffix(".docx")
             self._editor_loaded_mtime = self._prompt_mtime(p)
             self.txt_prompt_editor.blockSignals(True)
             self.txt_prompt_editor.setPlainText(raw)
@@ -3690,7 +3696,7 @@ class MainWindow(QMainWindow):
         self.cmb_editor_sec.addItem("Jump to section...", "")
         for ln in text.splitlines():
             s = ln.strip()
-            if re.match(r"^\d+\.?\s+[A-Z]", s) and len(s) < 90:
+            if (re.match(r"^\d+\.?\s+[A-Z]", s) or re.match(r"^#{1,3}\s+\S", s)) and len(s) < 90:
                 self.cmb_editor_sec.addItem(s, s)
         self.cmb_editor_sec.blockSignals(False)
 
@@ -3787,6 +3793,22 @@ class MainWindow(QMainWindow):
         raw = self.txt_prompt_editor.toPlainText().strip()
         if len(raw) < 40:
             raise ValueError("Prompt text is too short to build an extraction protocol.")
+        if target_docx.suffix.lower() == ".md":
+            target_docx.write_text(raw + "\n", encoding="utf-8")
+            settings = launcher.load_settings()
+            script_path = launcher.GENERATED_SCRIPTS_DIR / f"extract_{target_docx.stem}.py"
+            if not launcher.generate_script_from_prompt(target_docx, script_path, settings):
+                raise RuntimeError(f"Saved text, but failed to compile extractor script from '{target_docx.name}'.")
+            self.editor_current_docx = target_docx
+            self._editor_loaded_mtime = self._prompt_mtime(target_docx)
+            self._editor_dirty = False
+            self._populate_section_jump(raw)
+            QMessageBox.information(
+                self,
+                "Prompt Saved & Compiled",
+                f"Saved {target_docx.name} in Prompts/ and updated extraction script '{script_path.name}'.",
+            )
+            return
         saved_docx, saved_txt = prompt_builder.save_edited_prompt_text(raw, target_docx)
         settings = launcher.load_settings()
         script_path = launcher.GENERATED_SCRIPTS_DIR / f"extract_{saved_docx.stem}.py"
@@ -3817,21 +3839,22 @@ class MainWindow(QMainWindow):
 
     def action_editor_save_as(self) -> None:
         try:
+            ext = ".md" if self.editor_current_docx and self.editor_current_docx.suffix.lower() == ".md" else ".docx"
             suggested = (
-                "prompt_custom_edited.docx"
+                f"prompt_custom_edited{ext}"
                 if not self.editor_current_docx or self.editor_current_docx.stem.lower() == "prompt_data_extraction_guide"
-                else f"{self.editor_current_docx.stem}_v2.docx"
+                else f"{self.editor_current_docx.stem}_v2{ext}"
             )
             name, ok = QInputDialog.getText(
                 self,
                 "Save Prompt Copy in Prompts/",
-                "Enter new prompt filename (.docx):",
+                f"Enter new prompt filename ({ext}):",
                 QLineEdit.Normal,
                 suggested,
             )
             if not ok or not name.strip():
                 return
-            safe_docx = prompt_builder._sanitize_filename(name, ".docx", "prompt_custom_edited.docx")
+            safe_docx = prompt_builder._sanitize_filename(name, ext, f"prompt_custom_edited{ext}")
             target = launcher.PROMPTS_DIR / safe_docx
             self._persist_editor_to_path(target)
             self.refresh_editor_page()
@@ -4893,7 +4916,7 @@ class MainWindow(QMainWindow):
         self.chk_manage_all.setChecked(False)
         self.chk_manage_all.blockSignals(False)
         folders = [
-            ("Prompts/", launcher.PROMPTS_DIR, ("*.docx", "*.txt", "*.json")),
+            ("Prompts/", launcher.PROMPTS_DIR, ("*.docx", "*.txt", "*.md", "*.json")),
             ("Results/", launcher.RESULTS_DIR, ("*.xlsx", "*.csv")),
             ("_internal/state/", launcher.STATE_DIR, ("state_*.json", "failed_*.json")),
             ("_internal/state/.pdf_cache/", launcher.STATE_DIR / ".pdf_cache", ("*.txt",)),

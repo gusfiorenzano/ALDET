@@ -576,9 +576,11 @@ def find_existing_prompts() -> List[Tuple[Path, str, str]]:
     for search_dir in (PROMPTS_DIR, PROJECT_DIR):
         if not search_dir.exists():
             continue
-        for ext in ("*.docx", "*.txt"):
+        for ext in ("*.docx", "*.txt", "*.md"):
             for p in search_dir.glob(ext):
                 if p.name.startswith(".") or p.name.startswith("~$"):
+                    continue
+                if p.name.lower() == "readme.md":
                     continue
                 if search_dir == PROMPTS_DIR or "prompt" in p.name.lower() or p.suffix.lower() == ".docx":
                     raw_found.append(p)
