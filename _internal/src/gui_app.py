@@ -4605,6 +4605,16 @@ class MainWindow(QMainWindow):
 
         _page_header(lay, PAGE_AUDIT, "Open your Excel table. To check the AI's work, ALDET can add an 'Audit' sheet with a "
                      "random sample of rows for you to compare against the articles.")
+        how = QLabel(
+            "<b>Pilot check, column by column:</b> in the Audit sheet, correct every wrong cell directly in the row "
+            "(type the right value, or clear the cell when the article does not report it), set <i>Audit_Status</i> "
+            "to VERIFIED or DIVERGENT, save and close Excel, then click <b>Column Accuracy</b>. ALDET compares each "
+            "reviewed row with the AI's original and shows which columns need a better rule in the prompt."
+        )
+        how.setTextFormat(Qt.RichText)
+        how.setWordWrap(True)
+        how.setObjectName("Muted")
+        lay.addWidget(how)
 
         card = _make_card()
         cg = QGridLayout(card)
@@ -4628,6 +4638,9 @@ class MainWindow(QMainWindow):
         btn_open_wb.clicked.connect(self.action_open_selected_audit_wb)
         btn_run_aud = QPushButton("Create Audit Sheet")
         btn_run_aud.clicked.connect(self.action_run_audit)
+        btn_acc = QPushButton("Column Accuracy")
+        btn_acc.setToolTip("Compare the reviewed Audit rows with the AI's original rows: accuracy of every column.")
+        btn_acc.clicked.connect(self.action_column_accuracy)
 
         cg.addWidget(QLabel("Workbook:"), 0, 0)
         cg.addWidget(self.cmb_audit_xlsx, 0, 1, 1, 4)
@@ -4636,7 +4649,8 @@ class MainWindow(QMainWindow):
         cg.addWidget(self.spn_audit_pct, 1, 1)
         cg.addWidget(QLabel("Seed:"), 1, 2)
         cg.addWidget(self.spn_audit_seed, 1, 3)
-        cg.addWidget(btn_run_aud, 1, 5)
+        cg.addWidget(btn_run_aud, 1, 4)
+        cg.addWidget(btn_acc, 1, 5)
         cg.setColumnStretch(1, 1)
         lay.addWidget(card)
 
@@ -4692,6 +4706,14 @@ class MainWindow(QMainWindow):
             if not p_str or not Path(p_str).exists():
                 QMessageBox.warning(self, "No Workbook Selected", "Select an existing .xlsx workbook first.")
                 return
+            reviewed = self._reviewed_audit_rows(Path(p_str))
+            if reviewed and QMessageBox.question(
+                self, "Replace Reviewed Audit?",
+                f"The Audit sheet of '{Path(p_str).name}' already has {reviewed} reviewed row(s) (VERIFIED or DIVERGENT).\n\n"
+                "Creating a new Audit sheet replaces it and those reviews are lost. Continue?",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+            ) != QMessageBox.Yes:
+                return
             ok = launcher.run_standalone_excel_audit(Path(p_str), percent=self.spn_audit_pct.value(), seed=self.spn_audit_seed.value())
             self._preview_selected_workbook_summary()
             if ok:
@@ -4700,6 +4722,128 @@ class MainWindow(QMainWindow):
                 QMessageBox.warning(self, "Audit Notice", "Could not generate Audit sheet — verify that 'Database' contains extracted rows and the file is closed in Excel.")
         except Exception as e:
             show_structured_error(self, "Generate Human Audit Sheet", e, exc=e, open_logs_cb=self.open_developer_logs_tab)
+
+    @staticmethod
+    def _reviewed_audit_rows(path: Path) -> int:
+        """Rows of the workbook's Audit sheet already marked VERIFIED or DIVERGENT (0 if none or unreadable)."""
+        try:
+            import openpyxl
+            wb = openpyxl.load_workbook(path, read_only=True, data_only=True)
+            try:
+                if "Audit" not in wb.sheetnames:
+                    return 0
+                rows = wb["Audit"].iter_rows(values_only=True)
+                headers = [str(h or "") for h in next(rows, [])]
+                if "Audit_Status" not in headers:
+                    return 0
+                i = headers.index("Audit_Status")
+                return sum(1 for r in rows if len(r) > i and str(r[i] or "").strip().upper() in ("VERIFIED", "DIVERGENT"))
+            finally:
+                wb.close()
+        except Exception:
+            return 0
+
+    def action_column_accuracy(self) -> None:
+        """Pilot check: accuracy of every column from the reviewed Audit rows, saved as a sheet and shown here."""
+        p_str = self.cmb_audit_xlsx.currentData()
+        if not p_str or not Path(p_str).exists():
+            QMessageBox.warning(self, "No Workbook Selected", "Select an existing .xlsx workbook first.")
+            return
+        path = Path(p_str)
+        try:
+            import openpyxl
+            wb = openpyxl.load_workbook(path)
+            try:
+                if "Audit" not in wb.sheetnames:
+                    QMessageBox.information(self, "No Audit Sheet", "Click Create Audit Sheet first, then review its rows in Excel.")
+                    return
+                overview, rows = aldet_shared.compute_column_accuracy(wb)
+                if not overview["reviewed_records"]:
+                    QMessageBox.information(
+                        self, "Nothing Reviewed Yet",
+                        "No Audit row is marked VERIFIED or DIVERGENT yet.\n\nIn Excel, correct the wrong cells of each "
+                        "Audit row, set Audit_Status, save and close the file, then click Column Accuracy again.",
+                    )
+                    return
+                rules = aldet_shared.dictionary_rules(wb)
+                aldet_shared.write_accuracy_sheet(wb, rows)
+                saved = True
+                try:
+                    tmp = path.with_suffix(".tmp.xlsx")
+                    wb.save(tmp)
+                    os.replace(tmp, path)
+                except PermissionError:
+                    saved = False
+            finally:
+                wb.close()
+        except Exception as e:
+            show_structured_error(self, "Column Accuracy", e, exc=e, open_logs_cb=self.open_developer_logs_tab)
+            return
+        self._show_accuracy_dialog(path, overview, rows, rules, saved)
+
+    def _show_accuracy_dialog(self, path: Path, overview: Dict[str, Any], rows: List[Dict[str, Any]],
+                              rules: Dict[str, str], saved: bool) -> None:
+        dlg = QDialog(self)
+        dlg.setWindowTitle(f"Column Accuracy — {path.name}")
+        dlg.resize(1000, 640)
+        dl = QVBoxLayout(dlg)
+        counts = overview["status_counts"]
+        pending = sum(v for k, v in counts.items() if k not in ("VERIFIED", "DIVERGENT"))
+        acc = overview["cell_accuracy_%"]
+        head = QLabel(
+            f"<b>{overview['reviewed_records']}</b> reviewed record(s) · {pending} still pending · "
+            f"overall cell accuracy <b>{acc if acc is not None else '—'}%</b> · "
+            f"<b>{overview['columns_below_90']}</b> column(s) below 90%."
+            + (f"<br><span style='color:#FBBF24;'>{overview['unmatched']} Audit row(s) had no matching Database row "
+               "and were skipped.</span>" if overview["unmatched"] else "")
+            + ("<br>Saved as the <b>Column_Accuracy</b> sheet of the workbook." if saved else
+               "<br><span style='color:#FBBF24;'>The workbook is open in Excel, so the Column_Accuracy sheet was not "
+               "saved. Close it and click Column Accuracy again to keep it.</span>")
+            + "<br>Improve the rule of the weakest columns in the prompt, then run a new pilot. "
+              "<b>Copy Report for an AI Chat</b> gives any chatbot the rules and the errors so it can suggest better rules."
+        )
+        head.setTextFormat(Qt.RichText)
+        head.setWordWrap(True)
+        dl.addWidget(head)
+        cols = ["Column", "Audited_records", "Accuracy_%", "Wrong_value", "Missed", "Invented", "Examples"]
+        tbl = QTableWidget(len(rows), len(cols))
+        tbl.setHorizontalHeaderLabels(["Column", "Records", "Accuracy %", "Wrong", "Missed", "Invented", "Error examples (AI → correct)"])
+        tbl.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        tbl.setAlternatingRowColors(True)
+        for r, d in enumerate(rows):
+            for c, key in enumerate(cols):
+                it = QTableWidgetItem(str(d.get(key, "")))
+                if key == "Accuracy_%" and d["Accuracy_%"] < 90:
+                    it.setForeground(QColor("#F87171" if d["Accuracy_%"] < 70 else "#FBBF24"))
+                if key in ("Column", "Examples"):
+                    it.setToolTip(str(d.get(key, "")) + (f"\n\nRule: {rules[d['Column']]}" if d["Column"] in rules else ""))
+                tbl.setItem(r, c, it)
+        hh = tbl.horizontalHeader()
+        for c in range(6):
+            hh.setSectionResizeMode(c, QHeaderView.ResizeToContents)
+        hh.setSectionResizeMode(6, QHeaderView.Stretch)
+        dl.addWidget(tbl, 1)
+        btns = QHBoxLayout()
+        b_copy = QPushButton("Copy Report for an AI Chat")
+        b_copy.setObjectName("PrimaryBtn")
+        b_copy.setToolTip("Copies the weakest columns, their current rules and the errors, with a request for better rules.")
+
+        def _copy() -> None:
+            QApplication.clipboard().setText(aldet_shared.accuracy_report_text(overview, rows, rules))
+            b_copy.setText("Copied ✓")
+
+        b_copy.clicked.connect(_copy)
+        b_open = QPushButton("Open in Excel")
+        b_open.clicked.connect(lambda: _open_local_path(path))
+        b_close = QPushButton("Close")
+        b_close.clicked.connect(dlg.accept)
+        btns.addWidget(b_copy)
+        btns.addWidget(b_open)
+        btns.addStretch(1)
+        btns.addWidget(b_close)
+        dl.addLayout(btns)
+        MainWindow._polish_interaction(dlg)
+        dlg.exec()
 
     def action_open_selected_audit_wb(self) -> None:
         p_str = self.cmb_audit_xlsx.currentData()
