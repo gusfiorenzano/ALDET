@@ -481,6 +481,9 @@ MAX_CONTINUATION_CALLS = 15
 # requests/min of the plan, so the RPM limit, not waiting for each answer, sets the pace.
 MAX_PARALLEL_ARTICLES = 8
 AUTO_PARALLEL_CAP = 4
+# Articles that failed for a temporary reason (busy server, rate limit, timeout, network,
+# broken JSON) are tried again at the end of the run, after a growing pause.
+AUTO_RETRY_WAITS_SEC = (30, 90, 180)
 HTTP_TIMEOUT_MS = 300000
 
 DEFAULT_INPUT_DIR = "Articles"
@@ -611,12 +614,12 @@ def describe_api_error(raw_err: Any) -> Tuple[str, str]:
     if any(k in low for k in ("perday", "requests_per_day", "requests per day", "daily limit", "quota exceeded for metric")):
         return (
             "Daily API Quota Reached",
-            "Your provider's daily request cap was reached. Progress is saved — resume tomorrow or switch model/plan in Option [5].",
+            "Your provider's daily request cap was reached. Progress is saved — resume tomorrow or switch model/plan in AI & API Key.",
         )
     if any(k in low for k in ("401", "403", "api_key_invalid", "invalid_api_key", "unauthorized", "permission_denied", "authentication")):
         return (
             "API Authentication Error (401/403)",
-            "Your API key was rejected or does not have access to this model. Verify your key in Option [5].",
+            "Your API key was rejected or does not have access to this model. Verify your key in AI & API Key.",
         )
     if any(k in low for k in ("429", "resource_exhausted", "rate_limit", "too many requests")):
         return (
@@ -631,7 +634,7 @@ def describe_api_error(raw_err: Any) -> Tuple[str, str]:
     if any(k in low for k in ("404", "not found", "model_not_found")):
         return (
             "Model Not Found (404)",
-            "This model ID is unavailable for your account/provider. Choose another model in Option [5].",
+            "This model ID is unavailable for your account/provider. Choose another model in AI & API Key.",
         )
     if any(k in low for k in ("timeout", "timed out", "readtimeout", "deadline_exceeded")):
         return (
@@ -663,6 +666,12 @@ def sanitize_spreadsheet_cell(val: Any) -> Any:
         except ValueError:
             return "'" + val
     return val
+
+
+def is_retryable_failure(reason: str) -> bool:
+    """False for failures that waiting cannot fix (bad key, unknown model, daily quota)."""
+    low = (reason or "").lower()
+    return not any(k in low for k in ("authentication", "model not found", "daily api quota"))
 
 
 def _stop_new_work() -> bool:
@@ -3240,7 +3249,7 @@ def main():
     if not api_key and args.provider == "custom" and any(h in (args.base_url or "").lower() for h in ("localhost", "127.0.0.1")):
         api_key = "local-no-key"
     if not api_key:
-        print(f"ERROR: {env_key_name} not found. Configure it in launcher Option [5] or .env.")
+        print(f"ERROR: {env_key_name} not found. Add it in ALDET's AI & API Key step.")
         sys.exit(1)
 
     start_dt = parse_schedule_time(args.start_at) if args.start_at else None
@@ -3435,7 +3444,7 @@ def main():
                         fn0 = batch[0][0].name
                         record_failed_file(args.failed_file, fn0, reason)
                         failed_session.append((fn0, reason))
-                        _log_err(f"Failed: '{sanitize_filename_for_upload(fn0)}'", f"{reason} (Saved to failed log — retry later via Option [3])")
+                        _log_err(f"Failed: '{sanitize_filename_for_upload(fn0)}'", reason + (" (ALDET tries it again at the end of the run)" if is_retryable_failure(reason) else ""))
                     continue
                 for main_path, supps, pdata in papers:
                     fn = main_path.name
@@ -3456,54 +3465,109 @@ def main():
     finally:
         pool.shutdown(wait=True)
 
-    if skipped_for_retry and not PAUSE_REQUESTED:
+    def _extract_one_again(main_path: Path, supps: List[Path]) -> bool:
+        """Main thread: one more full attempt at one article. Saves it and returns True on success."""
+        fn = main_path.name
+        _TS.last_api_error = ""
+        _TS.finishing = True
+        try:
+            try:
+                single_ext = process_batch(args.provider, api_key, gemini_client, args.model, [(main_path, supps)], system_prompt, rate_limiter, args.base_url, args.timeout_sec, fallback_list)
+                if single_ext:
+                    single_ext = complete_missing_records(single_ext, main_path, _ai_for(main_path, supps))
+            finally:
+                _TS.finishing = False
+                release_uploads(gemini_client, [main_path] + list(supps))
+        except Exception as e:
+            cat, detail = describe_api_error(e)
+            _TS.last_api_error = f"{cat}: {detail}"
+            single_ext = None
+        if not single_ext:
+            return False
+        _log_step("Step 3/3 · Saving", f"Writing '{sanitize_filename_for_upload(fn)}' to Excel & CSV...")
+        excel_manager.append_data(single_ext, main_path, supps, model_used=_TS.last_used_model or f"{args.provider} / {args.model}")
+        rate_limiter.mark_processed(fn)
+        clear_failed_file(args.failed_file, fn)
+        n_rec = len(single_ext.get("Database", []))
+        _log_ok(f"Recovered '{sanitize_filename_for_upload(fn)}' — {_bold(f'{n_rec} record(s)')} saved · {already_done + processed_count + 1}/{target_total} articles saved")
+        return True
+
+    def _retry_wait(seconds: int) -> bool:
+        """Waits before a retry round; False if the run must stop instead (pause, stop time)."""
+        end_t = time.time() + seconds
+        while time.time() < end_t:
+            if PAUSE_REQUESTED or (stop_dt and datetime.datetime.now() >= stop_dt):
+                return False
+            time.sleep(0.5)
+        return True
+
+    # Retry phase: articles split out of multi-article batches, then every article that failed for a
+    # temporary reason, in up to len(AUTO_RETRY_WAITS_SEC) rounds with a growing pause before each.
+    paths_by_name = {m.name: (m, list(sp)) for b in batches for m, sp in b}
+    retry_queue: List[str] = []
+    for m, _sp in skipped_for_retry:
+        if m.name not in retry_queue:
+            retry_queue.append(m.name)
+    final_failures: Dict[str, str] = {}
+    for fn, reason in failed_session:
+        if is_retryable_failure(reason) and fn in paths_by_name:
+            if fn not in retry_queue:
+                retry_queue.append(fn)
+        else:
+            final_failures[fn] = reason
+    no_wait_first = {m.name for m, _sp in skipped_for_retry}
+    round_no = 0
+    while retry_queue and stop_reason == "completed" and not PAUSE_REQUESTED and round_no < len(AUTO_RETRY_WAITS_SEC):
+        wait_s = 0 if round_no == 0 and set(retry_queue) <= no_wait_first else AUTO_RETRY_WAITS_SEC[round_no]
+        round_no += 1
         print()
-        print(f"  {_bold(f'INDIVIDUAL RETRY PHASE')}  {_dim(f'({len(skipped_for_retry)} article(s) being retried one-by-one)')}")
+        print(f"  {_bold(f'RETRYING {len(retry_queue)} FAILED ARTICLE(S)')}  {_dim(f'· automatic round {round_no}/{len(AUTO_RETRY_WAITS_SEC)}')}")
         print(_divider())
-        for main_path, supps in skipped_for_retry:
+        if wait_s:
+            _log_warn(f"Waiting {wait_s}s before trying again", "Gives the AI server time to recover. Pausing now keeps everything already saved.")
+            if not _retry_wait(wait_s):
+                stop_reason = "paused" if PAUSE_REQUESTED else "scheduled_stop"
+                break
+        still_failing: List[str] = []
+        for idx, fn in enumerate(retry_queue):
             if PAUSE_REQUESTED:
                 stop_reason = "paused"
-                break
-            if stop_dt and datetime.datetime.now() >= stop_dt:
+            elif stop_dt and datetime.datetime.now() >= stop_dt:
                 stop_reason = "scheduled_stop"
-                break
-            if not rate_limiter.can_make_request():
+            elif not rate_limiter.can_make_request():
                 stop_reason = "daily_limit"
+            if stop_reason != "completed":
+                still_failing.extend(retry_queue[idx:])
                 break
-            fn = main_path.name
             if fn in rate_limiter.state["processed_files"]:
                 continue
-            print(f"\n    {_dim('Retrying individually:')} {_bold(sanitize_filename_for_upload(fn))}")
-            try:
-                _TS.finishing = True
-                try:
-                    single_ext = process_batch(args.provider, api_key, gemini_client, args.model, [(main_path, supps)], system_prompt, rate_limiter, args.base_url, args.timeout_sec, fallback_list)
-                    if single_ext:
-                        single_ext = complete_missing_records(single_ext, main_path, _ai_for(main_path, supps))
-                finally:
-                    _TS.finishing = False
-                    release_uploads(gemini_client, [main_path] + list(supps))
-                if single_ext:
-                    _log_step("Step 3/3 · Saving", f"Writing '{sanitize_filename_for_upload(fn)}' to Excel & CSV...")
-                    excel_manager.append_data(single_ext, main_path, supps, model_used=_TS.last_used_model or f"{args.provider} / {args.model}")
-                    rate_limiter.mark_processed(fn)
-                    clear_failed_file(args.failed_file, fn)
-                    processed_count += 1
-                    n_rec = len(single_ext.get("Database", []))
-                    _log_ok(f"Recovered '{sanitize_filename_for_upload(fn)}' — {_bold(f'{n_rec} record(s)')} saved · {already_done + processed_count}/{target_total} articles saved")
-                else:
-                    reason = _TS.last_api_error or "Individual retry returned no data"
-                    record_failed_file(args.failed_file, fn, reason)
-                    failed_session.append((fn, reason))
-                    _log_err(f"Still failed: '{sanitize_filename_for_upload(fn)}'", reason)
-            except Exception as e:
-                cat, detail = describe_api_error(e)
-                record_failed_file(args.failed_file, fn, f"{cat}: {detail}")
-                failed_session.append((fn, f"{cat}: {detail}"))
-                _log_err(f"Failed: '{sanitize_filename_for_upload(fn)}' ({cat})", detail)
+            main_path, supps = paths_by_name[fn]
+            print(f"\n    {_dim(f'Trying again ({idx + 1}/{len(retry_queue)}):')} {_bold(sanitize_filename_for_upload(fn))}")
+            if _extract_one_again(main_path, supps):
+                processed_count += 1
+                continue
+            reason = _TS.last_api_error or "The AI returned no data"
+            record_failed_file(args.failed_file, fn, reason)
+            if is_retryable_failure(reason):
+                _log_err(f"Still failing: '{sanitize_filename_for_upload(fn)}'", reason)
+                still_failing.append(fn)
+                final_failures[fn] = reason
+            else:
+                _log_err(f"Failed: '{sanitize_filename_for_upload(fn)}' — not retried again", reason)
+                final_failures[fn] = reason
+        for fn in retry_queue:
+            if fn in rate_limiter.state["processed_files"]:
+                final_failures.pop(fn, None)
+        retry_queue = still_failing
+    for fn in retry_queue:
+        if fn not in rate_limiter.state["processed_files"] and fn not in final_failures:
+            final_failures[fn] = next((r for f, r in failed_session if f == fn), "Not retried (run stopped)")
+    failed_session = [(fn, r) for fn, r in final_failures.items() if fn not in rate_limiter.state["processed_files"]]
 
     remaining_total = sum(1 for m in main_papers if m.name not in rate_limiter.state["processed_files"])
     stopped_early = PAUSE_REQUESTED or (stop_dt and datetime.datetime.now() >= stop_dt) or stop_reason in ("paused", "scheduled_stop", "daily_limit")
+    if stop_reason == "completed" and failed_session:
+        stop_reason = "errors"
     all_completed = (len(main_papers) > 0 and remaining_total == 0 and not stopped_early)
     pilot_completed = (bool(args.max_articles and args.max_articles > 0) and processed_count >= len(pending_papers) and processed_count > 0 and not stopped_early)
 
@@ -3513,7 +3577,12 @@ def main():
     elapsed_str = f"{e_hrs}h {e_mins:02d}m {e_secs:02d}s" if e_hrs else (f"{e_mins}m {e_secs:02d}s" if e_mins else f"{e_secs}s")
 
     status_titles = {
-        "completed": ("EXTRACTION SESSION COMPLETE", "All queued batches finished", "DONE"),
+        "completed": ("EXTRACTION SESSION COMPLETE", "Every queued article was extracted and saved", "DONE"),
+        "errors": (
+            "EXTRACTION FINISHED WITH ERRORS",
+            f"{len(failed_session)} article(s) not extracted · Start Extraction tries them again",
+            "ERRORS",
+        ),
         "paused": ("EXTRACTION PAUSED SAFELY", "Every finished article is saved — click Start Extraction to resume", "PAUSED"),
         "scheduled_stop": ("SCHEDULED STOP TIME REACHED", "Every finished article is saved — click Start Extraction to resume", "SCHEDULED"),
         "daily_limit": ("DAILY API LIMIT REACHED", "Every finished article is saved — resume tomorrow, or change model/plan in AI & API Key", "QUOTA"),
@@ -3529,20 +3598,21 @@ def main():
 
     if failed_session:
         print()
-        print(f"    {_err('Failed Articles (saved for easy retry):')}")
+        tried = f" after {round_no} automatic retry round(s)" if round_no else ""
+        print(f"    {_err(f'NOT EXTRACTED — {len(failed_session)} article(s) failed{tried}:')}")
         for f_name, f_reason in failed_session[:10]:
             print(f"      {_err('✗')} {_bold(sanitize_filename_for_upload(f_name))}")
             print(f"        {_dim(f_reason[:140])}")
         if len(failed_session) > 10:
             print(f"      {_dim(f'... and {len(failed_session) - 10} more (see {args.failed_file})')}")
-        print(f"    {_dim('Tip: Run Option [3] -> Retry ONLY failed articles to re-process them.')}")
+        print(f"    {_dim('They are not in the Excel file yet. Click Start Extraction (Resume) to try them again; articles already saved are not redone.')}")
 
     print()
     print(_divider())
     if all_completed or pilot_completed:
         sample_human_verification(excel_path=args.output, seed=args.audit_seed, percent=args.audit_percent)
     else:
-        print(f"  {_dim(f'Audit sheet will be generated automatically once all articles finish (or anytime via Option [4]).')}")
+        print(f"  {_dim(f'Audit sheet will be generated automatically once all articles finish (or anytime from Audit & Results).')}")
 
 
 if __name__ == "__main__":

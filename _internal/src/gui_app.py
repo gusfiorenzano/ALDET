@@ -660,6 +660,7 @@ class MainWindow(QMainWindow):
         self._ext_total_n: int = 0
         self._ext_output_name: str = ""
         self._ext_state_file: Optional[Path] = None
+        self._ext_failed_file: Optional[Path] = None
 
         self.editor_analyze_timer = QTimer(self)
         self.editor_analyze_timer.setSingleShot(True)
@@ -4003,6 +4004,7 @@ class MainWindow(QMainWindow):
         st_l.setSpacing(6)
         st_top = QHBoxLayout()
         self.lbl_ext_action = QLabel("Ready to start extraction.")
+        self.lbl_ext_action.setTextFormat(Qt.PlainText)
         self.lbl_ext_action.setStyleSheet("font-size: 13px; font-weight: 700; color: #F8FAFC;")
         self.lbl_ext_action.setWordWrap(True)
         self.lbl_ext_eta = QLabel("")
@@ -4158,6 +4160,10 @@ class MainWindow(QMainWindow):
             self.lbl_ext_action.setText(clean.strip().lstrip("✓ ").split(" · ")[0])
         elif "[rpm sync]" in low or "[tpm sync]" in low or "exponential backoff" in low:
             self.lbl_ext_action.setText(f"Rate-limit / retry pacing: {clean.strip()}")
+        elif "retrying" in low and "failed article" in low:
+            self.lbl_ext_action.setText(f"Trying failed articles again: {clean.strip()}")
+        elif "waiting" in low and "before trying again" in low:
+            self.lbl_ext_action.setText(f"Trying failed articles again — {clean.strip().lstrip('! ')} so the AI server can recover...")
         elif "using backup model" in low:
             self.lbl_ext_action.setText(clean.strip())
         elif "extraction session complete" in low:
@@ -4266,6 +4272,7 @@ class MainWindow(QMainWindow):
             done_already = 0 if self.cmb_ext_mode.currentIndex() == 1 else launcher.get_resume_count(state_file)
             self._ext_pause_state = ""
             self._ext_state_file = state_file
+            self._ext_failed_file = failed_file
             self._ext_saved_n, self._ext_total_n = min(done_already, total_articles), total_articles
             self._ext_output_name = launcher.get_expected_output_filenames(prompt_path)[0]
             self._set_saved_label("already saved before this run" if done_already else "")
@@ -4416,6 +4423,37 @@ class MainWindow(QMainWindow):
             if not self._send_pause_signal():
                 self.proc.kill()
 
+    def _failed_article_names(self) -> List[str]:
+        try:
+            if self._ext_failed_file and self._ext_failed_file.exists():
+                return list(json.loads(self._ext_failed_file.read_text(encoding="utf-8")).keys())
+        except Exception:
+            pass
+        return []
+
+    def _warn_failed_articles(self, failed: List[str], saved: int, total: int) -> None:
+        box = QMessageBox(self)
+        box.setWindowTitle("Extraction Finished with Errors")
+        box.setIcon(QMessageBox.Warning)
+        box.setText(f"{len(failed) or 'Some'} article(s) could not be extracted and are NOT in the Excel file.")
+        names = "\n".join(f"• {n}" for n in failed[:12]) + (f"\n• ... and {len(failed) - 12} more" if len(failed) > 12 else "")
+        box.setInformativeText(
+            f"{saved} of {total} articles are saved. ALDET already tried these again automatically; the reason is in the "
+            "detailed log (usually the AI server was busy).\n\n"
+            + (names + "\n\n" if names else "")
+            + "Try Again Now extracts only these; articles already saved are not redone."
+        )
+        b_retry = box.addButton("Try Again Now", QMessageBox.AcceptRole)
+        box.addButton("Later", QMessageBox.RejectRole)
+        box.setDefaultButton(b_retry)
+        box.exec()
+        if box.clickedButton() == b_retry:
+            prev_scope = self.cmb_ext_scope.currentIndex()
+            self.cmb_ext_mode.setCurrentIndex(0)  # resume: keep what is saved
+            self.cmb_ext_scope.setCurrentIndex(2)  # only the failed articles
+            self.action_start_extraction()
+            self.cmb_ext_scope.setCurrentIndex(prev_scope)
+
     def _on_proc_finished(self, exit_code: int, _status: Any) -> None:
         self.btn_start_ext.setVisible(True)
         self.btn_pause_ext.setVisible(False)
@@ -4444,6 +4482,15 @@ class MainWindow(QMainWindow):
                 f"Paused safely. {saved} of {total} articles are saved; nothing was lost. "
                 f"Click Start Extraction to continue with the {remaining} remaining."
             )
+        elif "EXTRACTION FINISHED WITH ERRORS" in log_tail:
+            failed = self._failed_article_names()
+            n_failed = len(failed) or remaining
+            self.ext_progress.setFormat(f"Finished with errors — {counts} · {n_failed} failed")
+            self.lbl_ext_action.setText(
+                f"⚠ Finished with errors: {n_failed} article(s) could not be extracted, even after automatic retries. "
+                f"{saved} of {total} articles are saved. Click Start Extraction to try them again."
+            )
+            QTimer.singleShot(0, lambda: self._warn_failed_articles(failed, saved, total))
         elif "DAILY API LIMIT REACHED" in log_tail:
             self.ext_progress.setFormat(f"Daily limit reached — {counts}")
             self.lbl_ext_action.setText(f"Daily API limit reached. {saved} of {total} articles are saved; resume tomorrow.")
