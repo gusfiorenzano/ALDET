@@ -101,6 +101,8 @@ def read_prompt_elements(prompt_path: Path) -> Tuple[List[Tuple[str, Any]], str]
                         parsed_rows.append(cells)
                 if parsed_rows:
                     elements.append(("tbl", (parsed_rows[0], parsed_rows[1:])))
+    elif ext == ".md":
+        elements = _read_markdown_elements(prompt_path.read_text(encoding="utf-8"))
     else:
         raw_text = prompt_path.read_text(encoding="utf-8")
         blocks = [b.strip() for b in re.split(r"\n\s*\n", raw_text) if b.strip()]
@@ -121,9 +123,17 @@ def read_prompt_elements(prompt_path: Path) -> Tuple[List[Tuple[str, Any]], str]
         (i for i, (t, c) in enumerate(elements) if t == "p" and _marker(c) in START_MARKERS),
         0,
     )
+    default_end = len(elements) - 1
+    if ext == ".md":
+        # A Markdown prompt may carry a second pass (e.g. "# PASS 2 — EVIDENCE") meant for another tool;
+        # ALDET builds its own Evidence request, so the operational text stops before it.
+        default_end = next(
+            (i - 1 for i, (t, c) in enumerate(elements) if t == "p" and MD_SECOND_PASS_RE.match(c)),
+            default_end,
+        )
     end_idx = next(
         (i for i, (t, c) in enumerate(elements) if t == "p" and _marker(c) in END_MARKERS),
-        len(elements) - 1,
+        default_end,
     )
     op_elements = elements[start_idx : end_idx + 1]
 
@@ -138,6 +148,54 @@ def read_prompt_elements(prompt_path: Path) -> Tuple[List[Tuple[str, Any]], str]
 
     operational_text = "\n\n".join(op_chunks)
     return op_elements, operational_text
+
+
+MD_SECOND_PASS_RE = re.compile(r"^pass\s*2\b", re.IGNORECASE)
+MD_TABLE_SEPARATOR_RE = re.compile(r"^\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)*\|?\s*$")
+
+
+def _split_md_row(line: str) -> List[str]:
+    return [c.strip() for c in line.strip().strip("|").split("|")]
+
+
+def _read_markdown_elements(raw_text: str) -> List[Tuple[str, Any]]:
+    """Markdown prompt -> elements. HTML comments are notes for humans and are dropped;
+    pipe tables become tables, headings and other lines become paragraphs."""
+    text = re.sub(r"<!--.*?-->", "", raw_text, flags=re.DOTALL)
+    elements: List[Tuple[str, Any]] = []
+    table: List[List[str]] = []
+
+    def flush_table() -> None:
+        if table:
+            elements.append(("tbl", (table[0], table[1:])))
+            table.clear()
+
+    for ln in text.splitlines():
+        s = ln.strip()
+        if s.startswith("|"):
+            if not MD_TABLE_SEPARATOR_RE.match(s):
+                table.append(_split_md_row(s))
+            continue
+        flush_table()
+        if not s:
+            continue
+        if s.startswith("#"):
+            s = s.lstrip("#").strip()
+        elif s.startswith("* "):
+            s = "- " + s[2:].strip()
+        if s:
+            elements.append(("p", s))
+    flush_table()
+    return elements
+
+
+def _is_schema_table(headers: List[str]) -> bool:
+    """A closed column schema: | Key | Excel_header | Type | Allowed | Rule |."""
+    low = [h.strip().lower() for h in headers]
+    return "key" in low and "excel_header" in low
+
+
+SCHEMA_TYPE_TO_JSON = {"number": "number", "integer": "integer", "text": "string", "string": "string"}
 
 
 def infer_column_json_type(col_name: str, description: str) -> str:
@@ -163,6 +221,9 @@ def parse_prompt_metadata(
     columns: List[str] = []
     col_descriptions: Dict[str, str] = {}
     validation_bullets: List[str] = []
+    schema_keys: Dict[str, str] = {}      # JSON key -> spreadsheet header
+    col_types: Dict[str, str] = {}        # header -> number | integer | text
+    col_allowed: Dict[str, List[str]] = {}  # header -> closed vocabulary
 
     for etype, content in op_elements:
         if etype == "p":
@@ -173,6 +234,27 @@ def parse_prompt_metadata(
                     validation_bullets.append(rule_text)
         elif etype == "tbl":
             headers, rows = content
+            if headers and _is_schema_table(headers):
+                idx = {h.strip().lower(): i for i, h in enumerate(headers)}
+
+                def cell(row: List[str], name: str) -> str:
+                    i = idx.get(name)
+                    return row[i].strip() if i is not None and i < len(row) else ""
+
+                for row in rows:
+                    key, header = cell(row, "key"), cell(row, "excel_header")
+                    if not key or not header or header in col_descriptions:
+                        continue
+                    ctype = cell(row, "type").lower() or "text"
+                    allowed = [a.strip() for a in cell(row, "allowed").split(";") if a.strip()]
+                    rule = cell(row, "rule")
+                    columns.append(header)
+                    col_descriptions[header] = rule + (f" Allowed: {' | '.join(allowed)}." if allowed else "")
+                    schema_keys[key] = header
+                    col_types[header] = ctype if ctype in SCHEMA_TYPE_TO_JSON else "text"
+                    if allowed:
+                        col_allowed[header] = allowed
+                continue
             if not headers or "column" not in headers[0].strip().lower():
                 continue
             for row in rows:
@@ -188,8 +270,15 @@ def parse_prompt_metadata(
                         columns.append(col_name)
                         col_descriptions[col_name] = desc_cell
 
+    schema_mode = bool(schema_keys)
     mandatory_front = ["Article_ID", "Record_ID", "Original_Code", "Article_Title", "Authors", "Year", "DOI"]
     mandatory_back = ["Source_File", "Supplements_Consulted", "Verification_Status", "Pending_Issues", "Notes"]
+    if schema_mode:
+        # A closed schema defines every column itself; only the record key is required.
+        # Case variants (Source_file vs Source_File) are matched, never duplicated.
+        present = {c.lower() for c in columns}
+        mandatory_front = [c for c in ("Record_ID",) if c.lower() not in present]
+        mandatory_back = []
 
     for col in reversed(mandatory_front):
         if col not in col_descriptions:
@@ -204,6 +293,7 @@ def parse_prompt_metadata(
     m_xlsx = re.search(r"([A-Za-z0-9_\-]+\.xlsx)", operational_text)
     excel_filename = m_xlsx.group(1) if m_xlsx else "Extracted_Research_Database.xlsx"
 
+    record_id_style = "article_form" if re.search(r"ART-x{2,3}_FORM-y{2,3}", operational_text) else "prefix"
     m_rec = re.search(r"Record_ID\s*\(([A-Z0-9]+)-001", operational_text)
     if not m_rec:
         m_rec = re.search(r"and\s+([A-Z0-9]+)-001", operational_text)
@@ -222,7 +312,12 @@ def parse_prompt_metadata(
         "excel_filename": excel_filename,
         "record_prefix": record_prefix,
         "audit_percent": audit_percent,
-        "auto_create_new_columns": "AUTO-CREATE NEW COLUMNS: DISABLED" not in up_text,
+        "auto_create_new_columns": (not schema_mode) and "AUTO-CREATE NEW COLUMNS: DISABLED" not in up_text,
+        "schema_mode": schema_mode,
+        "schema_keys": schema_keys,
+        "col_types": col_types,
+        "col_allowed": col_allowed,
+        "record_id_style": record_id_style,
         "auto_convert_units": "AUTOMATIC UNIT CONVERSION: DISABLED" not in up_text,
         "extract_from_figures": "EXTRACT DATA FROM FIGURES: DISABLED" not in up_text,
         "extract_from_charts": "EXTRACT DATA FROM CHARTS/GRAPHS: DISABLED" not in up_text,
@@ -251,6 +346,9 @@ def build_local_dictionary(meta: Dict[str, Any]) -> List[Dict[str, str]]:
     for col in meta["columns"]:
         desc = (meta["col_descriptions"].get(col) or "").strip() or "NaN"
         jtype = infer_column_json_type(col, desc)
+        stype = meta.get("col_types", {}).get(col)
+        if stype:
+            jtype = {"number": "number", "integer": "number"}.get(stype, "string")
         if jtype.startswith("number"):
             data_type = "Numeric"
         elif jtype.startswith("Yes"):
@@ -269,6 +367,7 @@ def build_local_dictionary(meta: Dict[str, Any]) -> List[Dict[str, str]]:
             "Data_Type": data_type,
             "Unit": m_unit.group(1).strip() if m_unit else "NaN",
             "Provisional_Role": role,
+            "Allowed_Values": " | ".join(meta.get("col_allowed", {}).get(col, [])) or "NaN",
             "Notes": "Generated from the extraction protocol",
         })
     return rows
@@ -278,8 +377,23 @@ def build_json_schema_instruction(meta: Dict[str, Any]) -> str:
     """Builds the English JSON_SCHEMA_INSTRUCTION tailored to the parsed columns."""
     rec_prefix = meta["record_prefix"]
     db_fields_lines: List[str] = []
+    schema_mode = meta.get("schema_mode", False)
+    header_to_key = {h: k for k, h in meta.get("schema_keys", {}).items()}
 
-    for col in meta["columns"]:
+    if schema_mode:
+        for col in meta["columns"]:
+            key = header_to_key.get(col, col)
+            ctype = meta["col_types"].get(col, "text")
+            allowed = meta["col_allowed"].get(col)
+            if col == "Record_ID":
+                spec = "string (any unique label; the application assigns the final Record_ID)"
+            elif allowed:
+                spec = " | ".join(allowed) + " | null"
+            else:
+                spec = {"number": "number | null", "integer": "integer | null"}.get(ctype, "string | null")
+            db_fields_lines.append(f'      {json.dumps(key)}: {json.dumps(spec)}')
+
+    for col in ([] if schema_mode else meta["columns"]):
         desc = meta["col_descriptions"].get(col, "")
         short_desc = desc[:130].rstrip(".") + ("..." if len(desc) > 130 else "") if desc else ""
         jtype = infer_column_json_type(col, desc)
@@ -310,7 +424,20 @@ def build_json_schema_instruction(meta: Dict[str, Any]) -> str:
 
     db_block = ",\n".join(db_fields_lines)
 
-    article_cols = ", ".join(c for c in meta["columns"] if c.lower() in ARTICLE_LEVEL_COLUMN_KEYS) or "the bibliographic columns"
+    article_names = [header_to_key.get(c, c) for c in meta["columns"] if c.lower() in ARTICLE_LEVEL_COLUMN_KEYS]
+    article_cols = ", ".join(article_names) or "the bibliographic columns"
+    if schema_mode:
+        missing_rule = (
+            "CLOSED SCHEMA: inside each Database record use ONLY the keys listed above (exactly as written). Never add, rename or split keys;\n"
+            "a reported value without a key goes briefly into \"Notes\". Keys with listed values accept only those exact values.\n"
+            "Essential rule: for missing or unverifiable values use null (or omit the key); never use 0, \"\" or \"Not reported\" for missing data.\n"
+            "In Evidence, \"Column_Name\" is the record key (e.g., one of the keys above)."
+        )
+    else:
+        missing_rule = (
+            'Essential rule: For missing numeric values or unavailable data, strictly use the string "NaN" '
+            '(never use null, empty string "", or 0 for unreported data).'
+        )
 
     return f"""
 MANDATORY OUTPUT FORMAT: VALID JSON ONLY.
@@ -373,7 +500,7 @@ from the protocol.
     }}
   ]
 }}
-Essential rule: For missing numeric values or unavailable data, strictly use the string "NaN" (never use null, empty string "", or 0 for unreported data).
+{missing_rule}
 
 OUTPUT SIZE RULES (they override any other instruction about how the JSON is written; they never reduce WHICH records are extracted):
 1. ENUMERATE FIRST: in the main-article Screening entry, list EVERY record you identified in "Records_List" (one short unique label each,
@@ -784,6 +911,12 @@ SHEET_THEMES = {
 
 CANONICAL_HEADERS_DATABASE = __CANONICAL_HEADERS_REPR__
 COLUMN_SYNONYM_MAP: Dict[str, str] = {}
+# Closed schema (Markdown prompt with a | Key | Excel_header | Type | Allowed | Rule | table).
+SCHEMA_MODE = __SCHEMA_MODE__
+SCHEMA_KEY_TO_HEADER: Dict[str, str] = __SCHEMA_KEYS_REPR__
+SCHEMA_COLUMN_TYPES: Dict[str, str] = __SCHEMA_TYPES_REPR__
+SCHEMA_ALLOWED_VALUES: Dict[str, List[str]] = __SCHEMA_ALLOWED_REPR__
+RECORD_ID_STYLE = __RECORD_ID_STYLE_REPR__
 CUSTOM_VALIDATION_RULES = __CUSTOM_VALIDATION_RULES_REPR__
 EMBEDDED_OPERATIONAL_PROMPT = __EMBEDDED_PROMPT_REPR__
 JSON_SCHEMA_INSTRUCTION = __JSON_SCHEMA_REPR__
@@ -2503,7 +2636,81 @@ def is_missing_val(val: Any) -> bool:
     return str(val).strip() in ("", "NaN", "nan", "None", "null", "NULL", "N/A", "n/a", "-")
 
 
+_HEADER_BY_LOWER = {h.lower(): h for h in CANONICAL_HEADERS_DATABASE}
+
+
+def header_for(name: str) -> str:
+    """Spreadsheet header for an internal or schema name (Source_File -> Source_file), case-insensitive."""
+    if name in SCHEMA_KEY_TO_HEADER:
+        return SCHEMA_KEY_TO_HEADER[name]
+    return _HEADER_BY_LOWER.get(str(name).lower(), name)
+
+
+def apply_schema_keys(record: Dict[str, Any]) -> Dict[str, Any]:
+    """Renames JSON keys of a closed schema to their spreadsheet headers (in place)."""
+    if not SCHEMA_MODE:
+        return record
+    for k in list(record.keys()):
+        h = header_for(k)
+        if h != k:
+            v = record.pop(k)
+            if h not in record or is_missing_val(record.get(h)):
+                record[h] = v
+    return record
+
+
+def _schema_note(cleaned: Dict[str, Any], note: str) -> None:
+    col = header_for("Pending_Issues")
+    if col not in CANONICAL_HEADERS_DATABASE:
+        col = header_for("Notes")
+    prev = cleaned.get(col)
+    cleaned[col] = note if is_missing_val(prev) or str(prev).strip() == "None" else f"{prev}; {note}"
+
+
+def enforce_closed_schema(cleaned: Dict[str, Any]) -> Dict[str, Any]:
+    """Drops keys outside the schema and values outside the declared type/vocabulary, noting each one."""
+    if not SCHEMA_MODE:
+        return cleaned
+    internal = {"Article_ID", "Record_ID", "Record_Label", "Extraction_Model"}
+    extra = [k for k in cleaned if k not in CANONICAL_HEADERS_DATABASE and k not in internal]
+    for k in extra:
+        cleaned.pop(k, None)
+    if extra:
+        _schema_note(cleaned, "Ignored keys outside the schema: " + ", ".join(sorted(extra)[:12]))
+    for col, ctype in SCHEMA_COLUMN_TYPES.items():
+        val = cleaned.get(col)
+        if is_missing_val(val):
+            continue
+        allowed = SCHEMA_ALLOWED_VALUES.get(col)
+        if allowed:
+            sval = str(val).strip()
+            if ctype == "integer":
+                try:
+                    sval = str(int(float(sval)))
+                except ValueError:
+                    pass
+            match = next((a for a in allowed if sval.lower() == a.lower()), None)
+            if match is None:
+                cleaned[col] = "NaN"
+                _schema_note(cleaned, f"{col}: '{str(val)[:40]}' is not an allowed value")
+                continue
+            cleaned[col] = int(match) if ctype == "integer" and match.lstrip("-").isdigit() else match
+            continue
+        if ctype in ("number", "integer"):
+            if isinstance(val, bool):
+                val = int(val)
+            try:
+                num = float(str(val).strip())
+            except ValueError:
+                cleaned[col] = "NaN"
+                _schema_note(cleaned, f"{col}: non-numeric value '{str(val)[:40]}' removed")
+                continue
+            cleaned[col] = int(num) if ctype == "integer" or (num.is_integer() and "." not in str(val)) else num
+    return cleaned
+
+
 def sanitize_record(record: Dict[str, Any], canonical_article_id: str, record_index: int) -> Dict[str, Any]:
+    record = apply_schema_keys(dict(record))
     cleaned: Dict[str, Any] = {}
     for k, v in record.items():
         k_clean = COLUMN_SYNONYM_MAP.get(k.strip(), k.strip())
@@ -2514,7 +2721,10 @@ def sanitize_record(record: Dict[str, Any], canonical_article_id: str, record_in
         if col not in cleaned or is_missing_val(cleaned[col]):
             cleaned[col] = "NaN"
     cleaned["Article_ID"] = canonical_article_id
-    cleaned["Record_ID"] = f"{RECORD_ID_PREFIX}-{record_index:03d}"
+    if RECORD_ID_STYLE == "article_form":
+        cleaned["Record_ID"] = f"{canonical_article_id}_FORM-{record_index:03d}"
+    else:
+        cleaned["Record_ID"] = f"{RECORD_ID_PREFIX}-{record_index:03d}"
     for std_col in ("Standardized_Primary_Outcome", "Standardized_Outcome"):
         if std_col in cleaned:
             cleaned[std_col] = "NaN"
@@ -2523,7 +2733,7 @@ def sanitize_record(record: Dict[str, Any], canonical_article_id: str, record_in
     if "Verification_Status" in cleaned:
         if is_missing_val(cleaned.get("Verification_Status")) or str(cleaned.get("Verification_Status")).upper() == "VERIFIED":
             cleaned["Verification_Status"] = "PENDING_HUMAN"
-    return cleaned
+    return enforce_closed_schema(cleaned)
 
 
 def safe_save_workbook(wb: openpyxl.Workbook, excel_path: Path, max_attempts: int = 8) -> None:
@@ -2806,7 +3016,7 @@ class ExcelManager:
     def _find_duplicate_article(self, wb: openpyxl.Workbook, doi: str, title: str) -> Optional[str]:
         norm_doi = normalize_doi(doi)
         norm_title = normalize_text_for_matching(title)
-        for sheet_name, title_col in (("Database", "Article_Title"), ("Screening", "Title")):
+        for sheet_name, title_col in (("Database", header_for("Article_Title")), ("Screening", "Title")):
             if sheet_name not in wb.sheetnames:
                 continue
             ws = wb[sheet_name]
@@ -2857,7 +3067,7 @@ class ExcelManager:
             elif scr_cat.lower() in ("out of scope", "review", "duplicate"):
                 raw_records = []
 
-            raw_records = [r for r in raw_records if isinstance(r, dict)]
+            raw_records = [apply_schema_keys(r) for r in raw_records if isinstance(r, dict)]
             article_cols = [c for c in CANONICAL_HEADERS_DATABASE if c.lower() in ARTICLE_LEVEL_COLUMN_KEYS]
             if raw_records:
                 first_vals = {c: raw_records[0].get(c) for c in article_cols if not is_missing_val(raw_records[0].get(c))}
@@ -2955,8 +3165,8 @@ class ExcelManager:
                                 for prev_r in range(2, ws_base.max_row + 1):
                                     ws_base.cell(row=prev_r, column=len(headers_base), value="NaN")
                 for rec in records:
-                    rec["Source_File"] = main_path.name
-                    rec["Supplements_Consulted"] = supp_str
+                    rec[header_for("Source_File")] = main_path.name
+                    rec[header_for("Supplements_Consulted")] = supp_str
                     rec["Extraction_Model"] = model_label
                     row_data = []
                     for h in headers_base:
@@ -2989,6 +3199,8 @@ class ExcelManager:
                     old_r = str(ev.get("Record_ID", "")).strip()
                     if old_r in id_rec_map:
                         ev["Record_ID"] = id_rec_map[old_r]
+                    if SCHEMA_MODE and not is_missing_val(ev.get("Column_Name")):
+                        ev["Column_Name"] = header_for(str(ev["Column_Name"]).strip())
                     if is_missing_val(ev.get("Filename")):
                         ev["Filename"] = main_path.name
                     ws_evid.append([sanitize_spreadsheet_cell(ev.get(h, "NaN")) if not is_missing_val(ev.get(h)) else "NaN" for h in headers_evid])
@@ -3659,6 +3871,11 @@ def render_extractor_script(
         "__EMBEDDED_PROMPT_REPR__": repr(meta["operational_text"]),
         "__JSON_SCHEMA_REPR__": repr(json_schema),
         "__LOCAL_DICTIONARY_REPR__": repr(build_local_dictionary(meta)),
+        "__SCHEMA_MODE__": repr(meta.get("schema_mode", False)),
+        "__SCHEMA_KEYS_REPR__": repr(meta.get("schema_keys", {})),
+        "__SCHEMA_TYPES_REPR__": repr(meta.get("col_types", {})),
+        "__SCHEMA_ALLOWED_REPR__": repr(meta.get("col_allowed", {})),
+        "__RECORD_ID_STYLE_REPR__": repr(meta.get("record_id_style", "prefix")),
     }.items():
         code = code.replace(placeholder, val)
     return code
