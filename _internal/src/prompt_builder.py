@@ -856,6 +856,70 @@ def get_schema_columns(cfg: Dict[str, Any]) -> List[Dict[str, str]]:
     return out
 
 
+def column_rules(cfg: Dict[str, Any]) -> Dict[str, str]:
+    """Header -> the researcher's own rule for that column (a rule shared by several columns is
+    given to each of them, not as 'Same rule as ...')."""
+    out: Dict[str, str] = {}
+    raw: List[Any] = list(cfg.get("custom_columns", []) or [])
+    if not raw:
+        for key in ("characterization_columns", "methodology_columns", "outcome_columns"):
+            raw.extend(cfg.get(key, []) or [])
+    for item in raw:
+        names, rule = (item.get("name", ""), item.get("rule", "")) if isinstance(item, dict) else ((list(item) + ["", ""])[:2])
+        for name in _split_columns(_clean_cell(names)):
+            out.setdefault(name, _clean_cell(rule))
+    return out
+
+
+def set_column_rule(cfg: Dict[str, Any], header: str, rule: str) -> bool:
+    """Gives one column a new rule in cfg['custom_columns'] (legacy column lists are moved there
+    first). A column that shares its row with others is split into its own row, which keeps
+    the type, allowed values, group and condition. Returns False if the column is not found."""
+    rule = _clean_cell(rule)
+    if not rule:
+        return False
+    if not cfg.get("custom_columns"):
+        legacy: List[Any] = []
+        for key in ("characterization_columns", "methodology_columns", "outcome_columns"):
+            legacy.extend(cfg.get(key, []) or [])
+        if not legacy:
+            return False
+        cfg["custom_columns"] = legacy
+        for key in ("characterization_columns", "methodology_columns", "outcome_columns"):
+            cfg.pop(key, None)
+    rows: List[Any] = cfg["custom_columns"]
+    want = header.strip().lower()
+    for i, item in enumerate(rows):
+        is_dict = isinstance(item, dict)
+        names = _split_columns(_clean_cell(item.get("name", "") if is_dict else (list(item) + [""])[0]))
+        hit = next((n for n in names if n.lower() == want), None)
+        if hit is None:
+            continue
+        if len(names) == 1:
+            if is_dict:
+                item["rule"] = rule
+            else:
+                seq = list(item) + [""] * max(0, 2 - len(item))
+                seq[1] = rule
+                rows[i] = seq
+            return True
+        rest = "; ".join(n for n in names if n != hit)
+        if is_dict:
+            own = dict(item, name=hit, rule=rule)
+            own.pop("key", None)
+            item["name"] = rest
+        else:
+            seq = list(item) + [""] * max(0, 2 - len(item))
+            own = [hit, rule] + seq[2:]
+            if len(own) > 6:
+                own[6] = ""  # an own key belonged to the shared row
+            seq[0] = rest
+            rows[i] = seq
+        rows.insert(i + 1, own)
+        return True
+    return False
+
+
 def _mandatory_schema_rows(cfg: Dict[str, Any]) -> Tuple[List[Dict[str, str]], List[Dict[str, str]]]:
     prefix = str(cfg.get("record_id_prefix") or "REC").upper()
     unit = _clean_cell(cfg.get("unit_of_observation", "")) or "record"

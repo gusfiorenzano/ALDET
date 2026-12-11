@@ -435,10 +435,11 @@ class AuditReviewDialog(QDialog):
         start = rows.index(r)
         nxt = next((x for x in rows[start + 1:] + rows[:start] if not x.reviewed), None)
         if nxt is None:
+            self._request_save()
             QMessageBox.information(
                 self, "All Rows Audited",
                 "Every Audit row is audited and saved.\n\nClose this window and click Column Accuracy to see which "
-                "columns need a better rule, with your notes, ready for an AI chat.",
+                "columns need a better rule, then Improve Prompt with AI to fix them.",
             )
             return
         if self.cmb_filter.currentIndex() == 2:

@@ -307,7 +307,7 @@ def accuracy_report_text(overview: Dict[str, Any], rows: List[Dict[str, Any]], r
                          notes: Optional[Dict[str, Any]] = None, max_columns: int = 15,
                          max_notes: int = 8, max_observations: int = 30) -> str:
     """Plain-text report of the weakest columns, with their current rules, error examples and the
-    reviewer's notes (audit_session.review_notes), ready to paste into any AI chat to ask for better rules."""
+    reviewer's notes (audit_session.review_notes), used to ask the AI for better rules (prompt_improver)."""
     notes = notes or {}
     col_notes: Dict[str, List[str]] = notes.get("columns", {}) or {}
     observations: List[str] = notes.get("observations", []) or []

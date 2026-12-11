@@ -527,53 +527,81 @@ def get_today_api_usage_summary(settings: Optional[Dict[str, Any]] = None) -> Di
     }
 
 
-def test_api_connection(settings: Dict[str, Any]) -> bool:
-    provider, model, base_url = settings["provider"], settings["model"], settings.get("base_url", "")
+def _api_key_for(settings: Dict[str, Any]) -> str:
+    provider, base_url = settings["provider"], settings.get("base_url", "")
     api_key = get_saved_api_key(provider)
     if not api_key and provider == "custom" and any(h in base_url.lower() for h in ("localhost", "127.0.0.1")):
         api_key = "local-no-key"
+    return api_key
+
+
+def ask_ai(settings: Dict[str, Any], prompt: str, max_tokens: Optional[int] = None, timeout: int = 180,
+           model: Optional[str] = None) -> str:
+    """Sends one text prompt to the configured provider and returns the answer's text.
+    Raises on any failure (no key, network, HTTP error, empty answer)."""
+    provider, base_url = settings["provider"], settings.get("base_url", "")
+    model = model or settings["model"]
+    api_key = _api_key_for(settings)
     if not api_key:
+        raise RuntimeError(f"No API key saved for {PROVIDERS[provider]['name']}. Add it in the AI & API Key step.")
+    text = ""
+    if provider == "gemini":
+        from google import genai
+        from google.genai import types
+        client = genai.Client(api_key=api_key, http_options=types.HttpOptions(timeout=timeout * 1000))
+        # Newer Gemini models reject some request options (e.g. thinking_budget=0 or a
+        # tiny output cap) with a bare "400 INVALID_ARGUMENT": try the request with options
+        # first, then fall back to a plain one with no generation options at all.
+        attempts = ((types.GenerateContentConfig(max_output_tokens=max_tokens),) if max_tokens else ()) + (None,)
+        for i, cfg in enumerate(attempts):
+            try:
+                resp = client.models.generate_content(model=model, contents=prompt, config=cfg)
+                text = getattr(resp, "text", "") or ""
+                break
+            except Exception as inner_e:
+                msg = str(inner_e)
+                if i == len(attempts) - 1 or not ("400" in msg or "INVALID_ARGUMENT" in msg):
+                    raise
+    elif provider == "claude":
+        import requests
+        r = requests.post(
+            "https://api.anthropic.com/v1/messages",
+            headers={"x-api-key": api_key, "anthropic-version": "2023-06-01", "content-type": "application/json"},
+            json={"model": model, "max_tokens": max_tokens or 8000, "messages": [{"role": "user", "content": prompt}]},
+            timeout=timeout,
+        )
+        r.raise_for_status()
+        text = "".join(b.get("text", "") for b in r.json().get("content", []) if b.get("type") == "text")
+    else:
+        import requests
+        url = (base_url or PROVIDERS[provider].get("base_url") or "https://api.openai.com/v1").rstrip("/")
+        body: Dict[str, Any] = {"model": model, "messages": [{"role": "user", "content": prompt}]}
+        if max_tokens:
+            body["max_tokens"] = max_tokens
+        r = requests.post(
+            f"{url}/chat/completions",
+            headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+            json=body,
+            timeout=timeout,
+        )
+        r.raise_for_status()
+        choices = r.json().get("choices") or [{}]
+        text = (choices[0].get("message") or {}).get("content") or ""
+    record_auxiliary_api_usage(tokens_est=max(4, len(prompt) // 4 + len(text) // 4))
+    if not text.strip():
+        raise RuntimeError(f"{PROVIDERS[provider]['name']} ({model}) returned an empty answer.")
+    return text
+
+
+def test_api_connection(settings: Dict[str, Any]) -> bool:
+    provider, model = settings["provider"], settings["model"]
+    if not _api_key_for(settings):
         print("  [Test Failed] No API key saved for this provider.")
         return False
 
     print(f"\n  [Testing Connection] Pinging {PROVIDERS[provider]['name']} ({model})...", flush=True)
     try:
-        if provider == "gemini":
-            from google import genai
-            from google.genai import types
-            client = genai.Client(api_key=api_key, http_options=types.HttpOptions(timeout=20000))
-            # Newer Gemini models reject some request options (e.g. thinking_budget=0 or a
-            # tiny output cap) with a bare "400 INVALID_ARGUMENT": try a lean request
-            # first, then fall back to a plain one with no generation options at all.
-            attempts = (types.GenerateContentConfig(max_output_tokens=16), None)
-            for i, cfg in enumerate(attempts):
-                try:
-                    client.models.generate_content(model=model, contents="OK", config=cfg)
-                    break
-                except Exception as inner_e:
-                    text = str(inner_e)
-                    if i == len(attempts) - 1 or not ("400" in text or "INVALID_ARGUMENT" in text):
-                        raise
-        elif provider == "claude":
-            import requests
-            r = requests.post(
-                "https://api.anthropic.com/v1/messages",
-                headers={"x-api-key": api_key, "anthropic-version": "2023-06-01", "content-type": "application/json"},
-                json={"model": model, "max_tokens": 2, "messages": [{"role": "user", "content": "OK"}]},
-                timeout=20,
-            )
-            r.raise_for_status()
-        else:
-            import requests
-            url = (base_url or PROVIDERS[provider].get("base_url") or "https://api.openai.com/v1").rstrip("/")
-            r = requests.post(
-                f"{url}/chat/completions",
-                headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
-                json={"model": model, "max_tokens": 2, "messages": [{"role": "user", "content": "OK"}]},
-                timeout=20,
-            )
-            r.raise_for_status()
-        record_auxiliary_api_usage(tokens_est=4)
+        ask_ai(settings, "OK", max_tokens=16, timeout=20)
         print(f"  [Connection OK] Successfully connected to {PROVIDERS[provider]['name']} -> {model}!")
         return True
     except Exception as e:

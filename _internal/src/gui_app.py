@@ -4710,7 +4710,8 @@ class MainWindow(QMainWindow):
             "sampled row is shown beside its article (search it, switch to the supplements). Correct the wrong values, "
             "add a note to a column or to the whole row, and click <b>Mark Audited &amp; Next</b>. Then click "
             "<b>Column Accuracy</b>: ALDET compares each reviewed row with the AI's original and shows which columns "
-            "need a better rule, with your notes, ready to paste into an AI chat. "
+            "need a better rule; <b>Improve Prompt with AI</b> there proposes new rules from the errors and your notes, "
+            "and you choose which ones go into the prompt. "
             "<span style='color:#94A3B8;'>You can also review the Audit sheet in Excel: correct the cells, set "
             "<i>Audit_Status</i> to VERIFIED or DIVERGENT, save and close it.</span>"
         )
@@ -4932,8 +4933,8 @@ class MainWindow(QMainWindow):
             + ("<br>Saved as the <b>Column_Accuracy</b> sheet of the workbook." if saved else
                "<br><span style='color:#FBBF24;'>The workbook is open in Excel, so the Column_Accuracy sheet was not "
                "saved. Close it and click Column Accuracy again to keep it.</span>")
-            + "<br>Improve the rule of the weakest columns in the prompt, then run a new pilot. "
-              "<b>Copy Report for an AI Chat</b> gives any chatbot the rules and the errors so it can suggest better rules."
+            + "<br><b>Improve Prompt with AI</b> asks your AI for better rules for the weakest columns, from these "
+              "errors and your review notes; you choose which ones go into the prompt, then run a new pilot."
         )
         head.setTextFormat(Qt.RichText)
         head.setWordWrap(True)
@@ -4957,27 +4958,66 @@ class MainWindow(QMainWindow):
         hh.setSectionResizeMode(6, QHeaderView.Stretch)
         dl.addWidget(tbl, 1)
         btns = QHBoxLayout()
-        b_copy = QPushButton("Copy Report for an AI Chat")
-        b_copy.setObjectName("PrimaryBtn")
-        b_copy.setToolTip("Copies the weakest columns, their current rules, the errors and your review notes, "
-                          "with a request for better rules.")
-
-        def _copy() -> None:
-            QApplication.clipboard().setText(aldet_shared.accuracy_report_text(overview, rows, rules, notes))
-            b_copy.setText("Copied ✓")
-
-        b_copy.clicked.connect(_copy)
+        b_improve = QPushButton("Improve Prompt with AI")
+        b_improve.setObjectName("PrimaryBtn")
+        b_improve.setToolTip("Sends the weakest columns, their current rules, the errors and your review notes to "
+                             "your AI, then shows the proposed rules for you to accept or not.")
+        b_improve.clicked.connect(lambda: self._improve_prompt_with_ai(dlg, path, overview, rows, rules, notes))
         b_open = QPushButton("Open in Excel")
         b_open.clicked.connect(lambda: _open_local_path(path))
         b_close = QPushButton("Close")
         b_close.clicked.connect(dlg.accept)
-        btns.addWidget(b_copy)
+        btns.addWidget(b_improve)
         btns.addWidget(b_open)
         btns.addStretch(1)
         btns.addWidget(b_close)
         dl.addLayout(btns)
         MainWindow._polish_interaction(dlg)
         dlg.exec()
+
+    def _improve_prompt_with_ai(self, dlg: QDialog, path: Path, overview: Dict[str, Any], rows: List[Dict[str, Any]],
+                                rules: Dict[str, str], notes: Optional[Dict[str, Any]]) -> None:
+        """Column Accuracy → AI-proposed rules → accepted ones written into the prompt, which is
+        rebuilt (prompt file and extraction script) and selected on the Extraction page."""
+        from prompt_improve_dialog import improve_prompt
+
+        try:
+            prompt = improve_prompt(dlg, path, overview, rows, rules, notes)
+            if prompt is None:
+                return
+            settings = launcher.load_settings()
+            script_path = launcher.GENERATED_SCRIPTS_DIR / f"extract_{prompt.stem}.py"
+            launcher.generate_script_from_prompt(prompt, script_path, settings)
+        except Exception as e:
+            show_structured_error(dlg, "Improve Prompt with AI", e, exc=e, open_logs_cb=self.open_developer_logs_tab)
+            return
+        self._ext_pick_prompt = prompt
+        self.refresh_wizard_prompt_selector()
+        reloaded = False
+        if self.wizard_filename == prompt.name and not self._wizard_is_dirty():
+            cfg = prompt_builder.get_default_config()
+            cfg.update(json.loads(prompt.with_suffix(".config.json").read_text(encoding="utf-8")))
+            self.wizard_cfg = cfg
+            self._load_cfg_into_wizard_widgets()
+            self._wiz_saved_sig = self._wizard_signature()
+            self._refresh_wizard_save_status()
+            reloaded = True
+        box = QMessageBox(dlg)
+        box.setWindowTitle("Prompt Improved")
+        box.setIcon(QMessageBox.Information)
+        box.setText(f"The new rules are in Prompts/{prompt.name}, and its extraction script is rebuilt.")
+        box.setInformativeText(
+            "Run a new pilot extraction with it, then audit again to see whether accuracy improved."
+            + ("" if reloaded or self.wizard_filename != prompt.name else
+               "\n\nThe Prompt Designer has unsaved changes to this prompt: saving them there would replace the new rules.")
+        )
+        b_run = box.addButton("Go to Run Extraction", QMessageBox.AcceptRole)
+        box.addButton("Stay Here", QMessageBox.RejectRole)
+        box.setDefaultButton(b_run)
+        box.exec()
+        if box.clickedButton() == b_run:
+            dlg.accept()
+            self.switch_page(PAGE_EXTRACTION)
 
     def action_open_selected_audit_wb(self) -> None:
         p_str = self.cmb_audit_xlsx.currentData()
