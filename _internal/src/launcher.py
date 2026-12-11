@@ -19,7 +19,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import app_paths
 import projects
-from aldet_shared import AUDIT_COLUMNS, add_audit_sheet, read_docx_xml_safely, redact_secrets
+from aldet_shared import ALL_AUDIT_COLUMNS, add_audit_sheet, read_docx_xml_safely, redact_secrets
 
 
 def _is_within_dir(target: Path, root: Path) -> bool:
@@ -711,7 +711,7 @@ def run_standalone_excel_audit(excel_path: Path, percent: int = 20, seed: int = 
         print("  [Notice] 'Database' sheet has no extracted rows yet.")
         return False
     ws_audit = wb["Audit"]
-    suffix_set = set(AUDIT_COLUMNS)
+    suffix_set = set(ALL_AUDIT_COLUMNS)
 
     # Style the new Audit sheet cleanly (Navy for copied Database columns, Brown for Audit columns)
     ws_audit.sheet_properties.tabColor = "833C0C"

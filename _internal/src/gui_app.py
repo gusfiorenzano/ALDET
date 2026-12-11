@@ -4707,7 +4707,8 @@ class MainWindow(QMainWindow):
         how = QLabel(
             "<b>Pilot check, column by column:</b> in the Audit sheet, correct every wrong cell directly in the row "
             "(type the right value, or clear the cell when the article does not report it), set <i>Audit_Status</i> "
-            "to VERIFIED or DIVERGENT, save and close Excel, then click <b>Column Accuracy</b>. ALDET compares each "
+            "to VERIFIED or DIVERGENT (add a note in <i>Observations</i> if useful), save and close Excel, then click "
+            "<b>Column Accuracy</b>. ALDET compares each "
             "reviewed row with the AI's original and shows which columns need a better rule in the prompt."
         )
         how.setTextFormat(Qt.RichText)

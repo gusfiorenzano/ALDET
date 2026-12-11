@@ -15,6 +15,7 @@
 
 ## Unreleased
 
+- **Leaner Audit sheet** — the sampled rows come in random order (not extraction order) and copy every Database column; the review columns are `Audit_ID`, `Database_Row`, `Audit_Status`, `Audit_Date` and `Observations` (formerly *Discrepancies_Found*). *Sampling_Rule*, *Reviewer_Name* and *Corrected_Values_or_Notes* were removed.
 - **Blank Prompt Designer** — no ready-made templates: every box starts empty with a short grey example, and empty optional boxes keep a general default. The Columns table starts empty, and **Save Prompt** needs at least one column. The Excel and prompt file names follow the topic of step 1 until you type your own. *Import Columns from a Prompt* was removed.
 - **Articles read once per project** — with Gemini, uploaded articles are recorded in `_internal/state/article_uploads.json` and reused by every prompt of the project while Gemini keeps them (48 h), instead of being sent again. The Extraction page shows how many are ready; **Clear Article Read Cache** (Project Files) forgets them.
 - **New prompt selected for extraction** — a prompt just saved in the Designer or the Editor is selected on the Run Extraction page.
@@ -135,7 +136,7 @@ Work happens on `develop`; `main` only receives merges from `develop`.
 | **`Dictionary`** | Column definitions, units/scales, methods, allowed values, and original author nomenclatures |
 | **`Screening`** | Inventory of all input files, supplements, inclusion/exclusion decisions, and duplicate detection |
 | **`Evidence`** | Exact provenance (`PDF_Page`, `Section`, `Table_Figure`, verbatim `Short_Excerpt`) for extracted values |
-| **`Audit`** | Random stratified sample of full rows with human verification dropdowns |
+| **`Audit`** | Random sample of full Database rows (every column), in random order, plus `Audit_ID`, `Database_Row`, `Audit_Status` (PENDING / VERIFIED / DIVERGENT), `Audit_Date` and `Observations` |
 
 Sheets open without frozen rows or columns, so you can scroll, sort and filter freely.
 

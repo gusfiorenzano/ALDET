@@ -85,22 +85,30 @@ def is_supplement_name(name: str) -> bool:
 
 # ------------------------------------------------------------------ audit sheet
 
-AUDIT_COLUMNS = [
-    "Audit_ID", "Database_Row", "Sampling_Rule",
-    "Audit_Status", "Reviewer_Name", "Audit_Date",
-    "Discrepancies_Found", "Corrected_Values_or_Notes",
-]
+AUDIT_COLUMNS = ["Audit_ID", "Database_Row", "Audit_Status", "Audit_Date", "Observations"]
+# Audit columns of workbooks made by older versions: still styled and skipped as audit columns.
+LEGACY_AUDIT_COLUMNS = ["Sampling_Rule", "Reviewer_Name", "Discrepancies_Found", "Corrected_Values_or_Notes"]
+ALL_AUDIT_COLUMNS = set(AUDIT_COLUMNS) | set(LEGACY_AUDIT_COLUMNS)
 
 
 def add_audit_sheet(wb: Any, percent: int, seed: int) -> Tuple[int, List[Dict[str, Any]]]:
     """Replaces the workbook's 'Audit' sheet with a random sample of ceil(percent% x N) full
-    'Database' rows plus the audit columns (PENDING / VERIFIED / DIVERGENT dropdown).
+    'Database' rows, in random order, plus the audit columns (PENDING / VERIFIED / DIVERGENT dropdown).
+    Every Database column is copied, including cells past the last named header.
     Returns (number of Database records, sampled records); writes nothing if there are none."""
     from openpyxl.utils import get_column_letter
     from openpyxl.worksheet.datavalidation import DataValidation
 
     ws_base = wb["Database"]
-    db_headers = [c.value for c in ws_base[1]]
+    # Last column holding anything (header or value): trailing formatted-but-empty columns are left out.
+    n_cols = 0
+    for row in ws_base.iter_rows(min_row=1, max_row=ws_base.max_row):
+        for cell in reversed(row):
+            if cell.value is not None and str(cell.value).strip() != "":
+                n_cols = max(n_cols, cell.column)
+                break
+    db_headers = [ws_base.cell(1, c).value for c in range(1, n_cols + 1)]
+    db_headers = [h if h is not None and str(h).strip() else f"Column_{c}" for c, h in enumerate(db_headers, 1)]
     id_rec_idx = db_headers.index("Record_ID") if "Record_ID" in db_headers else 1
     id_art_idx = db_headers.index("Article_ID") if "Article_ID" in db_headers else 0
 
@@ -118,17 +126,17 @@ def add_audit_sheet(wb: Any, percent: int, seed: int) -> Tuple[int, List[Dict[st
         return 0, []
 
     n_total = len(records)
+    # random.sample returns the records in random order; they are not re-sorted, so the reviewer
+    # does not check them in extraction order. Database_Row links each one back to its row.
     sampled = random.Random(seed).sample(records, min(math.ceil((percent / 100.0) * n_total), n_total))
-    sampled.sort(key=lambda x: x["row"])
 
     if "Audit" in wb.sheetnames:
         del wb["Audit"]
     ws_audit = wb.create_sheet("Audit")
     audit_headers = list(db_headers) + AUDIT_COLUMNS
     ws_audit.append(audit_headers)
-    rule_label = f"Random {percent}% (Seed {seed}) - {len(sampled)} of {n_total} records"
     for idx, rec in enumerate(sampled, 1):
-        ws_audit.append(list(rec["values"]) + [f"AUD-{idx:03d}", f"Row {rec['row']}", rule_label, "PENDING", "", "", "", ""])
+        ws_audit.append(list(rec["values"]) + [f"AUD-{idx:03d}", f"Row {rec['row']}", "PENDING", "", ""])
 
     dv = DataValidation(type="list", formula1='"PENDING,VERIFIED,DIVERGENT"', allow_blank=False)
     ws_audit.add_data_validation(dv)
@@ -201,7 +209,7 @@ def compute_column_accuracy(wb: Any) -> Tuple[Dict[str, Any], List[Dict[str, Any
         if k[1]:
             by_key.setdefault(k, vals)
 
-    columns = [h for h in db_headers if h and h in au_idx and h not in AUDIT_COLUMNS and h.lower() not in _ACCURACY_SKIP]
+    columns = [h for h in db_headers if h and h in au_idx and h not in ALL_AUDIT_COLUMNS and h.lower() not in _ACCURACY_SKIP]
     stats = {c: {"Column": c, "Audited_records": 0, "Correct_value": 0, "Correct_empty": 0,
                  "Wrong_value": 0, "Missed": 0, "Invented": 0, "_ex": []} for c in columns}
     status_counts: Dict[str, int] = {}

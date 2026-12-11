@@ -568,7 +568,7 @@ from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
 from openpyxl.utils import get_column_letter
 from pypdf import PdfReader
 
-from aldet_shared import AUDIT_COLUMNS, add_audit_sheet, is_supplement_name, read_docx_xml_safely, redact_secrets, validate_http_url
+from aldet_shared import ALL_AUDIT_COLUMNS, add_audit_sheet, is_supplement_name, read_docx_xml_safely, redact_secrets, validate_http_url
 
 genai = None
 types = None
@@ -3158,7 +3158,7 @@ def style_workbook(wb: openpyxl.Workbook) -> None:
     amber_font = Font(name="Calibri", size=10, bold=True, color="7F6000")
     rose_font = Font(name="Calibri", size=10, bold=True, color="9C0006")
     db_hdr_fill = PatternFill(start_color="1F4E78", end_color="1F4E78", fill_type="solid")
-    audit_suffix_set = set(AUDIT_COLUMNS)
+    audit_suffix_set = set(ALL_AUDIT_COLUMNS)
     wrap_keywords = ("title", "summary", "notes", "definition", "excerpt", "justification", "issues", "description", "discrepancies", "corrected")
 
     for sheet in wb.worksheets:
