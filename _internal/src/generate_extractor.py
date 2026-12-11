@@ -291,7 +291,14 @@ def parse_prompt_metadata(
             col_descriptions[col] = f"Standardized {col.replace('_', ' ').lower()}."
 
     m_xlsx = re.search(r"([A-Za-z0-9_\-]+\.xlsx)", operational_text)
-    excel_filename = m_xlsx.group(1) if m_xlsx else "Extracted_Research_Database.xlsx"
+    if m_xlsx:
+        excel_filename = m_xlsx.group(1)
+    elif prompt_path.suffix.lower() == ".md":
+        # A Markdown prompt rarely names its workbook: use the prompt's own name, so two prompts
+        # never write into the same generic file (must match launcher.get_expected_output_filenames).
+        excel_filename = f"{re.sub(r'[^A-Za-z0-9_-]+', '_', prompt_path.stem).strip('_') or 'Extraction'}_Extraction.xlsx"
+    else:
+        excel_filename = "Extracted_Research_Database.xlsx"
 
     record_id_style = "article_form" if re.search(r"ART-x{2,3}_FORM-y{2,3}", operational_text) else "prefix"
     m_rec = re.search(r"Record_ID\s*\(([A-Z0-9]+)-001", operational_text)
@@ -3927,7 +3934,7 @@ def main() -> None:
     print()
     print(f"  ✓ Extraction script ready: {out_path}")
     print(f"    Prompt   : {prompt_path.name}  ({len(meta['columns'])} canonical columns)")
-    print(f"    Output   : {args.excel_output or meta['excel_filename']}  (6 sheets + CSV)")
+    print(f"    Output   : {args.excel_output or meta['excel_filename']}  (5 sheets + CSV; Audit added in Audit & Results)")
     print(f"    AI Engine: {args.provider.upper()} -> {args.model}  (RPM={args.rpm} · TPM={args.tpm:,} · RPD={args.daily_limit})")
     print(f"    Fallback : {', '.join(fallback_models) if fallback_models else 'Disabled'}")
 

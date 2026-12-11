@@ -427,6 +427,15 @@ def get_expected_output_filenames(prompt_path: Path) -> Tuple[str, str]:
                 xlsx_name = m.group(1)
         except Exception:
             pass
+    if not xlsx_name and prompt_path.suffix.lower() == ".md" and prompt_path.exists():
+        try:
+            m = re.search(r"([A-Za-z0-9_\-]+\.xlsx)", prompt_path.read_text(encoding="utf-8", errors="replace"))
+            if m:
+                xlsx_name = m.group(1)
+        except Exception:
+            pass
+        if not xlsx_name:  # same rule as generate_extractor.parse_prompt_metadata
+            xlsx_name = f"{re.sub(r'[^A-Za-z0-9_-]+', '_', prompt_path.stem).strip('_') or 'Extraction'}_Extraction.xlsx"
     if not xlsx_name:
         xlsx_name = "Extracted_Research_Database.xlsx"
     clean_xlsx = Path(xlsx_name).name
