@@ -30,7 +30,9 @@ SRC_DIR = Path(__file__).resolve().parent
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
-from PySide6.QtCore import QDateTime, QEvent, QProcess, QProcessEnvironment, QRect, Qt, QThread, QTimer, QUrl, Signal
+from PySide6.QtCore import (
+    QDateTime, QEvent, QProcess, QProcessEnvironment, QRect, QSize, Qt, QThread, QTimer, QUrl, Signal,
+)
 from PySide6.QtGui import (
     QCloseEvent,
     QColor,
@@ -204,6 +206,11 @@ QPushButton#NavBtn[active="true"] { background-color: $accent_bg; color: $accent
 QPushButton#StepPill { padding: 5px 6px; border-radius: ${control_r}px; font-size: ${caption}px; }
 QPushButton#StepPill[active="true"] { background-color: $primary; color: #FFFFFF; border-color: $accent; }
 QPushButton#IconBtn { padding: 4px; }
+QPushButton#SidebarToggle {
+    background-color: $accent_bg; color: $accent; border: 1px solid $accent;
+    padding: 4px 12px 4px 8px; font-weight: 700;
+}
+QPushButton#SidebarToggle:hover { background-color: $primary; color: #FFFFFF; }
 QPushButton#WizNavBtn { border: 2px solid $accent; color: $accent; }
 QPushButton#PrimaryBtn[attention="true"] { border: 3px solid #FBBF24; }
 QPushButton#WizNavBtn:hover { background-color: $accent_bg; }
@@ -256,6 +263,13 @@ QCheckBox::indicator:hover { border-color: $accent; }
 QCheckBox::indicator:checked { background-color: $primary; border-color: $primary; image: url("$check"); }
 QCheckBox::indicator:indeterminate { background-color: $accent_bg; border: 2px solid $primary; }
 QCheckBox:focus { color: $accent; }
+QRadioButton { spacing: 8px; color: $text; }
+QRadioButton::indicator {
+    width: 16px; height: 16px; border-radius: 9px;
+    border: 1px solid $border_control; background-color: $surface_alt;
+}
+QRadioButton::indicator:hover { border-color: $accent; }
+QRadioButton::indicator:checked { background-color: $accent; border: 4px solid $primary; }
 
 QProgressBar {
     background-color: $raised; border: 1px solid $border_control; border-radius: ${control_r}px;
@@ -344,7 +358,7 @@ def build_sidebar_toggle_icon(collapsed: bool) -> QIcon:
     pm.fill(Qt.transparent)
     p = QPainter(pm)
     p.setRenderHint(QPainter.Antialiasing, True)
-    pen_color = QColor("#22D3EE") if not collapsed else QColor("#94A3B8")
+    pen_color = QColor("#22D3EE")
     p.setPen(QPen(pen_color, 1.4))
     p.drawRoundedRect(2, 3, 14, 12, 2.2, 2.2)
     p.drawLine(7, 3, 7, 15)
@@ -512,7 +526,6 @@ TOOL_PAGES = [(PAGE_HOURS, "Free API Schedule"), (PAGE_MANAGE, "Files & Error Lo
 WORKFLOW_STEPS = [p for p, _ in WORKFLOW_ORDER if p != PAGE_OVERVIEW]
 SIDEBAR_AUTO_HIDE_WIDTH = 1100
 SIDEBAR_WIDTH = 220
-SIDEBAR_RAIL_WIDTH = 48
 
 
 def step_no(page: int) -> int:
@@ -720,6 +733,29 @@ class MainWindow(QMainWindow):
         tb_h.setContentsMargins(10, 6, 14, 6)
         tb_h.setSpacing(10)
 
+        # Show/hide the step list: first thing in the top bar, with a text label, so it is easy to find
+        # and never moves when the list folds away.
+        self.btn_toggle_sidebar = QPushButton()
+        self.btn_toggle_sidebar.setObjectName("SidebarToggle")
+        self.btn_toggle_sidebar.setFixedHeight(34)
+        self.btn_toggle_sidebar.setIconSize(QSize(18, 18))
+        self.btn_toggle_sidebar.setCursor(Qt.PointingHandCursor)
+        self.btn_toggle_sidebar.setAccessibleName("Show or hide the step list")
+        self.btn_toggle_sidebar.setIcon(build_sidebar_toggle_icon(False))
+        self.btn_toggle_sidebar.setText("Hide Steps")
+        self.btn_toggle_sidebar.setMinimumWidth(  # same width for both labels: the top bar never shifts
+            self.btn_toggle_sidebar.fontMetrics().horizontalAdvance("Show Steps") + 64
+        )
+        self.btn_toggle_sidebar.setToolTip("Hide the step list on the left (Ctrl+B)")
+        self.btn_toggle_sidebar.clicked.connect(self.toggle_sidebar)
+        self.shortcut_sidebar = QShortcut(QKeySequence("Ctrl+B"), self)
+        self.shortcut_sidebar.activated.connect(self.toggle_sidebar)
+        tb_h.addWidget(self.btn_toggle_sidebar)
+        tb_sep = QFrame()
+        tb_sep.setFrameShape(QFrame.VLine)
+        tb_sep.setStyleSheet(f"color: {COLORS['border_control']};")
+        tb_h.addWidget(tb_sep)
+
         if ICON_PNG_32.exists():
             logo_top = QLabel()
             logo_top.setPixmap(QPixmap(str(ICON_PNG_32)).scaled(24, 24, Qt.KeepAspectRatio, Qt.SmoothTransformation))
@@ -763,8 +799,7 @@ class MainWindow(QMainWindow):
         body_h.setContentsMargins(0, 0, 0, 0)
         body_h.setSpacing(0)
 
-        # The show/hide toggle lives inside the sidebar itself. Collapsed, the sidebar becomes a slim
-        # rail that keeps only the toggle, so the button never jumps somewhere else.
+        # The show/hide toggle lives in the top bar (see above); hidden, the step list folds away completely.
         self.sidebar = QFrame()
         self.sidebar.setObjectName("Sidebar")
         self.sidebar.setFixedWidth(SIDEBAR_WIDTH)
@@ -772,31 +807,16 @@ class MainWindow(QMainWindow):
         sb_outer.setContentsMargins(8, 8, 8, 12)
         sb_outer.setSpacing(4)
 
-        sb_head = QHBoxLayout()
-        sb_head.setContentsMargins(0, 0, 0, 0)
-        sb_head.setSpacing(6)
-        self.btn_toggle_sidebar = QPushButton()
-        self.btn_toggle_sidebar.setObjectName("IconBtn")
-        self.btn_toggle_sidebar.setIcon(build_sidebar_toggle_icon(False))
-        self.btn_toggle_sidebar.setFixedSize(32, 30)
-        self.btn_toggle_sidebar.setCursor(Qt.PointingHandCursor)
-        self.btn_toggle_sidebar.setToolTip("Hide the step list (Ctrl+B)")
-        self.btn_toggle_sidebar.setAccessibleName("Show or hide the step list")
-        self.btn_toggle_sidebar.clicked.connect(self.toggle_sidebar)
-        self.shortcut_sidebar = QShortcut(QKeySequence("Ctrl+B"), self)
-        self.shortcut_sidebar.activated.connect(self.toggle_sidebar)
         self.lbl_sidebar_title = QLabel("STEPS")
         self.lbl_sidebar_title.setObjectName("SectionLabel")
-        sb_head.addWidget(self.btn_toggle_sidebar)
-        sb_head.addWidget(self.lbl_sidebar_title, 1)
-        sb_outer.addLayout(sb_head)
+        self.lbl_sidebar_title.setContentsMargins(4, 4, 0, 0)
+        sb_outer.addWidget(self.lbl_sidebar_title)
 
         self.sidebar_content = QWidget()
         sb = QVBoxLayout(self.sidebar_content)
         sb.setContentsMargins(2, 0, 2, 0)
         sb.setSpacing(3)
         sb_outer.addWidget(self.sidebar_content, 1)
-        sb_outer.addStretch(0)  # keeps the toggle at the top when the rail is collapsed
         self._sidebar_expanded = True
 
         self.nav_buttons: Dict[int, QPushButton] = {}
@@ -912,13 +932,12 @@ class MainWindow(QMainWindow):
         self.resize(max(w, self.minimumWidth()), max(h, self.minimumHeight()))
 
     def _apply_sidebar_visibility(self, visible: bool) -> None:
-        """Expanded: full step list. Collapsed: a slim rail with only the toggle button."""
+        """Shown: the full step list. Hidden: the list folds away; the top-bar button brings it back."""
         self._sidebar_expanded = visible
-        self.sidebar_content.setVisible(visible)
-        self.lbl_sidebar_title.setVisible(visible)
-        self.sidebar.setFixedWidth(SIDEBAR_WIDTH if visible else SIDEBAR_RAIL_WIDTH)
+        self.sidebar.setVisible(visible)
         self.btn_toggle_sidebar.setIcon(build_sidebar_toggle_icon(not visible))
-        self.btn_toggle_sidebar.setToolTip(("Hide" if visible else "Show") + " the step list (Ctrl+B)")
+        self.btn_toggle_sidebar.setText("Hide Steps" if visible else "Show Steps")
+        self.btn_toggle_sidebar.setToolTip(("Hide" if visible else "Show") + " the step list on the left (Ctrl+B)")
 
     def toggle_sidebar(self) -> None:
         visible = not self._sidebar_expanded
@@ -2565,11 +2584,15 @@ class MainWindow(QMainWindow):
     # PAGE 3: STEP 03 · PROMPT DESIGNER (ZERO HORIZONTAL OVERFLOW)
     # ==========================================================================
 
-    WIZ_STEPS = ["1 Topic and goal", "2 Columns", "3 Records", "4 Screening", "5 Rules", "6 Options and save"]
+    WIZ_STEPS = ["1 Topic", "2 Columns", "3 Rows · optional", "4 Articles · optional",
+                 "5 Rules · optional", "6 Save"]
     WIZ_COLUMNS_STEP = 1
     # Columns of the schema table (column 0 is the row checkbox).
-    COL_HEADERS = ["", "Group", "Column (unit)", "Key", "Type", "Allowed values ('; ')", "Extraction rule", "Required if"]
+    COL_HEADERS = ["", "Group", "Column name (unit)", "Key", "Type", "Only these values ('; ')",
+                   "What the AI should write here", "Required only if"]
     COL_GROUP, COL_NAME, COL_KEY, COL_TYPE, COL_ALLOWED, COL_RULE, COL_REQ = range(1, 8)
+    # Shown only with "Show advanced settings": the simple view is just name + instruction.
+    COL_ADVANCED = (COL_GROUP, COL_KEY, COL_TYPE, COL_ALLOWED, COL_REQ)
 
     def _build_wizard_page(self) -> QWidget:
         # No scroll area: the page is laid out to fit the window; text boxes grow and shrink with it.
@@ -2579,8 +2602,9 @@ class MainWindow(QMainWindow):
         lay.setSpacing(8)
         _page_header(
             lay, PAGE_DESIGNER,
-            f"{len(self.WIZ_STEPS)} short steps. The Columns table is the heart of the prompt: it is the closed schema the "
-            "AI must fill, checked by ALDET after every answer. Empty answers keep sensible defaults.",
+            "Answer a few questions in plain words and ALDET writes the instructions (the <i>prompt</i>) for the AI. "
+            "<b>Only steps 1 and 2 are needed</b>; the optional steps already have safe defaults. "
+            "Not sure where to start? Pick an <b>Example</b> below and click <b>Use</b>, then adapt it.",
         )
 
         bar = QHBoxLayout()
@@ -2588,10 +2612,13 @@ class MainWindow(QMainWindow):
         bar.addWidget(QLabel("Start from:"))
         self.cmb_start_from = FitComboBox()
         self.cmb_start_from.setToolTip(
-            "A discipline template (fills rows, columns, pitfalls...), a worked example, one of your saved prompts, or a blank form."
+            "A ready-made template for your kind of study, a complete example, one of your saved prompts, or a blank form."
         )
-        btn_load = QPushButton("Load")
+        btn_load = QPushButton("Use")
+        btn_load.setToolTip("Fill the form with the choice on the left.")
         btn_load.clicked.connect(self.action_wizard_start_from)
+        btn_help = QPushButton("How does it work?")
+        btn_help.clicked.connect(self._show_designer_help)
         self.lbl_wiz_loaded = QLabel("")
         self.lbl_wiz_loaded.setObjectName("Muted")
         self.lbl_wiz_loaded.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
@@ -2602,14 +2629,15 @@ class MainWindow(QMainWindow):
         self.btn_wiz_save.setObjectName("PrimaryBtn")
         self.btn_wiz_save.setToolTip("Save to Prompts/. You can save at any question; unanswered ones keep sensible defaults.")
         self.btn_wiz_save.clicked.connect(self.action_save_wizard_prompt)
-        btn_save_answers = QPushButton("Save Answers")
+        btn_save_answers = QPushButton("Save Draft")
         btn_save_answers.setToolTip(
-            "Save only your answers, without building the prompt or the extraction script. "
-            "Reopen them later from 'Start from'."
+            "Not finished yet? Save your answers as a draft and come back later "
+            "(reopen it from 'Start from'). The prompt is only built by Save Prompt."
         )
         btn_save_answers.clicked.connect(self.action_save_wizard_answers)
         bar.addWidget(self.cmb_start_from, 2)
         bar.addWidget(btn_load)
+        bar.addWidget(btn_help)
         bar.addWidget(self.lbl_wiz_loaded, 1)
         self.lbl_wiz_saved = QLabel("")
         self.lbl_wiz_saved.setTextFormat(Qt.RichText)
@@ -2678,16 +2706,23 @@ class MainWindow(QMainWindow):
         self._goto_wizard_step(0)
         return container
 
-    def _make_step_card(self, step_num: int, title: str, desc: str, examples: List[str], why: str = "") -> Tuple[QWidget, QVBoxLayout]:
+    def _make_step_card(self, step_num: int, title: str, desc: str, examples: List[str], why: str = "",
+                        optional: bool = False) -> Tuple[QWidget, QVBoxLayout]:
         card = _make_card()
         cl = QVBoxLayout(card)
         cl.setContentsMargins(18, 12, 18, 12)
         cl.setSpacing(8)
 
-        hdr = QLabel(f"{step_num}. {title}")
+        badge = (
+            " &nbsp;<span style='font-size:12px; color:#34D399; font-weight:600;'>OPTIONAL — the defaults work; "
+            "skip it with Next Step if you are unsure</span>" if optional else ""
+        )
+        hdr = QLabel(f"{step_num}. {html_escape(title)}{badge}")
+        hdr.setTextFormat(Qt.RichText)
         hdr.setStyleSheet("font-size: 15px; font-weight: 700; color: #22D3EE;")
         hdr.setWordWrap(True)
         d_lbl = QLabel(desc)
+        d_lbl.setTextFormat(Qt.RichText)
         d_lbl.setWordWrap(True)
         cl.addWidget(hdr)
         cl.addWidget(d_lbl)
@@ -2699,7 +2734,7 @@ class MainWindow(QMainWindow):
             cl.addWidget(w_lbl)
 
         if examples:
-            ex_lbl = QLabel("<b>Examples:</b><br>" + "<br>".join(f"• {html_escape(e)}" for e in examples))
+            ex_lbl = QLabel("<b>For example:</b><br>" + "<br>".join(f"• {html_escape(e)}" for e in examples))
             ex_lbl.setObjectName("Muted")
             ex_lbl.setTextFormat(Qt.RichText)
             ex_lbl.setWordWrap(True)
@@ -2715,43 +2750,49 @@ class MainWindow(QMainWindow):
     def _populate_wizard_cards(self) -> None:
         # 1 · Topic and goal -----------------------------------------------------------------
         w, l = self._make_step_card(
-            1, "Topic and goal",
-            "Your field, the exact topic of the articles, and what the finished table must answer.",
+            1, "What are your articles about?",
+            "Describe your research in your own words, as you would to a colleague. Short answers are fine.",
             [],
-            why="The field sets the AI's vocabulary; the topic is how it recognizes relevant data; the intended "
-                "analysis tells it what to preserve (n and dispersion for meta-analysis, pure numbers for modeling...).",
+            why="The AI reads every article with this in mind: it uses your area's vocabulary and "
+                "recognizes which data matter for your question.",
         )
         self.inp_field = QLineEdit()
-        self.inp_field.setPlaceholderText("e.g. Materials Science")
+        self.inp_field.setPlaceholderText("e.g. Food Science, Nursing, Economics, Materials Science")
         self.inp_domain = QLineEdit()
         self.inp_domain.setPlaceholderText("e.g. Pickering emulsions stabilized by lignin particles")
-        self.inp_goal = self._lines_box("One or two sentences: what you want to learn or compare.")
+        self.inp_goal = self._lines_box(
+            "e.g. Compare how particle size and concentration change the stability of the emulsions."
+        )
         self.cmb_analysis = FitComboBox()
         for key, (label, _) in prompt_builder.INTENDED_ANALYSIS.items():
             self.cmb_analysis.addItem(label, key)
         f = QFormLayout()
         f.setSpacing(10)
-        f.addRow("Academic field:", self.inp_field)
-        f.addRow("Specific topic:", self.inp_domain)
-        f.addRow("The data will be used for:", self.cmb_analysis)
+        f.addRow("Your research area:", self.inp_field)
+        f.addRow("Topic of the articles:", self.inp_domain)
+        f.addRow("What will you do with the table?", self.cmb_analysis)
         l.addLayout(f)
-        l.addWidget(QLabel("Research goal:"))
+        l.addWidget(QLabel("What do you want to find out? (one or two sentences)"))
         l.addWidget(self.inp_goal, 1)
         self.wiz_stack.addWidget(_wrap_vertical_scroll(w))
 
         # 2 · Columns (the heart of the prompt) ---------------------------------------------
         w, l = self._make_step_card(
-            2, "Columns — the closed schema",
-            "Every value the AI may extract has a row here; it can never invent other columns. Put units in parentheses "
-            "('Temperature (°C)'). Type, Allowed values and Required if are checked by ALDET after every answer. "
-            "IDs, title, authors, year, DOI, summary, replicates and provenance columns are added automatically.",
-            [],
+            2, "What information do you want from each article?",
+            "Each line below becomes <b>one column of your Excel table</b>. Write the column name (with the unit in "
+            "parentheses) and, in plain words, what the AI should write there. The AI fills only these columns. "
+            "<span style='color:#94A3B8;'>Title, authors, year, DOI and IDs are added automatically: no need to list them.</span>",
+            ["Temperature (°C)  →  The temperature of the test, as a single number.",
+             "Lignin source  →  The plant or industrial process the lignin came from (e.g. kraft, organosolv)."],
         )
         # Column 0 holds a checkbox per row; the others are the column definition (one schema row).
         self.tbl_cols = QTableWidget(0, len(self.COL_HEADERS))
         self.tbl_cols.setAlternatingRowColors(True)
         self.tbl_cols.setHorizontalHeaderLabels(self.COL_HEADERS)
         for c, tip in (
+            (self.COL_NAME, "The column title in Excel. Put the unit in parentheses, e.g. 'Temperature (°C)'."),
+            (self.COL_RULE, "In plain words: what the AI should write here, and how (e.g. 'as a single number')."),
+            (self.COL_GROUP, "Optional heading that groups related columns (e.g. 'Sample', 'Results')."),
             (self.COL_KEY, "JSON key the AI writes. Filled from the column name (grey) unless you type your own."),
             (self.COL_TYPE, "text, number (decimal) or integer. Number columns accept a single number only: no units, ±, ranges."),
             (self.COL_ALLOWED, "Closed list of values separated by '; '. Empty = free text or number."),
@@ -2763,7 +2804,7 @@ class MainWindow(QMainWindow):
         for c in range(1, len(self.COL_HEADERS)):
             hh.setSectionResizeMode(c, QHeaderView.Interactive)
         hh.setStretchLastSection(True)  # Required if takes the rest; the rule gets a wide fixed share
-        for c, width in ((0, 34), (self.COL_GROUP, 120), (self.COL_NAME, 190), (self.COL_KEY, 150),
+        for c, width in ((0, 34), (self.COL_GROUP, 120), (self.COL_NAME, 240), (self.COL_KEY, 150),
                          (self.COL_TYPE, 72), (self.COL_ALLOWED, 140), (self.COL_RULE, 360), (self.COL_REQ, 150)):
             self.tbl_cols.setColumnWidth(c, width)
         self.tbl_cols.setSelectionBehavior(QAbstractItemView.SelectRows)
@@ -2775,6 +2816,8 @@ class MainWindow(QMainWindow):
         self.tbl_cols.setItemDelegate(ColumnTableDelegate(self.tbl_cols))
         self.tbl_cols.verticalHeader().setDefaultSectionSize(34)
         self.tbl_cols.itemChanged.connect(self._on_col_item_changed)
+        for c in self.COL_ADVANCED:
+            self.tbl_cols.setColumnHidden(c, True)
         col_btns = QHBoxLayout()
         self.chk_cols_all = QCheckBox("Select all")
         self.chk_cols_all.setToolTip("Check or uncheck every column in the table.")
@@ -2784,28 +2827,41 @@ class MainWindow(QMainWindow):
         self.btn_rem_cols = QPushButton("Remove Checked")
         self.btn_rem_cols.setToolTip("Removes the checked columns (or, if none is checked, the selected rows).")
         self.btn_rem_cols.clicked.connect(self._remove_selected_col_rows)
-        b_import = QPushButton("Import Columns from a Prompt (.md)…")
+        b_import = QPushButton("Import from File…")
         b_import.setToolTip("Reads the COLUMNS tables of a Markdown prompt (e.g. one written by hand) into this table.")
         b_import.clicked.connect(self.action_import_md_columns)
+        b_add_c.setObjectName("PrimaryBtn")
+        self.chk_cols_advanced = QCheckBox("Show advanced settings")
+        self.chk_cols_advanced.setToolTip(
+            "Also show Group, Key, Type (text / number), a closed list of allowed values and "
+            "'Required only if' conditions. ALDET checks them after every answer."
+        )
+        self.chk_cols_advanced.toggled.connect(self._on_cols_advanced_toggled)
         self.lbl_cols_count = QLabel("")
         self.lbl_cols_count.setObjectName("Muted")
-        col_btns.addWidget(self.chk_cols_all)
-        col_btns.addSpacing(8)
+        self.lbl_cols_count.setTextFormat(Qt.RichText)
+        self.lbl_cols_count.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         col_btns.addWidget(b_add_c)
         col_btns.addWidget(self.btn_rem_cols)
-        col_btns.addWidget(b_import)
+        col_btns.addWidget(self.chk_cols_all)
         col_btns.addStretch(1)
-        col_btns.addWidget(self.lbl_cols_count)
+        col_btns.addWidget(self.chk_cols_advanced)
+        col_btns.addWidget(b_import)
         l.addLayout(col_btns)
         l.addWidget(self.tbl_cols, 1)
+        l.addWidget(self.lbl_cols_count)
         self.wiz_stack.addWidget(w)  # no scroll wrapper: the table scrolls itself and takes all the height
 
         # 3 · Records ------------------------------------------------------------------------
         w, l = self._make_step_card(
-            3, "What is one record (one row)",
-            "The unit of one row, what makes a new row, what must NOT, and how to treat controls and failed results.",
-            [],
-            why="Collapsed series and replicates split into rows are the most common extraction errors.",
+            3, "What does one row of your table represent?",
+            "One article often reports several samples, groups or conditions. Tell the AI when to write a separate row.",
+            ["Drug trial: one row = one patient group (a new row for each dose).",
+             "Lab study: one row = one tested sample (a new row when the recipe or test conditions change).",
+             "Survey study: one row = one article (one summary row)."],
+            why="Mixing several samples in one row, or splitting repeated measurements into many rows, "
+                "are the most common extraction errors.",
+            optional=True,
         )
         self.inp_unit = QLineEdit()
         self.inp_unit.setPlaceholderText("e.g. tested emulsion formulation")
@@ -2820,11 +2876,12 @@ class MainWindow(QMainWindow):
         self.inp_special = self._lines_box("Special cases, one rule per line: controls, failed results, later processing stages...")
         f = QFormLayout()
         f.setSpacing(8)
-        f.addRow("Each row is one:", self.inp_unit)
+        f.addRow("One row = one:", self.inp_unit)
+        f.addRow("Articles with several groups:", self.cmb_arm_split)
         f.addRow("Row ID prefix (2–5 letters):", self.inp_prefix)
-        f.addRow("Studies with several groups:", self.cmb_arm_split)
         l.addLayout(f)
-        for label, box in (("New row when:", self.inp_newrow), ("NOT a new row:", self.inp_notnewrow),
+        for label, box in (("Start a new row when this changes:", self.inp_newrow),
+                           ("Do NOT start a new row for:", self.inp_notnewrow),
                            ("Special cases (one per line):", self.inp_special)):
             l.addWidget(QLabel(label))
             l.addWidget(box, 1)
@@ -2832,16 +2889,19 @@ class MainWindow(QMainWindow):
 
         # 4 · Screening ----------------------------------------------------------------------
         w, l = self._make_step_card(
-            4, "Which articles to include or skip",
-            "Excluded articles are logged in Screening with no Database rows. Borderline cases: one per line, "
-            "'near-miss case -> decision'.",
-            [],
+            4, "Which articles count for your review?",
+            "Articles that do not fit are skipped and listed in the <b>Screening</b> sheet, so you can check them. "
+            "Leave a box empty to keep the default shown in grey.",
+            ["Include: experimental studies that measure emulsion stability.",
+             "Skip: review articles, patents, studies without lignin.",
+             "Borderline: dissolved (non-particle) lignin only -> skip"],
+            optional=True,
         )
         self.inp_inc = self._lines_box("Default if empty: primary studies reporting original findings on the topic.")
         self.inp_exc = self._lines_box("Default if empty: reviews without original data, editorials, and off-topic studies.")
         self.inp_borderline = self._lines_box("e.g. Dissolved (non-particulate) lignin only -> Out of scope")
-        for label, box in (("Include:", self.inp_inc), ("Skip (out of scope):", self.inp_exc),
-                           ("Borderline cases (optional):", self.inp_borderline)):
+        for label, box in (("Include articles that:", self.inp_inc), ("Skip articles that:", self.inp_exc),
+                           ("Doubtful cases, one per line as 'case -> decision':", self.inp_borderline)):
             l.addWidget(QLabel(label))
             l.addWidget(box, 1)
         self.wiz_stack.addWidget(_wrap_vertical_scroll(w))
@@ -2849,11 +2909,12 @@ class MainWindow(QMainWindow):
         # 5 · Rules --------------------------------------------------------------------------
         w, l = self._make_step_card(
             5, "Rules of your field",
-            "Everything here is optional; one rule per line. Domain rules hold multi-step definitions "
-            "(e.g. what counts as a failure), derived columns are computed with a fixed decision rule.",
+            "Choose how careful the AI must be. The other rules are for when a pilot run shows a recurring "
+            "mistake: write one rule per line, in plain words.",
             [],
-            why="Naming the defaults the AI must never assume and the look-alike measurements it must never mix "
-                "removes the errors models make most often.",
+            why="Telling the AI what it must never assume, and which look-alike measurements it must never mix, "
+                "removes the errors AI models make most often.",
+            optional=True,
         )
         self.cmb_rigor = FitComboBox()
         self.cmb_rigor.addItem("Strict literal only — zero inference (Recommended)", "strict_literal")
@@ -2884,32 +2945,35 @@ class MainWindow(QMainWindow):
         d_btns.addWidget(b_rem_d)
         d_btns.addStretch(1)
         f = QFormLayout()
-        f.addRow("Inference level:", self.cmb_rigor)
+        f.addRow("How careful should the AI be?", self.cmb_rigor)
         l.addLayout(f)
+        more, ml = self._collapsible(l, "More rules (for experienced users, or after a pilot run)")
         for label, box in (
-            ("Forbidden assumptions:", self.inp_assumptions),
-            ("Measurements never to mix:", self.inp_confusable),
-            ("Domain rules (definitions, decision logic):", self.inp_domain_rules),
-            ("Pitfalls:", self.inp_pitfalls),
+            ("Never assume (e.g. 'room temperature' does not mean 25 °C):", self.inp_assumptions),
+            ("Measurements that must never be mixed up:", self.inp_confusable),
+            ("Definitions of your field (e.g. what counts as a failure):", self.inp_domain_rules),
+            ("Other common mistakes to avoid:", self.inp_pitfalls),
         ):
-            l.addWidget(QLabel(label))
-            l.addWidget(box)
-        l.addWidget(QLabel("Derived columns (optional):"))
-        l.addLayout(d_btns)
-        l.addWidget(self.tbl_derived)
-        l.addWidget(QLabel("Worked example (optional):"))
-        l.addWidget(self.inp_fewshot)
+            ml.addWidget(QLabel(label))
+            ml.addWidget(box)
+        ml.addWidget(QLabel("Columns calculated from other columns, with a fixed rule:"))
+        ml.addLayout(d_btns)
+        ml.addWidget(self.tbl_derived)
+        ml.addWidget(QLabel("A worked example (a tricky sentence and the values you expect):"))
+        ml.addWidget(self.inp_fewshot)
         for box in (self.inp_assumptions, self.inp_confusable, self.inp_domain_rules, self.inp_pitfalls, self.inp_fewshot):
             box.setMinimumHeight(74)
             box.setMaximumHeight(120)
         self.tbl_derived.setMinimumHeight(110)
         self.tbl_derived.setMaximumHeight(180)
+        l.addStretch(1)
         self.wiz_stack.addWidget(_wrap_vertical_scroll(w))
 
         # 6 · Options and save ---------------------------------------------------------------
         w, l = self._make_step_card(
-            6, "Options and file names",
-            "Sensible defaults are already set. Name the Excel workbook and the prompt file, then Save Prompt.",
+            6, "Name your files and save",
+            "Give the Excel table and the prompt a name, then click <b>Save Prompt</b>. "
+            "The other options already have safe defaults.",
             [],
         )
         self.chk_units = QCheckBox("Convert units automatically when the conversion is exact (e.g. h → days)")
@@ -2930,14 +2994,8 @@ class MainWindow(QMainWindow):
         # The fields hold only the name; the extension is fixed and shown beside them.
         self.inp_xlsx_name = QLineEdit()
         self.inp_docx_name = QLineEdit()
-        for cb in (self.chk_units, self.chk_figs, self.chk_charts):
-            l.addWidget(cb)
         f = QFormLayout()
         f.setSpacing(10)
-        f.addRow("Terminology:", self.cmb_vocab)
-        f.addRow("Spread (± values):", self.cmb_dispersion)
-        f.addRow("Supplementary files:", self.cmb_supp)
-        f.addRow("Contradictions:", self.cmb_conflict)
         for label, field, ext in (
             ("Excel file (in Results/):", self.inp_xlsx_name, ".xlsx"),
             ("Prompt file (in Prompts/):", self.inp_docx_name, ".md"),
@@ -2953,11 +3011,31 @@ class MainWindow(QMainWindow):
             row.addWidget(suffix)
             f.addRow(label, row)
         l.addLayout(f)
+        btn_save_here = QPushButton("Save Prompt")
+        btn_save_here.setObjectName("PrimaryBtn")
+        btn_save_here.setStyleSheet("font-size: 15px;")
+        btn_save_here.setMinimumSize(220, 42)
+        btn_save_here.setToolTip("Builds the prompt and the extraction program, and saves them in Prompts/.")
+        btn_save_here.clicked.connect(lambda: self.action_save_wizard_prompt())
+        save_row = QHBoxLayout()
+        save_row.addWidget(btn_save_here)
+        save_row.addStretch(1)
+        l.addLayout(save_row)
+        adv, al = self._collapsible(l, "Advanced options (optional)")
+        for cb in (self.chk_units, self.chk_figs, self.chk_charts):
+            al.addWidget(cb)
+        f2 = QFormLayout()
+        f2.setSpacing(10)
+        f2.addRow("Different words for the same thing:", self.cmb_vocab)
+        f2.addRow("Values with ± (spread):", self.cmb_dispersion)
+        f2.addRow("Supplementary files:", self.cmb_supp)
+        f2.addRow("When the article contradicts itself:", self.cmb_conflict)
+        al.addLayout(f2)
         nxt = QLabel(
-            "<b style='color:#FBBF24;'>Last step — what to do now:</b><br>"
-            "<b>1.</b> Click <b>Save Prompt</b> (top right, highlighted). Nothing is saved until you do.<br>"
-            "<b>2.</b> Run a pilot on 5–10 articles, review the Audit sheet and check <b>Column Accuracy</b> (step 08).<br>"
-            "<b>3.</b> Improve the rules of the weakest columns here and save again."
+            "<b style='color:#FBBF24;'>After saving — the best way to get good results:</b><br>"
+            "<b>1.</b> Run a small test (pilot) on 5–10 articles first.<br>"
+            "<b>2.</b> Check the results in step 08 (Audit sheet and <b>Column Accuracy</b>).<br>"
+            "<b>3.</b> Come back here, make the instructions of the weakest columns clearer, and save again."
         )
         nxt.setTextFormat(Qt.RichText)
         nxt.setWordWrap(True)
@@ -2965,6 +3043,57 @@ class MainWindow(QMainWindow):
         l.addWidget(nxt)
         l.addStretch(1)
         self.wiz_stack.addWidget(_wrap_vertical_scroll(w))
+
+    @staticmethod
+    def _collapsible(parent: QVBoxLayout, title: str) -> Tuple[QWidget, QVBoxLayout]:
+        """A section folded away by default: a button that shows or hides the widgets put in its layout."""
+        btn = QPushButton(f"▸  {title}")
+        btn.setCheckable(True)
+        btn.setStyleSheet("text-align: left;")
+        body = QWidget()
+        body_l = QVBoxLayout(body)
+        body_l.setContentsMargins(12, 4, 0, 4)
+        body_l.setSpacing(8)
+        body.setVisible(False)
+
+        def _toggle(on: bool) -> None:
+            body.setVisible(on)
+            btn.setText(f"{'▾' if on else '▸'}  {title}")
+
+        btn.toggled.connect(_toggle)
+        parent.addWidget(btn)
+        parent.addWidget(body)
+        return body, body_l
+
+    def _show_designer_help(self) -> None:
+        QMessageBox.information(
+            self, "How the Prompt Designer Works",
+            "The Prompt Designer writes, for you, the instructions the AI follows to read your articles "
+            "and fill an Excel table.\n\n"
+            "1. Topic — say what your articles are about and what you want to find out.\n"
+            "2. Columns — list the information you want. Each line becomes one column of the Excel table.\n"
+            "3–5. Optional — fine-tune rows, which articles count and the rules of your field. "
+            "The defaults are safe; skip them if unsure.\n"
+            "6. Name the files and click Save Prompt.\n\n"
+            "Tips\n"
+            "• Start from an Example or Template ('Start from' → Use) and change it to fit your research.\n"
+            "• Not finished? 'Save Draft' keeps your answers for later.\n"
+            "• 'Preview' shows the full text the AI will receive.\n"
+            "• Test on a few articles first, check the results, then improve the columns with errors.",
+        )
+
+    def _on_cols_advanced_toggled(self, on: bool) -> None:
+        for c in self.COL_ADVANCED:
+            self.tbl_cols.setColumnHidden(c, not on)
+        self._sync_col_checks()
+
+    def _cols_with_advanced_settings(self) -> int:
+        n = 0
+        for r in range(self.tbl_cols.rowCount()):
+            cell = lambda c: (self.tbl_cols.item(r, c).text() if self.tbl_cols.item(r, c) else "").strip()
+            if cell(self.COL_ALLOWED) or cell(self.COL_REQ) or cell(self.COL_TYPE) not in ("", "text"):
+                n += 1
+        return n
 
     @staticmethod
     def _strip_ext(name: str, ext: str) -> str:
@@ -3056,7 +3185,11 @@ class MainWindow(QMainWindow):
         self.chk_cols_all.setEnabled(total > 0)
         self.btn_rem_cols.setText(f"Remove Checked ({n})" if n else "Remove Checked")
         if hasattr(self, "lbl_cols_count"):
-            self.lbl_cols_count.setText(f"{total} column(s) · Type in a cell to edit · Tab = next cell")
+            txt = f"{total} column(s) · click a cell and type to edit"
+            adv = self._cols_with_advanced_settings()
+            if adv and hasattr(self, "chk_cols_advanced") and not self.chk_cols_advanced.isChecked():
+                txt += f" · <span style='color:#FBBF24;'>{adv} with advanced settings (hidden)</span>"
+            self.lbl_cols_count.setText(txt)
 
     def _on_col_item_changed(self, item: QTableWidgetItem) -> None:
         if item.column() == 0:
@@ -3157,7 +3290,7 @@ class MainWindow(QMainWindow):
         self.btn_wiz_prev.setEnabled(idx > 0)
         self.btn_wiz_next.setEnabled(idx < last)  # saving lives only in the top bar
         if idx == last:
-            self.lbl_wiz_pos.setText("<b style='color:#FBBF24;'>Last step.</b> Click <b>Save Prompt</b> at the top right to finish.")
+            self.lbl_wiz_pos.setText("<b style='color:#FBBF24;'>Last step.</b> Click <b>Save Prompt</b> to finish.")
         else:
             self.lbl_wiz_pos.setText(f"Step {idx + 1} of {len(self.WIZ_STEPS)} · {self.WIZ_STEPS[idx].split(' ', 1)[1]}")
         self.btn_wiz_save.setProperty("attention", "true" if idx == last else "false")

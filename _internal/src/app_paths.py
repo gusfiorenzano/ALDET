@@ -10,7 +10,8 @@ PyInstaller from _internal/bin/aldet.spec):
     the user's data (Projects/, .env, _internal/state, _internal/logs) lives in an
     ALDET data folder the user chooses on first start (location_dialog.py). The
     choice is remembered per user (location_file()); the suggested folder is an
-    "ALDET" folder next to the executable. ALDET_HOME overrides the choice.
+    "ALDET" folder next to the executable. If the remembered folder no longer
+    exists, ALDET asks again. ALDET_HOME overrides the choice.
 
 The executable also runs the generated extraction scripts: see python_command() and aldet_app.py.
 """
@@ -76,12 +77,17 @@ def set_data_dir(path: Path) -> None:
 if FROZEN:
     RESOURCE_DIR = Path(sys._MEIPASS) / "_internal"
     _override = os.environ.get("ALDET_HOME", "").strip()
-    _chosen = Path(_override) if _override else saved_data_dir()
+    _saved = saved_data_dir()
+    # A remembered folder that was deleted or moved (or is on a drive that is not connected) is not
+    # recreated silently: ALDET asks again, and says which folder it could not find.
+    MISSING_SAVED_DIR = _saved if (_saved is not None and not _override and not _saved.expanduser().is_dir()) else None
+    _chosen = Path(_override) if _override else (_saved if MISSING_SAVED_DIR is None else None)
     # No folder chosen yet: aldet_app.py asks before the interface starts.
     DATA_DIR_CHOSEN = _chosen is not None
     BASE_DIR = (_chosen or default_data_dir()).expanduser().resolve()
 else:
     RESOURCE_DIR = SRC_DIR.parent
+    MISSING_SAVED_DIR = None
     DATA_DIR_CHOSEN = True
     BASE_DIR = RESOURCE_DIR.parent
 

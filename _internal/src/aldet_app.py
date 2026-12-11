@@ -160,7 +160,9 @@ def main() -> None:
         app = QApplication(sys.argv)
         app.setStyle("Fusion")
         app_paths.close_boot_splash()
-        chosen = location_dialog.ask_data_dir(None, app_paths.BASE_DIR, first_start=True)
+        chosen = location_dialog.ask_data_dir(
+            None, app_paths.BASE_DIR, first_start=True, missing=app_paths.MISSING_SAVED_DIR
+        )
         if chosen is None:
             sys.exit(0)
         app_paths.set_data_dir(chosen)

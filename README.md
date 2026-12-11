@@ -13,6 +13,12 @@
 
 ---
 
+## Unreleased
+
+- **Simpler Prompt Designer** — plain-language questions with examples on every step; only steps 1 (Topic) and 2 (Columns) are needed, the others are marked optional. The Columns table shows just *Column name* and *What the AI should write here*; type, allowed values and conditions are under **Show advanced settings**. Expert rules and options fold away, **Save Prompt** sits on the last step, *Save Answers* is now **Save Draft**, and **How does it work?** explains the page.
+- **Data folder on first start** — clearer choice between creating a new folder and using an existing one; ALDET asks again when the remembered folder no longer exists.
+- **Show/Hide Steps** — the step-list button now sits at the left of the top bar, with a label, and never moves.
+
 ## What's New in v2.5.0 (Beta)
 
 - **No more missing records** — articles with many formulations/conditions are now extracted completely. The AI first lists every record it identifies; if the answer hits the model's output limit, ALDET keeps the complete records and asks only for the missing ones, a few at a time (articles with few records still take a single request).
@@ -62,7 +68,7 @@ Works on Windows 10 (version 1809 or newer) and Windows 11. ALDET stays on Qt 6.
    - Built on Ubuntu 22.04: works on Ubuntu 22.04+, Debian 12+, Fedora 36+, Mint 21+ and similar. If the window does not open, install the Qt display library: `sudo apt install libxcb-cursor0`.
 
 ### Where your data lives
-The program file holds no data. On first start ALDET asks where to create its **data folder**, which keeps your projects, API keys (`.env`) and settings; the suggested place is an `ALDET` folder next to the program file, or on Linux the extracted `ALDET` folder itself (you can pick any other with **Browse...**). ALDET remembers the choice, so updating is just replacing the program file with the newer download.
+The program file holds no data. On first start ALDET asks where to create its **data folder**, which keeps your projects, API keys (`.env`) and settings; the suggested place is an `ALDET` folder next to the program file, or on Linux the extracted `ALDET` folder itself (you can pick any other with **Browse...**). ALDET remembers the choice, so updating is just replacing the program file with the newer download. The first-start window offers two choices: **Create a new ALDET folder**, or **Use a folder I already have** (one with a `Projects` folder inside). If the remembered folder was deleted or moved (or is on a drive that is not connected), ALDET asks again instead of recreating it empty.
 - **Change it later:** **Files & Error Logs** → **Change...** (ALDET offers to copy your projects and settings to the new folder).
 - **Coming from ALDET 2.3 or older:** choose your existing ALDET folder (the one with `Projects/`) and ALDET keeps using it as it is.
 - Advanced: the `ALDET_HOME` environment variable overrides the chosen folder.
