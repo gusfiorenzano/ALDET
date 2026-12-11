@@ -9,7 +9,7 @@ and a general observation. Right: the row's main article and supplements (pdf_vi
 from pathlib import Path
 from typing import Optional
 
-from PySide6.QtCore import QThread, Qt
+from PySide6.QtCore import QEvent, QObject, QThread, QTimer, Qt
 from PySide6.QtGui import QColor, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QComboBox, QDialog, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QListWidget,
@@ -25,6 +25,11 @@ STATUS_ICON = {STATUS_VERIFIED: "✓", STATUS_DIVERGENT: "≠", STATUS_PENDING: 
 STATUS_COLOR = {STATUS_VERIFIED: "#34D399", STATUS_DIVERGENT: "#FBBF24", STATUS_PENDING: "#94A3B8"}
 CHANGED_BG = QColor(251, 191, 36, 60)
 FILTERS = ("All rows", "Still to audit", "Audited")
+# Saving rewrites the whole workbook, which competes with the article viewer for the CPU, so it
+# waits until the reviewer pauses (no click, key or scroll) or until several rows are waiting.
+SAVE_WHEN_IDLE_MS = 3000
+SAVE_AFTER_ROWS = 5
+_USER_INPUT = {QEvent.MouseButtonPress, QEvent.KeyPress, QEvent.Wheel}
 
 
 def _text(v) -> str:
@@ -59,6 +64,11 @@ class AuditReviewDialog(QDialog):
         self._save_thread: Optional[_SaveThread] = None
         self._save_again = False
         self._save_warned = False
+        self._idle_timer = QTimer(self)
+        self._idle_timer.setSingleShot(True)
+        self._idle_timer.setInterval(SAVE_WHEN_IDLE_MS)
+        self._idle_timer.timeout.connect(self._request_save)
+        QApplication.instance().installEventFilter(self)
 
         root = QVBoxLayout(self)
         top = QHBoxLayout()
@@ -146,7 +156,7 @@ class AuditReviewDialog(QDialog):
         self.btn_done = QPushButton("Mark Audited && Next →")
         self.btn_done.setObjectName("PrimaryBtn")
         self.btn_done.setToolTip("VERIFIED if every value is still the AI's, DIVERGENT if you corrected any. "
-                                 "Saved into the workbook at once. (Ctrl+Enter)")
+                                 "Saved into the workbook as soon as you pause, and always when you close this window. (Ctrl+Enter)")
         self.btn_done.clicked.connect(self._mark_and_next)
         brow.addWidget(self.btn_prev)
         brow.addWidget(self.btn_reopen)
@@ -242,7 +252,7 @@ class AuditReviewDialog(QDialog):
     # ------------------------------------------------------------------ one row
     def _select(self, r: Optional[AuditRow]) -> None:
         if self.row is not None and self.row.dirty:
-            self._request_save()
+            self._schedule_save()
         self.row = r
         self._loading = True
         self.tbl.setUpdatesEnabled(False)
@@ -338,8 +348,22 @@ class AuditReviewDialog(QDialog):
         self.tbl.item(i, 1).setText(_text(self.row.original.get(col)))  # itemChanged records it
 
     # ------------------------------------------------------------------ status & saving
+    def eventFilter(self, obj: QObject, event: QEvent) -> bool:
+        if event.type() in _USER_INPUT and self._idle_timer.isActive():
+            self._idle_timer.start()  # still busy: wait for the next pause
+        return False
+
+    def _schedule_save(self) -> None:
+        """Saves once the reviewer pauses, or now if several rows are waiting."""
+        if sum(1 for r in self.session.rows if r.dirty) >= SAVE_AFTER_ROWS:
+            self._request_save()
+            return
+        self.lbl_saved.setText("<span style='color:#94A3B8;'>● Saving when you pause…</span>")
+        self._idle_timer.start()
+
     def _request_save(self) -> None:
         """Saves the pending changes in the background; a save asked for meanwhile runs right after."""
+        self._idle_timer.stop()
         if self._save_thread is not None and self._save_thread.isRunning():
             self._save_again = True
             return
@@ -381,6 +405,7 @@ class AuditReviewDialog(QDialog):
 
     def _save_now(self) -> bool:
         """Waits for a background save, then writes what is left (used when closing)."""
+        self._idle_timer.stop()
         if self._save_thread is not None:
             self._save_thread.wait()
             QApplication.processEvents()
@@ -403,7 +428,7 @@ class AuditReviewDialog(QDialog):
             return
         r = self.row
         self.session.mark_audited(r)
-        self._request_save()
+        self._schedule_save()
         self._refresh_list_item(r)
         self._update_row_header()
         rows = self.session.rows
@@ -426,7 +451,7 @@ class AuditReviewDialog(QDialog):
         if self.row is None:
             return
         self.session.reopen(self.row)
-        self._request_save()
+        self._schedule_save()
         self._refresh_list_item(self.row)
         self._update_row_header()
 
@@ -440,5 +465,6 @@ class AuditReviewDialog(QDialog):
             )
             if ans != QMessageBox.Yes:
                 return
+        QApplication.instance().removeEventFilter(self)
         self.viewer.set_files([])
         super().reject()

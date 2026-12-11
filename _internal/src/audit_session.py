@@ -71,25 +71,21 @@ class AuditSession:
     """One workbook's Audit sheet, loaded for review. Call save() to write the changes back."""
 
     def __init__(self, path: Path, articles_dir: Path) -> None:
-        import openpyxl
-
         self.path = Path(path)
         self.articles_dir = Path(articles_dir)
         self._files_index: Optional[tuple] = None
-        # Read-only mode streams the sheets (several times faster than a full load); the notes,
-        # Excel comments that read-only mode skips, are read straight from the file.
-        wb = openpyxl.load_workbook(self.path, read_only=True, data_only=True)
-        try:
-            if "Audit" not in wb.sheetnames or "Database" not in wb.sheetnames:
-                raise ValueError("This workbook has no Audit sheet yet. Click Create Audit Sheet first.")
-            au_rows = list(wb["Audit"].iter_rows(values_only=True))
-            db_rows = list(wb["Database"].iter_rows(values_only=True))
-        finally:
-            wb.close()
-        if not au_rows:
+        # The sheets are read straight from the .xlsx XML (several times faster than openpyxl, which
+        # matters for a large Database sheet); only the Database rows the Audit refers to are decoded.
+        xl = _XlsxReader(self.path)
+        if "Audit" not in xl.sheet_names or "Database" not in xl.sheet_names:
+            raise ValueError("This workbook has no Audit sheet yet. Click Create Audit Sheet first.")
+        au = xl.row_elements("Audit")
+        au_rows = {n: xl.values(el) for n, el in au.items()}
+        if not au_rows.get(1):
             raise ValueError("The Audit sheet is empty. Click Create Audit Sheet to make a new one.")
-        au_headers = [_cell_text(v) for v in au_rows[0]]
-        db_headers = [_cell_text(v) for v in (db_rows[0] if db_rows else [])]
+        db = xl.row_elements("Database")
+        au_headers = [_cell_text(v) for v in au_rows[1]]
+        db_headers = [_cell_text(v) for v in (xl.values(db[1]) if 1 in db else [])]
         if "Audit_Status" not in au_headers:
             raise ValueError("The Audit sheet has no Audit_Status column. Click Create Audit Sheet to make a new one.")
         self.columns = [h for h in au_headers if h and h not in aldet_shared.ALL_AUDIT_COLUMNS]
@@ -99,22 +95,37 @@ class AuditSession:
         self.supp_col = _find_header(self.columns, "Supplements_Consulted")
         self.article_col = _find_header(self.columns, "Article_ID")
         self.record_col = _find_header(self.columns, "Record_ID")
+        db_last = max(db) if db else 1
 
-        def at(row: tuple, i: Optional[int]) -> Any:
+        def at(row: List[Any], i: Optional[int]) -> Any:
             return row[i] if i is not None and i < len(row) else None
 
         # Database rows by (Article_ID, Record_ID), as Column Accuracy matches them.
         by_key: Dict[tuple, int] = {}
         a_db, r_db = db_col.get(self.article_col or ""), db_col.get(self.record_col or "")
         if r_db is not None:
-            for n, row in enumerate(db_rows[1:], start=2):
+            key_cols = max(r_db, a_db if a_db is not None else 0) + 1
+            for n in sorted(db):
+                if n < 2:
+                    continue
+                row = xl.values(db[n], max_col=key_cols)
                 k = (_cell_text(at(row, a_db)), _cell_text(at(row, r_db)))
                 if k[1]:
                     by_key.setdefault(k, n)
+        db_cache: Dict[int, List[Any]] = {}
+
+        def db_values(n: int) -> List[Any]:
+            if n not in db_cache:
+                db_cache[n] = xl.values(db[n]) if n in db else []
+            return db_cache[n]
+
         comments = _read_sheet_comments(self.path, "Audit")
 
         self.rows: List[AuditRow] = []
-        for n, row in enumerate(au_rows[1:], start=2):
+        for n in sorted(au_rows):
+            if n < 2:
+                continue
+            row = au_rows[n]
             vals = {h: at(row, c - 1) for h, c in self._au_col.items()}
             if not any(_cell_text(v) for h, v in vals.items() if h in self.columns):
                 continue
@@ -123,8 +134,8 @@ class AuditSession:
             db_r = by_key.get(key) if key[1] else None
             if db_r is None:
                 m = re.search(r"\d+", _cell_text(vals.get("Database_Row")))
-                db_r = int(m.group()) if m and 2 <= int(m.group()) <= len(db_rows) else None
-            original = ({h: at(db_rows[db_r - 1], db_col[h]) for h in self.columns if h in db_col}
+                db_r = int(m.group()) if m and 2 <= int(m.group()) <= db_last else None
+            original = ({h: at(db_values(db_r), db_col[h]) for h in self.columns if h in db_col}
                         if db_r else {})
             for h in self.columns:
                 original.setdefault(h, vals.get(h))
@@ -300,6 +311,125 @@ class AuditSession:
         except Exception:
             self.restore_changes(changes)
             raise
+
+
+_NS_M = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+_NS_R = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+_NS_REL = "http://schemas.openxmlformats.org/package/2006/relationships"
+_CELL_REF = re.compile(r"([A-Za-z]{1,3})(\d+)$")
+
+
+class _XlsxReader:
+    """Reads the cell values of an .xlsx straight from its XML, as openpyxl's read-only
+    data_only mode would (shared and inline strings, numbers, booleans, errors, dates, cached
+    formula results), without building cell objects. Rows are decoded on demand."""
+
+    def __init__(self, path: Path) -> None:
+        import posixpath
+        import zipfile
+        import xml.etree.ElementTree as ET
+
+        self._ET = ET
+        with zipfile.ZipFile(path) as z:
+            names = set(z.namelist())
+            wbx = ET.fromstring(z.read("xl/workbook.xml"))
+            rels = ET.fromstring(z.read("xl/_rels/workbook.xml.rels"))
+            targets = {r.get("Id"): r.get("Target", "") for r in rels.iter(f"{{{_NS_REL}}}Relationship")}
+            self._parts: Dict[str, str] = {}
+            for sh in wbx.iter(f"{{{_NS_M}}}sheet"):
+                t = targets.get(sh.get(f"{{{_NS_R}}}id"), "")
+                if t:
+                    self._parts[sh.get("name", "")] = (t.lstrip("/") if t.startswith("/")
+                                                        else posixpath.normpath(posixpath.join("xl", t)))
+            self._xml = {n: z.read(p) for n, p in self._parts.items() if p in names}
+            self._shared: List[str] = []
+            if "xl/sharedStrings.xml" in names:
+                t_tag, r_tag = f"{{{_NS_M}}}t", f"{{{_NS_M}}}r"
+                for si in ET.fromstring(z.read("xl/sharedStrings.xml")).iter(f"{{{_NS_M}}}si"):
+                    # plain text, or rich-text runs; phonetic hints (rPh) are not part of the value
+                    self._shared.append("".join(x.text or "" for x in si if x.tag == t_tag)
+                                        + "".join(t.text or "" for r in si if r.tag == r_tag for t in r.iter(t_tag)))
+            self._date_styles = set()
+            if "xl/styles.xml" in names:
+                from openpyxl.styles.numbers import BUILTIN_FORMATS, is_date_format
+                st = ET.fromstring(z.read("xl/styles.xml"))
+                custom = {int(f.get("numFmtId", "0")): f.get("formatCode", "") for f in st.iter(f"{{{_NS_M}}}numFmt")}
+                xfs = st.find(f"{{{_NS_M}}}cellXfs")
+                for i, xf in enumerate(xfs if xfs is not None else []):
+                    fid = int(xf.get("numFmtId", "0"))
+                    code = custom.get(fid, BUILTIN_FORMATS.get(fid, ""))
+                    if code and is_date_format(code):
+                        self._date_styles.add(i)
+        self._col_index: Dict[str, int] = {}
+
+    @property
+    def sheet_names(self) -> List[str]:
+        return list(self._parts)
+
+    def row_elements(self, sheet: str) -> Dict[int, Any]:
+        """{row number: <row> element} of a sheet (rows without cells are absent)."""
+        data = self._xml.get(sheet)
+        if data is None:
+            return {}
+        out: Dict[int, Any] = {}
+        n = 0
+        for row in self._ET.fromstring(data).iter(f"{{{_NS_M}}}row"):
+            n = int(row.get("r") or n + 1)
+            out[n] = row
+        return out
+
+    def values(self, row: Any, max_col: Optional[int] = None) -> List[Any]:
+        """The values of one <row>, as a list indexed by column - 1 (trailing empty cells dropped).
+        With max_col, cells past that column are not decoded."""
+        from openpyxl.utils.cell import column_index_from_string
+
+        tag_v, tag_is, tag_t = f"{{{_NS_M}}}v", f"{{{_NS_M}}}is", f"{{{_NS_M}}}t"
+        out: List[Any] = []
+        ci = 0
+        for c in row:
+            m = _CELL_REF.match(c.get("r") or "")
+            if m:
+                letters = m.group(1).upper()
+                ci = self._col_index.get(letters) or self._col_index.setdefault(letters, column_index_from_string(letters))
+            else:
+                ci += 1
+            if max_col is not None and ci > max_col:
+                break
+            t = c.get("t", "n")
+            val: Any = None
+            for ch in c:
+                if ch.tag == tag_v and ch.text is not None:
+                    txt = ch.text
+                    if t == "s":
+                        val = self._shared[int(txt)]
+                    elif t in ("str", "e", "inlineStr"):
+                        val = txt
+                    elif t == "b":
+                        val = txt.strip() == "1"
+                    elif t == "d":
+                        val = _iso_datetime(txt)
+                    else:
+                        num = float(txt) if any(x in txt for x in ".eE") else int(txt)
+                        if self._date_styles and int(c.get("s") or 0) in self._date_styles:
+                            from openpyxl.utils.datetime import from_excel
+                            val = from_excel(num)
+                        else:
+                            val = num
+                elif ch.tag == tag_is:
+                    val = "".join(x.text or "" for x in ch.iter(tag_t))
+            if val is None:
+                continue
+            if len(out) < ci:
+                out.extend([None] * (ci - len(out)))
+            out[ci - 1] = val
+        return out
+
+
+def _iso_datetime(text: str) -> Any:
+    try:
+        return datetime.datetime.fromisoformat(text.rstrip("Z"))
+    except ValueError:
+        return text
 
 
 def _read_sheet_comments(path: Path, sheet_name: str) -> Dict[tuple, str]:
