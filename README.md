@@ -80,7 +80,7 @@ git clone https://github.com/gusfiorenzano/ALDET.git
 ```
 
 - **Windows:** double-click `ALDET.bat`. On first run it creates a private Python environment (`.venv_win`) and installs `_internal/requirements.txt` (needs Python 3.10+).
-- **Linux:** run `_internal/bin/START_ALDET.sh` from a terminal. On first run it creates a private Python environment (`.venv`) and installs `_internal/requirements.txt` (needs Python 3.10+ and `python3-venv`; set `ALDET_PYTHON` to choose another Python).
+- **Linux:** run `_internal/bin/START_ALDET.sh` from a terminal. On first run it creates a private Python environment (`.venv`) and installs `_internal/requirements.txt` (needs Python 3.10+ and `python3-venv`; set `ALDET_PYTHON` to choose another Python). It prefers the system Python over a conda/Anaconda one, because a `.venv` built from conda's Python loads conda's graphics libraries into Qt 6 and the window crashes with *Segmentation fault*; a `.venv` built that way by an older version is rebuilt automatically.
 
 From source, your data stays inside the repository folder (`Projects/`, `.env`), which Git ignores.
 
