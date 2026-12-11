@@ -14,12 +14,14 @@ import importlib.metadata
 import importlib.util
 import os
 import platform
+import re
 import sys
 import time
 import traceback
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+import app_paths
 import launcher
 
 LOGS_DIR = launcher.INTERNAL_DIR / "logs"
@@ -163,6 +165,21 @@ def explain_error_for_user(raw_error: Any, context: str = "") -> Tuple[str, str,
         clean[:320] if clean else "An unexpected error occurred while performing this operation.",
         "Details were saved to the Developer Error Log (_internal/logs/aldet_error.log). You can export the log in 'Tools -> Manage Files & Logs'.",
     )
+
+
+def pip_requirement(dist_name: str) -> str:
+    """The version range from _internal/requirements.txt for a package (e.g. Qt kept on a
+    release that still supports Windows 10), or the bare name when none is given."""
+    try:
+        lines = (app_paths.RESOURCE_DIR / "requirements.txt").read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return dist_name
+    for line in lines:
+        spec = line.split("#", 1)[0].strip()
+        name = re.split(r"[<>=!~;\[ ]", spec, maxsplit=1)[0]
+        if name and name.lower() == dist_name.lower():
+            return spec
+    return dist_name
 
 
 def get_packages_for_provider(provider: Optional[str] = None) -> List[Tuple[str, str, str]]:

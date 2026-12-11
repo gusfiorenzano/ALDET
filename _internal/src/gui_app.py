@@ -2234,7 +2234,7 @@ class MainWindow(QMainWindow):
             return
         self.req_console.clear()
         prov = launcher.load_settings().get("provider", "gemini")
-        pkgs = [dist_name for dist_name, _, _ in diagnostics.get_packages_for_provider(prov)]
+        pkgs = [diagnostics.pip_requirement(dist_name) for dist_name, _, _ in diagnostics.get_packages_for_provider(prov)]
         cmd_args = ["-m", "pip", "install", "--upgrade"] + pkgs
 
         self.req_console.appendPlainText(f"Running: {sys.executable} {' '.join(cmd_args)}\n")
