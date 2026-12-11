@@ -502,6 +502,7 @@ class _ThreadState(threading.local):
         self.last_api_error = ""
         self.last_used_model = ""
         self.tag = ""  # e.g. "[#3]": marks the lines a parallel worker prints
+        self.finishing = False  # this thread's article was started before a pause: finish it
 
 
 _TS = _ThreadState()
@@ -664,15 +665,25 @@ def sanitize_spreadsheet_cell(val: Any) -> Any:
     return val
 
 
+def _stop_new_work() -> bool:
+    """True once a pause is requested, except for articles already in progress: those are
+    finished (retries and record completion included) and saved before the run stops."""
+    return PAUSE_REQUESTED and not _TS.finishing
+
+
 def _handle_pause_signal(signum, frame):
     global PAUSE_REQUESTED
     if not PAUSE_REQUESTED:
         PAUSE_REQUESTED = True
         print()
-        _log_warn("Pause Requested (Ctrl+C)", "Finishing current safe checkpoint and saving progress... Press Ctrl+C again to force quit.")
+        _log_warn(
+            "PAUSE REQUESTED — no new article will start",
+            "Articles already in progress are finished and saved to Excel, then the extraction stops. "
+            "Everything saved so far is safe. Pause again to stop at once (articles in progress are then redone next time).",
+        )
     else:
         print()
-        _log_err("Force Exit", "Exiting immediately.")
+        _log_err("STOPPED IMMEDIATELY", "Articles that were in progress were not saved; they will be extracted again when you resume.")
         sys.stdout.flush()
         os._exit(130)  # worker threads would keep sys.exit() waiting
 
@@ -2166,7 +2177,7 @@ def process_batch_with_gemini(client: Any, model: str, batch: List[Tuple[Path, L
         cache_name = _get_gemini_prompt_cache_name(client, model, system_prompt)
 
         for attempt in range(max_retries):
-            if PAUSE_REQUESTED or not rate_limiter.can_make_request():
+            if _stop_new_work() or not rate_limiter.can_make_request():
                 return None
             rate_limiter.wait_for_slot(estimated_tokens=est_tokens)
             _log_step(
@@ -2314,7 +2325,7 @@ def process_batch_with_claude(api_key: str, model: str, batch: List[Tuple[Path, 
     use_prompt_cache = bool(system_prompt.strip())
 
     for attempt in range(max_retries):
-        if PAUSE_REQUESTED or not rate_limiter.can_make_request():
+        if _stop_new_work() or not rate_limiter.can_make_request():
             return None
         rate_limiter.wait_for_slot(estimated_tokens=est_tokens)
         _log_step(
@@ -2395,7 +2406,7 @@ def process_batch_with_openai(api_key: str, model: str, batch: List[Tuple[Path, 
     headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
 
     for attempt in range(max_retries):
-        if PAUSE_REQUESTED or not rate_limiter.can_make_request():
+        if _stop_new_work() or not rate_limiter.can_make_request():
             return None
         rate_limiter.wait_for_slot(estimated_tokens=est_tokens)
         _log_step(
@@ -2457,7 +2468,7 @@ def process_batch(provider: str, api_key: str, gemini_client: Any, model: str, b
         rate_limiter.save_state()
         return None
     for idx, current_model in enumerate(active_models):
-        if PAUSE_REQUESTED:
+        if _stop_new_work():
             return None
         if idx > 0 or current_model != model:
             _log_warn(f"Using Backup Model '{current_model}'", "Rolling over to a backup model with separate quota/capacity.")
@@ -3124,7 +3135,7 @@ def complete_missing_records(pdata: Dict[str, Any], main_path: Path, call_ai: An
     pdata["_identified"] = identified
 
     calls = 0
-    while len(db) < identified and calls < MAX_CONTINUATION_CALLS and not PAUSE_REQUESTED:
+    while len(db) < identified and calls < MAX_CONTINUATION_CALLS and not _stop_new_work():
         done = {_record_label(r) for r in db if _record_label(r)}
         if labels:
             missing = [lb for lb in labels if lb not in done]
@@ -3341,6 +3352,7 @@ def main():
         _TS.tag = _dim(f"[#{b_idx}]") if workers > 1 else ""
         _TS.last_api_error = ""
         _TS.last_used_model = ""
+        _TS.finishing = not PAUSE_REQUESTED
         try:
             batch_ext = process_batch(args.provider, api_key, gemini_client, args.model, batch, system_prompt, rate_limiter, args.base_url, args.timeout_sec, fallback_list)
             if not batch_ext:
@@ -3357,12 +3369,16 @@ def main():
         finally:
             release_uploads(gemini_client, [fp for m, sp in batch for fp in [m] + list(sp)])
             _TS.tag = ""
+            _TS.finishing = False
 
     batch_queue = iter(enumerate(batches, 1))
+    stop_announced = False
     in_flight: Dict[Any, Tuple[int, List[Tuple[Path, List[Path]]]]] = {}
     pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="aldet-article")
     try:
         while True:
+            if PAUSE_REQUESTED and stop_reason == "completed":
+                stop_reason = "paused"
             while len(in_flight) < workers and stop_reason == "completed":
                 if PAUSE_REQUESTED:
                     stop_reason = "paused"
@@ -3384,6 +3400,12 @@ def main():
                     print(f"    {_dim(f'Article {p_idx}:')} {_bold(sanitize_filename_for_upload(m_path.name))}   {_dim(f'(Supplements: {s_list})')}")
                 print()
                 in_flight[pool.submit(_run_batch, b_idx, batch)] = (b_idx, batch)
+            if stop_reason != "completed" and in_flight and not stop_announced:
+                stop_announced = True
+                _log_warn(
+                    f"PAUSING — finishing {len(in_flight)} article(s) in progress",
+                    "Each one is saved to Excel as soon as it finishes; then the extraction stops.",
+                )
             if not in_flight:
                 break
             # Short timeout: keeps Ctrl+C / the Pause button responsive while workers run.
@@ -3404,7 +3426,7 @@ def main():
                         failed_session.append((fn0, f"{cat}: {detail}"))
                     continue
                 if papers is None:
-                    if PAUSE_REQUESTED or not rate_limiter.can_make_request():
+                    if _stop_new_work() or not rate_limiter.can_make_request():
                         continue  # stopped, not failed: the articles stay queued for the next run
                     if len(batch) > 1:
                         _log_warn(f"Batch {b_idx} did not complete ({reason[:120]})", "Queued these articles to be retried individually at the end of the run.")
@@ -3427,7 +3449,7 @@ def main():
                     clear_failed_file(args.failed_file, fn)
                     processed_count += 1
                     n_rec = len(pdata.get("Database", []))
-                    _log_ok(f"Saved '{sanitize_filename_for_upload(fn)}' — {_bold(f'{n_rec} record(s)')} written")
+                    _log_ok(f"Saved '{sanitize_filename_for_upload(fn)}' — {_bold(f'{n_rec} record(s)')} written · {already_done + processed_count}/{target_total} articles saved")
                 batches_completed += 1
                 print(f"  {_dim(f'Batch {b_idx}/{total_batches} finished')}  {_overall_progress_line(batches_completed)}")
                 print(_divider())
@@ -3453,11 +3475,13 @@ def main():
                 continue
             print(f"\n    {_dim('Retrying individually:')} {_bold(sanitize_filename_for_upload(fn))}")
             try:
+                _TS.finishing = True
                 try:
                     single_ext = process_batch(args.provider, api_key, gemini_client, args.model, [(main_path, supps)], system_prompt, rate_limiter, args.base_url, args.timeout_sec, fallback_list)
                     if single_ext:
                         single_ext = complete_missing_records(single_ext, main_path, _ai_for(main_path, supps))
                 finally:
+                    _TS.finishing = False
                     release_uploads(gemini_client, [main_path] + list(supps))
                 if single_ext:
                     _log_step("Step 3/3 · Saving", f"Writing '{sanitize_filename_for_upload(fn)}' to Excel & CSV...")
@@ -3466,7 +3490,7 @@ def main():
                     clear_failed_file(args.failed_file, fn)
                     processed_count += 1
                     n_rec = len(single_ext.get("Database", []))
-                    _log_ok(f"Recovered '{sanitize_filename_for_upload(fn)}' — {_bold(f'{n_rec} record(s)')} saved")
+                    _log_ok(f"Recovered '{sanitize_filename_for_upload(fn)}' — {_bold(f'{n_rec} record(s)')} saved · {already_done + processed_count}/{target_total} articles saved")
                 else:
                     reason = _TS.last_api_error or "Individual retry returned no data"
                     record_failed_file(args.failed_file, fn, reason)
@@ -3490,9 +3514,9 @@ def main():
 
     status_titles = {
         "completed": ("EXTRACTION SESSION COMPLETE", "All queued batches finished", "DONE"),
-        "paused": ("EXTRACTION PAUSED SAFELY", "All completed articles are saved — resume anytime via Option [3]", "PAUSED"),
-        "scheduled_stop": ("SCHEDULED STOP TIME REACHED", "Progress saved — resume anytime via Option [3]", "SCHEDULED"),
-        "daily_limit": ("DAILY API LIMIT REACHED", "Progress saved — resume tomorrow or switch model/plan in Option [5]", "QUOTA"),
+        "paused": ("EXTRACTION PAUSED SAFELY", "Every finished article is saved — click Start Extraction to resume", "PAUSED"),
+        "scheduled_stop": ("SCHEDULED STOP TIME REACHED", "Every finished article is saved — click Start Extraction to resume", "SCHEDULED"),
+        "daily_limit": ("DAILY API LIMIT REACHED", "Every finished article is saved — resume tomorrow, or change model/plan in AI & API Key", "QUOTA"),
     }
     st_title, st_sub, st_badge = status_titles.get(stop_reason, status_titles["completed"])
     _banner(st_title, st_sub, badge=st_badge)
@@ -3500,6 +3524,8 @@ def main():
     print(f"    {_dim('Progress    ')} {render_progress_bar(len(main_papers) - remaining_total, len(main_papers))}")
     print(f"    {_dim('This Run    ')} {_ok(f'{processed_count} extracted')}  {_dim('·')}  {_err(f'{len(failed_session)} failed') if failed_session else _dim('0 failed')}  {_dim('·')}  {_dim(f'{remaining_total} remaining')}  {_dim(f'· Elapsed {elapsed_str}')}")
     print(f"    {_dim('Output      ')} {args.output}  {_dim('(+ .csv copy)')}")
+    if stop_reason != "completed" and remaining_total:
+        print(f"    {_dim('Resume      ')} {_bold(f'{len(main_papers) - remaining_total}/{len(main_papers)} articles saved')}  {_dim(f'· the next run continues with the {remaining_total} remaining')}")
 
     if failed_session:
         print()

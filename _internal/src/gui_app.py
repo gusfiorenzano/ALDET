@@ -103,6 +103,8 @@ MAX_PROMPT_EDIT_BYTES = 5 * 1024 * 1024
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 _PROG_RE = re.compile(r"(\d+(?:\.\d+)?)%\s*\((\d+)/(\d+)\)")
 _ETA_RE = re.compile(r"ETA:\s*(.+?)\s*$")
+_SAVED_RE = re.compile(r"(?:Saved|Recovered) '(.+?)' — (\d+) record\(s\).*?· (\d+)/(\d+) articles saved")
+_PAUSING_RE = re.compile(r"PAUSING — finishing (\d+) article")
 
 # --------------------------------------------------------------------------
 # DESIGN TOKENS — every colour, size and radius used by the app comes from here.
@@ -653,6 +655,11 @@ class MainWindow(QMainWindow):
         self._sidebar_user_hidden: bool = False
         self._ext_log_file_path: Optional[Path] = None
         self._ext_last_eta: str = "calculating..."
+        self._ext_pause_state: str = ""  # "", "pausing" (finish articles in progress) or "stopping"
+        self._ext_saved_n: int = 0
+        self._ext_total_n: int = 0
+        self._ext_output_name: str = ""
+        self._ext_state_file: Optional[Path] = None
 
         self.editor_analyze_timer = QTimer(self)
         self.editor_analyze_timer.setSingleShot(True)
@@ -3979,7 +3986,10 @@ class MainWindow(QMainWindow):
         self.btn_start_ext.clicked.connect(self.action_start_extraction)
         self.btn_pause_ext = QPushButton("Pause Safely")
         self.btn_pause_ext.setMinimumHeight(34)
-        self.btn_pause_ext.setToolTip("Stops after the current article; everything done so far is kept.")
+        self.btn_pause_ext.setToolTip(
+            "No new article starts; the articles in progress are finished and saved, then the extraction stops. "
+            "Everything already saved is kept. Start Extraction later continues where it stopped."
+        )
         self.btn_pause_ext.setVisible(False)
         self.btn_pause_ext.clicked.connect(self.action_pause_extraction)
         ctrl_h.addWidget(self.btn_start_ext)
@@ -4006,6 +4016,11 @@ class MainWindow(QMainWindow):
         self.ext_progress.setValue(0)
         self.ext_progress.setFormat("Idle — 0 / 0 articles (0.0%)")
         st_l.addWidget(self.ext_progress)
+        self.lbl_ext_saved = QLabel("")
+        self.lbl_ext_saved.setObjectName("Muted")
+        self.lbl_ext_saved.setTextFormat(Qt.RichText)
+        self.lbl_ext_saved.setWordWrap(True)
+        st_l.addWidget(self.lbl_ext_saved)
         lay.addWidget(status_card)
 
         log_hdr = QHBoxLayout()
@@ -4101,8 +4116,36 @@ class MainWindow(QMainWindow):
         except OSError:
             pass
 
+    def _set_saved_label(self, extra: str = "") -> None:
+        if not self._ext_total_n:
+            self.lbl_ext_saved.setText(extra)
+            return
+        where = f" in <b>Results/{html_escape(self._ext_output_name)}</b>" if self._ext_output_name else ""
+        txt = f"<b style='color:#34D399;'>{self._ext_saved_n} of {self._ext_total_n} articles saved</b>{where}"
+        self.lbl_ext_saved.setText(txt + (f" &nbsp;·&nbsp; {extra}" if extra else ""))
+
+    def _pausing_message(self, in_progress: Optional[int] = None) -> str:
+        what = f"the {in_progress} article(s) in progress are" if in_progress else "the articles in progress are"
+        return (
+            f"Pausing safely: no new article will start; {what} being finished and saved, then the extraction stops. "
+            "Everything already saved is safe."
+        )
+
     def _update_simplified_action_status(self, clean: str) -> None:
         low = clean.lower()
+        m_saved = _SAVED_RE.search(clean)
+        if m_saved:
+            self._ext_saved_n, self._ext_total_n = int(m_saved.group(3)), int(m_saved.group(4))
+            now_s = datetime.datetime.now().strftime("%H:%M:%S")
+            self._set_saved_label(f"last saved at {now_s}: {html_escape(m_saved.group(1))} ({m_saved.group(2)} records)")
+            if self._ext_total_n:
+                self.ext_progress.setRange(0, self._ext_total_n)
+                self.ext_progress.setValue(min(self._ext_saved_n, self._ext_total_n))
+        if self._ext_pause_state == "pausing":
+            m_p = _PAUSING_RE.search(clean)
+            if m_p:
+                self.lbl_ext_action.setText(self._pausing_message(int(m_p.group(1))))
+            return
         if "[schedule]" in low and "starts in" in low:
             self.lbl_ext_action.setText(clean.strip().lstrip("-> "))
         elif "step 1/3" in low:
@@ -4112,7 +4155,7 @@ class MainWindow(QMainWindow):
         elif "step 3/3" in low:
             self.lbl_ext_action.setText("Saving extracted records to Excel (.xlsx) & CSV...")
         elif "saved '" in low:
-            self.lbl_ext_action.setText(clean.strip())
+            self.lbl_ext_action.setText(clean.strip().lstrip("✓ ").split(" · ")[0])
         elif "[rpm sync]" in low or "[tpm sync]" in low or "exponential backoff" in low:
             self.lbl_ext_action.setText(f"Rate-limit / retry pacing: {clean.strip()}")
         elif "using backup model" in low:
@@ -4141,8 +4184,9 @@ class MainWindow(QMainWindow):
                 self.ext_progress.setRange(0, tot_v)
                 self.ext_progress.setValue(done_v)
                 pct = (done_v / tot_v) * 100.0
+                prefix = "Pausing — " if self._ext_pause_state else "Total Progress: "
                 self.ext_progress.setFormat(
-                    f"Total Progress: {done_v} / {tot_v} articles ({pct:.1f}%) · ETA: {self._ext_last_eta}"
+                    f"{prefix}{done_v} / {tot_v} articles ({pct:.1f}%) · ETA: {self._ext_last_eta}"
                 )
                 self.lbl_ext_eta.setText(f"ETA: {self._ext_last_eta}")
 
@@ -4220,6 +4264,11 @@ class MainWindow(QMainWindow):
             failed_file = launcher.get_prompt_failed_file(prompt_path)
             total_articles = len(launcher._list_input_article_files(launcher.ARTICLES_DIR))
             done_already = 0 if self.cmb_ext_mode.currentIndex() == 1 else launcher.get_resume_count(state_file)
+            self._ext_pause_state = ""
+            self._ext_state_file = state_file
+            self._ext_saved_n, self._ext_total_n = min(done_already, total_articles), total_articles
+            self._ext_output_name = launcher.get_expected_output_filenames(prompt_path)[0]
+            self._set_saved_label("already saved before this run" if done_already else "")
             if total_articles > 0:
                 self.ext_progress.setRange(0, total_articles)
                 self.ext_progress.setValue(min(done_already, total_articles))
@@ -4292,6 +4341,7 @@ class MainWindow(QMainWindow):
             self.proc.finished.connect(self._on_proc_finished)
 
             self.btn_start_ext.setVisible(False)
+            self._reset_pause_button()
             self.btn_pause_ext.setVisible(True)
             self.lbl_ext_action.setText("Extraction running...")
             cmd = app_paths.python_command(script_path, *args)
@@ -4311,25 +4361,102 @@ class MainWindow(QMainWindow):
         if should_refresh_usage:
             self._refresh_top_ai_badge()
 
+    def _reset_pause_button(self) -> None:
+        self.btn_pause_ext.setText("Pause Safely")
+        self.btn_pause_ext.setObjectName("")
+        self.btn_pause_ext.setEnabled(True)
+        self.btn_pause_ext.style().unpolish(self.btn_pause_ext)
+        self.btn_pause_ext.style().polish(self.btn_pause_ext)
+
+    def _send_pause_signal(self) -> bool:
+        pid = self.proc.processId() if self.proc else 0
+        if pid > 0 and os.name != "nt":
+            try:
+                os.kill(pid, signal.SIGINT)
+                return True
+            except OSError:
+                pass
+        return False
+
     def action_pause_extraction(self) -> None:
-        if self.proc and self.proc.state() != QProcess.NotRunning:
-            pid = self.proc.processId()
-            if pid > 0 and os.name != "nt":
-                try:
-                    os.kill(pid, signal.SIGINT)
-                    self._append_log_line("! Sent safe pause signal — finishing current article checkpoint...")
-                    return
-                except OSError:
-                    pass
-            self.proc.terminate()
+        if not self.proc or self.proc.state() == QProcess.NotRunning:
+            return
+        if self._ext_pause_state == "":
+            if not self._send_pause_signal():
+                self.proc.terminate()
+                return
+            self._ext_pause_state = "pausing"
+            self._append_log_line("! Pause requested — no new article will start; articles in progress are finished and saved.")
+            self.lbl_ext_action.setText(self._pausing_message())
+            self.ext_progress.setFormat(self.ext_progress.format().replace("Total Progress: ", "Pausing — "))
+            # Second click: stop at once (articles in progress are redone on resume).
+            self.btn_pause_ext.setText("Stop Now")
+            self.btn_pause_ext.setObjectName("DangerBtn")
+            self.btn_pause_ext.setToolTip("Stops immediately. Articles in progress are not saved and will be extracted again when you resume.")
+            self.btn_pause_ext.style().unpolish(self.btn_pause_ext)
+            self.btn_pause_ext.style().polish(self.btn_pause_ext)
+            return
+        if self._ext_pause_state == "pausing":
+            box = QMessageBox(self)
+            box.setWindowTitle("Stop Now?")
+            box.setIcon(QMessageBox.Warning)
+            box.setText("Stop the extraction immediately?")
+            box.setInformativeText(
+                f"The {self._ext_saved_n} article(s) already saved are kept. The article(s) in progress are not saved "
+                "and will be extracted again when you resume.\n\nTo lose nothing, keep waiting: the pause finishes them first."
+            )
+            b_stop = box.addButton("Stop Now", QMessageBox.DestructiveRole)
+            box.addButton("Keep Waiting", QMessageBox.RejectRole)
+            box.exec()
+            if box.clickedButton() != b_stop or not self.proc or self.proc.state() == QProcess.NotRunning:
+                return
+            self._ext_pause_state = "stopping"
+            self.btn_pause_ext.setEnabled(False)
+            self.lbl_ext_action.setText("Stopping now...")
+            if not self._send_pause_signal():
+                self.proc.kill()
 
     def _on_proc_finished(self, exit_code: int, _status: Any) -> None:
         self.btn_start_ext.setVisible(True)
         self.btn_pause_ext.setVisible(False)
-        if self.ext_progress.maximum() == 0:
+        self._reset_pause_button()
+        if self._ext_state_file:
+            self._ext_saved_n = min(launcher.get_resume_count(self._ext_state_file), self._ext_total_n or 10**9)
+        saved, total = self._ext_saved_n, self._ext_total_n
+        remaining = max(0, total - saved)
+        log_tail = self.ext_log.toPlainText()[-4000:]
+        if self.ext_progress.maximum() == 0 or total == 0:
             self.ext_progress.setRange(0, 100)
             self.ext_progress.setValue(100 if exit_code == 0 else 0)
-        self.ext_progress.setFormat("Finished" if exit_code == 0 else f"Stopped (code {exit_code})")
+        else:
+            self.ext_progress.setRange(0, total)
+            self.ext_progress.setValue(min(saved, total))
+        counts = f"{saved} / {total} articles saved" if total else ""
+        if exit_code == 130 or self._ext_pause_state == "stopping":
+            self.ext_progress.setFormat(f"Stopped — {counts}")
+            self.lbl_ext_action.setText(
+                f"Stopped immediately. {saved} of {total} articles are saved. Articles that were in progress were not saved; "
+                "click Start Extraction to continue — they will be extracted again."
+            )
+        elif "EXTRACTION PAUSED SAFELY" in log_tail or self._ext_pause_state == "pausing":
+            self.ext_progress.setFormat(f"Paused — {counts}")
+            self.lbl_ext_action.setText(
+                f"Paused safely. {saved} of {total} articles are saved; nothing was lost. "
+                f"Click Start Extraction to continue with the {remaining} remaining."
+            )
+        elif "DAILY API LIMIT REACHED" in log_tail:
+            self.ext_progress.setFormat(f"Daily limit reached — {counts}")
+            self.lbl_ext_action.setText(f"Daily API limit reached. {saved} of {total} articles are saved; resume tomorrow.")
+        elif "SCHEDULED STOP TIME REACHED" in log_tail:
+            self.ext_progress.setFormat(f"Scheduled stop — {counts}")
+            self.lbl_ext_action.setText(f"Scheduled stop time reached. {saved} of {total} articles are saved.")
+        elif exit_code == 0:
+            self.ext_progress.setFormat(f"Finished — {counts}" if counts else "Finished")
+        else:
+            self.ext_progress.setFormat(f"Stopped (code {exit_code}) — {counts}")
+        self._set_saved_label()
+        self.lbl_ext_eta.setText("")
+        self._ext_pause_state = ""
         self.refresh_extract_page()
         self._refresh_top_ai_badge()
         if exit_code not in (0, 130):
