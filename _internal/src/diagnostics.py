@@ -194,12 +194,12 @@ def check_all_requirements(force_refresh: bool = False, provider: Optional[str] 
 
     # 1. Python runtime check
     py_ver = f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
-    py_ok = (sys.version_info.major, sys.version_info.minor) >= (3, 9)
+    py_ok = (sys.version_info.major, sys.version_info.minor) >= (3, 10)
     if not py_ok:
         all_ok = False
     in_venv = (sys.prefix != getattr(sys, "base_prefix", sys.prefix))
     results.append({
-        "name": "Python Runtime (>= 3.9)",
+        "name": "Python Runtime (>= 3.10)",
         "purpose": f"Core execution engine ({'Virtualenv active' if in_venv else 'System Python'})",
         "version": py_ver,
         "status": "READY" if py_ok else "OUTDATED",

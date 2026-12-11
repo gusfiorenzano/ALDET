@@ -7,8 +7,8 @@ prompt_builder.py (or authored/edited manually in Word) and generates a
 complete, standalone Python extraction script.
 
 The generated script:
-  - Supports 7 AI providers: Google Gemini, Anthropic Claude, OpenAI ChatGPT,
-    DeepSeek, xAI Grok, OpenRouter, and local/custom OpenAI-compatible endpoints
+  - Supports 6 AI providers: Google Gemini, Anthropic Claude, OpenAI ChatGPT,
+    DeepSeek, OpenRouter, and local/custom OpenAI-compatible endpoints
     (Ollama, LM Studio, vLLM, Mistral, etc.), with automatic PDF text fallback.
   - Enforces configurable RPM/TPM/RPD rate limiting, optional model fallback,
     graceful Ctrl+C pause/resume, scheduled start/stop windows, Pilot Mode,
@@ -102,9 +102,9 @@ def read_prompt_elements(prompt_path: Path) -> Tuple[List[Tuple[str, Any]], str]
                 if parsed_rows:
                     elements.append(("tbl", (parsed_rows[0], parsed_rows[1:])))
     elif ext == ".md":
-        elements = _read_markdown_elements(prompt_path.read_text(encoding="utf-8"))
+        elements = _read_markdown_elements(prompt_path.read_text(encoding="utf-8-sig"))
     else:
-        raw_text = prompt_path.read_text(encoding="utf-8")
+        raw_text = prompt_path.read_text(encoding="utf-8-sig")  # -sig: Notepad may add a BOM
         blocks = [b.strip() for b in re.split(r"\n\s*\n", raw_text) if b.strip()]
         for blk in blocks:
             lines = [ln.strip() for ln in blk.splitlines() if ln.strip()]
@@ -638,6 +638,8 @@ EXTRACT_FROM_FIGURES = __EXTRACT_FROM_FIGURES__
 EXTRACT_FROM_CHARTS = __EXTRACT_FROM_CHARTS__
 
 PAUSE_REQUESTED = False
+# Windows: helper programs (LibreOffice, antiword) start without a console window.
+_NO_WINDOW: Dict[str, Any] = {"creationflags": 0x08000000} if os.name == "nt" else {}
 
 class _ThreadState(threading.local):
     """Per-thread status: several articles can be extracted at the same time (--workers)."""
@@ -821,7 +823,7 @@ def _stop_new_work() -> bool:
     return PAUSE_REQUESTED and not _TS.finishing
 
 
-def _handle_pause_signal(signum, frame):
+def _handle_pause_signal(_signum=None, _frame=None):
     global PAUSE_REQUESTED
     if not PAUSE_REQUESTED:
         PAUSE_REQUESTED = True
@@ -836,6 +838,26 @@ def _handle_pause_signal(signum, frame):
         _log_err("STOPPED IMMEDIATELY", "Articles that were in progress were not saved; they will be extracted again when you resume.")
         sys.stdout.flush()
         os._exit(130)  # worker threads would keep sys.exit() waiting
+
+
+def _count_pause_requests(path: str) -> int:
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return len(f.read().split())
+    except OSError:
+        return 0
+
+
+def _watch_pause_file(path: str) -> None:
+    """ALDET's window asks for a pause by adding a line to this file (on Windows a signal
+    cannot reach a windowless process): each new line counts as one press of Pause."""
+    seen = _count_pause_requests(path)
+    while True:
+        time.sleep(0.5)
+        n = _count_pause_requests(path)
+        while seen < n:
+            seen += 1
+            _handle_pause_signal()
 
 
 def parse_schedule_time(time_str: str, reference: Optional[datetime.datetime] = None) -> datetime.datetime:
@@ -1799,7 +1821,7 @@ def _convert_with_libreoffice(file_path: Path, target_ext: str, workdir: Path) -
         subprocess.run(
             [soffice, f"-env:UserInstallation={profile}", "--headless", "--norestore",
              "--convert-to", target_ext.lstrip("."), "--outdir", str(workdir), str(src)],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=180, check=False,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=180, check=False, **_NO_WINDOW,
         )
     except Exception:
         return None
@@ -1847,7 +1869,11 @@ def _document_to_text_uncached(file_path: Path) -> str:
             exe = shutil.which(tool)
             if exe:
                 import subprocess
-                res = subprocess.run([exe, str(file_path)], capture_output=True, timeout=120)
+                try:
+                    res = subprocess.run([exe, str(file_path)], capture_output=True, timeout=120, check=False, **_NO_WINDOW)
+                except (OSError, subprocess.SubprocessError) as e:
+                    problems.append(f"{tool}: {e}")
+                    continue
                 if res.returncode == 0 and res.stdout.strip():
                     return res.stdout.decode("utf-8", errors="replace")
         raise ValueError("; ".join(problems) + ". Open it in Word/LibreOffice and save it as .docx")
@@ -2054,7 +2080,7 @@ def _render_vector_images(items: List[Tuple[int, bytes, str]]) -> Dict[int, byte
             subprocess.run(
                 [soffice, profile, "--headless", "--norestore", "--convert-to", target,
                  "--outdir", str(outdir)] + files,
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=300, check=False,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=300, check=False, **_NO_WINDOW,
             )
 
         try:
@@ -2126,7 +2152,7 @@ def _collect_docx_images(docx_path: Path) -> Tuple[List[Dict[str, Any]], List[st
         if not encoded:
             notes.append(f"Image {n} ({Path(path).name}) has an unsupported format")
             continue
-        digest = hashlib.sha1(encoded[0]).hexdigest()
+        digest = hashlib.sha256(encoded[0]).hexdigest()
         if digest in seen:
             continue
         seen.add(digest)
@@ -3580,6 +3606,8 @@ def complete_missing_records(pdata: Dict[str, Any], main_path: Path, call_ai: An
 def main():
     signal.signal(signal.SIGINT, _handle_pause_signal)
     signal.signal(signal.SIGTERM, _handle_pause_signal)
+    if os.environ.get("ALDET_PAUSE_FILE"):
+        threading.Thread(target=_watch_pause_file, args=(os.environ["ALDET_PAUSE_FILE"],), daemon=True).start()
 
     parser = argparse.ArgumentParser(description="Automated Academic Data Extractor (Multi-Provider AI + 6-Sheet Excel)")
     parser.add_argument("--provider", type=str, default=DEFAULT_PROVIDER, choices=SUPPORTED_PROVIDERS)
@@ -4002,6 +4030,12 @@ if __name__ == "__main__":
 '''
 
 
+def _docstring_safe(text: str) -> str:
+    """Text from a prompt (or its file name) placed inside the generated script's docstring:
+    one line, no quotes or backslashes, so it can never end the docstring or break the script."""
+    return re.sub(r"[\x00-\x1f\x7f]+", " ", str(text)).replace("\\", "/").replace('"', "'").strip()[:200]
+
+
 def render_extractor_script(
     meta: Dict[str, Any],
     excel_override: Optional[str] = None,
@@ -4021,8 +4055,8 @@ def render_extractor_script(
 
     code = EXTRACTOR_TEMPLATE
     for placeholder, val in {
-        "__RESEARCH_DOMAIN__": meta["research_domain"].replace('"""', "'''"),
-        "__PROMPT_FILENAME__": meta["prompt_filename"],
+        "__RESEARCH_DOMAIN__": _docstring_safe(meta["research_domain"]),
+        "__PROMPT_FILENAME__": _docstring_safe(meta["prompt_filename"]),
         "__DEFAULT_PROVIDER_REPR__": repr(provider),
         "__DEFAULT_MODEL_REPR__": repr(model),
         "__DEFAULT_FALLBACK_MODELS_REPR__": repr(fallback_models or []),
@@ -4052,6 +4086,41 @@ def render_extractor_script(
     return code
 
 
+def write_extractor_script(
+    prompt_path: Path,
+    out_path: Path,
+    excel_override: Optional[str] = None,
+    provider: str = "gemini",
+    model: str = "gemini-4-neon",
+    fallback_models: Optional[List[str]] = None,
+    base_url: str = "",
+    rpm: int = 6,
+    tpm: int = 180000,
+    daily_limit: int = 450,
+) -> Dict[str, Any]:
+    """Reads a prompt, writes its extraction script to out_path and returns the prompt metadata."""
+    op_elements, operational_text = read_prompt_elements(Path(prompt_path))
+    meta = parse_prompt_metadata(op_elements, operational_text, Path(prompt_path))
+    script_code = render_extractor_script(
+        meta,
+        excel_override=excel_override,
+        provider=provider,
+        model=model,
+        fallback_models=fallback_models,
+        base_url=base_url,
+        rpm=rpm,
+        tpm=tpm,
+        daily_limit=daily_limit,
+    )
+    ast.parse(script_code)
+    out_path = Path(out_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = out_path.with_name(out_path.name + ".tmp")
+    tmp_path.write_text(script_code, encoding="utf-8")
+    os.replace(tmp_path, out_path)
+    return meta
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Generate a standalone English data extraction script from an operational prompt.")
     parser.add_argument("--prompt", type=str, default="Prompts/prompt_data_extraction_guide.docx")
@@ -4072,10 +4141,10 @@ def main() -> None:
         sys.exit(1)
 
     fallback_models = [m.strip() for m in (args.fallback_models or "").split(",") if m.strip()]
-    op_elements, operational_text = read_prompt_elements(prompt_path)
-    meta = parse_prompt_metadata(op_elements, operational_text, prompt_path)
-    script_code = render_extractor_script(
-        meta,
+    out_path = Path(args.output)
+    meta = write_extractor_script(
+        prompt_path,
+        out_path,
         excel_override=args.excel_output,
         provider=args.provider,
         model=args.model,
@@ -4085,20 +4154,11 @@ def main() -> None:
         tpm=args.tpm,
         daily_limit=args.daily_limit,
     )
-    ast.parse(script_code)
-
-    out_path = Path(args.output)
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(script_code, encoding="utf-8")
-    try:
-        os.chmod(out_path, 0o755)
-    except OSError:
-        pass
 
     print()
     print(f"  ✓ Extraction script ready: {out_path}")
     print(f"    Prompt   : {prompt_path.name}  ({len(meta['columns'])} canonical columns)")
-    print(f"    Output   : {args.excel_output or meta['excel_filename']}  (5 sheets + CSV; Audit added in Audit & Results)")
+    print(f"    Output   : {args.excel_output or meta['excel_filename']}  (6 sheets + CSV)")
     print(f"    AI Engine: {args.provider.upper()} -> {args.model}  (RPM={args.rpm} · TPM={args.tpm:,} · RPD={args.daily_limit})")
     print(f"    Fallback : {', '.join(fallback_models) if fallback_models else 'Disabled'}")
 

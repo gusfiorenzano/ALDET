@@ -11,7 +11,14 @@ if [ ! -f .venv/.aldet_ready ]; then
         echo "[ALDET] Python 3.10 or newer is required (e.g. sudo apt install python3 python3-venv)." >&2
         exit 1
     fi
+    if ! "$PY" -c 'import ensurepip, venv' 2>/dev/null; then
+        echo "[ALDET] Python's venv module is missing. Install it first:" >&2
+        echo "        Debian/Ubuntu/Mint: sudo apt install python3-venv   Fedora: sudo dnf install python3" >&2
+        echo "        openSUSE: sudo zypper install python3   Arch: sudo pacman -S python" >&2
+        exit 1
+    fi
     echo "[ALDET] First-time setup: creating .venv and installing components..."
+    rm -rf .venv
     "$PY" -m venv .venv
     .venv/bin/python -m pip install --upgrade pip
     .venv/bin/python -m pip install -r _internal/requirements.txt

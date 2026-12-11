@@ -12,8 +12,7 @@ PyInstaller from _internal/bin/aldet.spec):
     choice is remembered per user (location_file()); the suggested folder is an
     "ALDET" folder next to the executable. ALDET_HOME overrides the choice.
 
-The executable also runs ALDET's helper scripts (the script generator and the
-generated extraction scripts): see python_command() and aldet_app.py.
+The executable also runs the generated extraction scripts: see python_command() and aldet_app.py.
 """
 
 import os
@@ -25,7 +24,6 @@ FROZEN = bool(getattr(sys, "frozen", False))
 
 # Flags understood by the packaged executable (handled in aldet_app.py)
 RUN_SCRIPT_FLAG = "--aldet-run-script"
-RUN_MODULE_FLAG = "--aldet-run-module"
 
 SRC_DIR = Path(__file__).resolve().parent
 
@@ -98,13 +96,6 @@ def python_command(script: Path, *args: str) -> List[str]:
     if FROZEN:
         return [sys.executable, RUN_SCRIPT_FLAG, str(script), *args]
     return [sys.executable, "-u", str(script), *args]
-
-
-def module_command(module: str, *args: str) -> List[str]:
-    """Command line that runs one of ALDET's own modules (e.g. generate_extractor) as a script."""
-    if FROZEN:
-        return [sys.executable, RUN_MODULE_FLAG, module, *args]
-    return [sys.executable, "-u", str(SRC_DIR / f"{module}.py"), *args]
 
 
 def close_boot_splash() -> None:

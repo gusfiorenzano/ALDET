@@ -13,14 +13,13 @@ import datetime
 import json
 import os
 import re
-import subprocess
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 import app_paths
 import projects
-from aldet_shared import AUDIT_COLUMNS, add_audit_sheet, redact_secrets
+from aldet_shared import AUDIT_COLUMNS, add_audit_sheet, read_docx_xml_safely, redact_secrets
 
 
 def _is_within_dir(target: Path, root: Path) -> bool:
@@ -53,10 +52,7 @@ GENERATED_SCRIPTS_DIR = GLOBAL_STATE_DIR
 PROJECT_LOGS_DIR = INTERNAL_DIR / "logs"
 SETTINGS_FILE = GLOBAL_SETTINGS_FILE
 
-SUPPORTED_ARTICLE_EXTENSIONS = {
-    ".pdf", ".docx", ".doc", ".xlsx", ".xls", ".csv", ".txt",
-    ".png", ".jpg", ".jpeg", ".tif", ".tiff",
-}
+SUPPORTED_ARTICLE_EXTENSIONS = projects.ARTICLE_EXTENSIONS
 
 
 def ensure_workspace_dirs() -> None:
@@ -101,15 +97,7 @@ def active_project_name() -> str:
 
 def _list_input_article_files(input_path: Path) -> List[Path]:
     """Lists supported article/supplement files, ignoring hidden files (e.g., .gitkeep) and temp locks."""
-    if not input_path.exists():
-        return []
-    return [
-        f for f in input_path.iterdir()
-        if f.is_file()
-        and not f.name.startswith(".")
-        and not f.name.startswith("~$")
-        and f.suffix.lower() in SUPPORTED_ARTICLE_EXTENSIONS
-    ]
+    return [f for f in projects._visible_files(input_path) if f.suffix.lower() in SUPPORTED_ARTICLE_EXTENSIONS]
 
 
 GLOBAL_STATE_DIR.mkdir(parents=True, exist_ok=True)
@@ -304,6 +292,24 @@ def get_saved_api_key(provider: str) -> str:
     return key
 
 
+def _write_private_file(target: Path, payload: str) -> None:
+    """Atomically writes a file readable only by its owner (0600 on Linux; per-user profile on Windows)."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_name(target.name + ".tmp")
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(payload)
+        os.replace(tmp, target)
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
+    try:
+        os.chmod(target, 0o600)
+    except OSError:
+        pass
+
+
 def save_api_key_to_env(provider: str, api_key: str) -> None:
     """Atomically saves a sanitized API key to .env with strict 0600 permissions."""
     clean_key = api_key.replace("\r", "").replace("\n", "").replace('"', "").strip()
@@ -320,22 +326,7 @@ def save_api_key_to_env(provider: str, api_key: str) -> None:
     if not replaced:
         lines.append(f'{env_key}="{clean_key}"')
 
-    payload = "\n".join(lines) + "\n"
-    tmp_env = ENV_FILE.with_name(".env.tmp")
-    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
-    fd = os.open(str(tmp_env), flags, 0o600)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            f.write(payload)
-    except Exception:
-        if tmp_env.exists():
-            tmp_env.unlink(missing_ok=True)
-        raise
-    os.replace(tmp_env, ENV_FILE)
-    try:
-        os.chmod(ENV_FILE, 0o600)
-    except OSError:
-        pass
+    _write_private_file(ENV_FILE, "\n".join(lines) + "\n")
     os.environ[env_key] = clean_key
 
 
@@ -369,34 +360,23 @@ def save_settings(settings: Dict[str, Any]) -> None:
     payload = json.dumps(settings, indent=2, ensure_ascii=False)
     targets = [SETTINGS_FILE] + ([GLOBAL_SETTINGS_FILE] if GLOBAL_SETTINGS_FILE != SETTINGS_FILE else [])
     for target in targets:
-        target.parent.mkdir(parents=True, exist_ok=True)
-        tmp_s = target.with_suffix(".json.tmp")
-        fd = os.open(str(tmp_s), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as f:
-                f.write(payload)
-        except Exception:
-            tmp_s.unlink(missing_ok=True)
-            raise
-        os.replace(tmp_s, target)
-        try:
-            os.chmod(target, 0o600)
-        except OSError:
-            pass
+        _write_private_file(target, payload)
 
 
 # ==============================================================================
 # STATE, CONNECTION TEST, PROMPT DISCOVERY & SCHEDULING
 # ==============================================================================
 
+def _prompt_state_stem(prompt_path: Path) -> str:
+    return "".join(c if c.isalnum() or c in ("-", "_") else "_" for c in prompt_path.stem)
+
+
 def get_prompt_state_file(prompt_path: Path) -> Path:
-    safe_stem = "".join(c if c.isalnum() or c in ("-", "_") else "_" for c in prompt_path.stem)
-    return STATE_DIR / f"state_{safe_stem}.json"
+    return STATE_DIR / f"state_{_prompt_state_stem(prompt_path)}.json"
 
 
 def get_prompt_failed_file(prompt_path: Path) -> Path:
-    safe_stem = "".join(c if c.isalnum() or c in ("-", "_") else "_" for c in prompt_path.stem)
-    return STATE_DIR / f"failed_{safe_stem}.json"
+    return STATE_DIR / f"failed_{_prompt_state_stem(prompt_path)}.json"
 
 
 def get_expected_output_filenames(prompt_path: Path) -> Tuple[str, str]:
@@ -419,9 +399,7 @@ def get_expected_output_filenames(prompt_path: Path) -> Tuple[str, str]:
                 pass
     if not xlsx_name and prompt_path.suffix.lower() == ".docx" and prompt_path.exists():
         try:
-            import zipfile
-            with zipfile.ZipFile(prompt_path, "r") as zf:
-                xml_txt = zf.read("word/document.xml").decode("utf-8", errors="ignore")
+            xml_txt = read_docx_xml_safely(prompt_path).decode("utf-8", errors="ignore")
             m = re.search(r"([A-Za-z0-9_\-]+\.xlsx)", xml_txt)
             if m:
                 xlsx_name = m.group(1)
@@ -491,9 +469,7 @@ def record_auxiliary_api_usage(tokens_est: int = 4) -> None:
             pass
     data["requests_today"] = int(data.get("requests_today", 0)) + 1
     data["tokens_today"] = int(data.get("tokens_today", 0)) + max(0, int(tokens_est))
-    tmp = DEFAULT_STATE_FILE.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
-    os.replace(tmp, DEFAULT_STATE_FILE)
+    projects._write_json(DEFAULT_STATE_FILE, data)
 
 
 def get_today_api_usage_summary(settings: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
@@ -505,7 +481,7 @@ def get_today_api_usage_summary(settings: Optional[Dict[str, Any]] = None) -> Di
     req_today = 0
     tok_today = 0
     state_files: List[Path] = [DEFAULT_STATE_FILE] if DEFAULT_STATE_FILE.exists() else []
-    for st_dir in [GLOBAL_STATE_DIR] + projects.all_state_dirs():
+    for st_dir in [GLOBAL_STATE_DIR, *projects.all_state_dirs()]:
         if st_dir.exists():
             state_files.extend(st_dir.glob("state_*.json"))
     if state_files:
@@ -794,21 +770,20 @@ def run_standalone_excel_audit(excel_path: Path, percent: int = 20, seed: int = 
 # ==============================================================================
 
 def generate_script_from_prompt(prompt_path: Path, script_path: Path, settings: Dict[str, Any]) -> bool:
-    fb_csv = ",".join(settings.get("fallback_models", []))
-    cmd = app_paths.module_command(
-        "generate_extractor",
-        "--prompt", str(prompt_path),
-        "--output", str(script_path),
-        "--provider", str(settings["provider"]),
-        "--model", str(settings["model"]),
-        "--fallback-models", fb_csv,
-        "--rpm", str(settings["rpm"]),
-        "--tpm", str(settings["tpm"]),
-        "--daily-limit", str(settings["rpd"]),
-    )
-    if settings.get("base_url"):
-        cmd.extend(["--base-url", str(settings["base_url"])])
+    """Builds the project's extraction script from a prompt, in this process (a new process
+    would unpack the whole single-file executable again). Errors propagate to the caller."""
+    import generate_extractor
+
     print(f"\n[Generator] Building extraction script from '{prompt_path.name}' ({settings['provider']} / {settings['model']})...")
-    return subprocess.run(cmd).returncode == 0
-
-
+    generate_extractor.write_extractor_script(
+        prompt_path,
+        script_path,
+        provider=str(settings["provider"]),
+        model=str(settings["model"]),
+        fallback_models=list(settings.get("fallback_models", []) or []),
+        base_url=str(settings.get("base_url") or ""),
+        rpm=int(settings["rpm"]),
+        tpm=int(settings["tpm"]),
+        daily_limit=int(settings["rpd"]),
+    )
+    return True

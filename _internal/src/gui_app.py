@@ -17,8 +17,8 @@ import io
 import json
 import os
 import re
+import codecs
 import shutil
-import signal
 import sys
 import tempfile
 import time
@@ -101,6 +101,7 @@ ICON_SVG = ASSETS_DIR / "aldet_icon.svg"
 
 MAX_PROMPT_EDIT_BYTES = 5 * 1024 * 1024
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+_LINE_BREAK_RE = re.compile(r"\r\n|\r|\n")
 _PROG_RE = re.compile(r"(\d+(?:\.\d+)?)%\s*\((\d+)/(\d+)\)")
 _ETA_RE = re.compile(r"ETA:\s*(.+?)\s*$")
 _SAVED_RE = re.compile(r"(?:Saved|Recovered) '(.+?)' — (\d+) record\(s\).*?· (\d+)/(\d+) articles saved")
@@ -681,6 +682,9 @@ class MainWindow(QMainWindow):
         self._ext_output_name: str = ""
         self._ext_state_file: Optional[Path] = None
         self._ext_failed_file: Optional[Path] = None
+        self._ext_pause_file: Optional[Path] = None  # the running script watches it (see _send_pause_signal)
+        self._ext_out_decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        self._ext_out_partial: str = ""
 
         self.editor_analyze_timer = QTimer(self)
         self.editor_analyze_timer.setSingleShot(True)
@@ -1104,13 +1108,7 @@ class MainWindow(QMainWindow):
                 event.ignore()
                 return
             if clicked == btn_save_close:
-                pid = self.proc.processId()
-                if pid > 0 and os.name != "nt":
-                    try:
-                        os.kill(pid, signal.SIGINT)
-                    except OSError:
-                        self.proc.terminate()
-                else:
+                if not self._send_pause_signal():
                     self.proc.terminate()
                 self.proc.waitForFinished(4000)
                 if self.proc.state() != QProcess.NotRunning:
@@ -4165,14 +4163,15 @@ class MainWindow(QMainWindow):
         self.cmb_ext_prompt.blockSignals(False)
         self._update_extract_output_preview()
 
-    def _write_full_extract_log_line(self, clean_line: str) -> None:
-        if not self._ext_log_file_path:
+    def _write_full_extract_log_lines(self, lines: List[str]) -> None:
+        """Appends lines (ANSI codes and secrets removed) to the run's log file in one write."""
+        if not self._ext_log_file_path or not lines:
             return
+        text = "".join(launcher.redact_secrets(_ANSI_RE.sub("", ln).rstrip("\r\n")) + "\n" for ln in lines)
         try:
-            safe_line = launcher.redact_secrets(clean_line)
             fd = os.open(str(self._ext_log_file_path), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
             with os.fdopen(fd, "a", encoding="utf-8") as lf:
-                lf.write(safe_line + "\n")
+                lf.write(text)
         except OSError:
             pass
 
@@ -4229,9 +4228,10 @@ class MainWindow(QMainWindow):
         elif "extraction paused safely" in low:
             self.lbl_ext_action.setText("Extraction paused safely at the latest article checkpoint.")
 
-    def _append_log_line(self, raw_line: str) -> None:
+    def _append_log_line(self, raw_line: str, to_file: bool = True) -> None:
         clean = _ANSI_RE.sub("", raw_line).rstrip("\r\n")
-        self._write_full_extract_log_line(clean)
+        if to_file:
+            self._write_full_extract_log_lines([clean])
         if not clean.strip():
             self.ext_log.appendPlainText("")
             return
@@ -4400,6 +4400,12 @@ class MainWindow(QMainWindow):
             # The generated script imports aldet_shared from ALDET's source folder.
             env.insert("PYTHONPATH", os.pathsep.join(p for p in (str(app_paths.SRC_DIR), os.environ.get("PYTHONPATH", "")) if p))
             env.insert("ALDET_ERROR_LOG", str(diagnostics.ERROR_LOG_FILE))
+            # Pause requests go through a file: signals cannot reach a windowless process on Windows.
+            self._ext_pause_file = launcher.STATE_DIR / "pause_request.txt"
+            self._ext_pause_file.write_text("", encoding="utf-8")
+            env.insert("ALDET_PAUSE_FILE", str(self._ext_pause_file))
+            self._ext_out_decoder.reset()
+            self._ext_out_partial = ""
             self.proc.setProcessEnvironment(env)
             self.proc.setProcessChannelMode(QProcess.MergedChannels)
             self.proc.readyReadStandardOutput.connect(self._on_proc_output)
@@ -4417,10 +4423,18 @@ class MainWindow(QMainWindow):
     def _on_proc_output(self) -> None:
         if not self.proc:
             return
-        data = bytes(self.proc.readAllStandardOutput()).decode("utf-8", errors="replace")
+        # Chunks may end inside a line or a multi-byte character: keep the rest for the next chunk.
+        data = self._ext_out_partial + self._ext_out_decoder.decode(bytes(self.proc.readAllStandardOutput()))
+        held = "\r" if data.endswith("\r") else ""  # may be the first half of "\r\n"
+        lines = _LINE_BREAK_RE.split(data[: len(data) - len(held)])
+        self._ext_out_partial = lines.pop() + held
+        self._append_log_lines(lines)
+
+    def _append_log_lines(self, lines: List[str]) -> None:
         should_refresh_usage = False
-        for line in data.splitlines():
-            self._append_log_line(line)
+        self._write_full_extract_log_lines(lines)
+        for line in lines:
+            self._append_log_line(line, to_file=False)
             if "AI response received" in line or "Saved '" in line or "Daily Quota" in line:
                 should_refresh_usage = True
         if should_refresh_usage:
@@ -4434,14 +4448,15 @@ class MainWindow(QMainWindow):
         self.btn_pause_ext.style().polish(self.btn_pause_ext)
 
     def _send_pause_signal(self) -> bool:
-        pid = self.proc.processId() if self.proc else 0
-        if pid > 0 and os.name != "nt":
-            try:
-                os.kill(pid, signal.SIGINT)
-                return True
-            except OSError:
-                pass
-        return False
+        """One more line in the pause file = one press of Pause for the running script (all systems)."""
+        if not self._ext_pause_file:
+            return False
+        try:
+            with open(self._ext_pause_file, "a", encoding="utf-8") as f:
+                f.write("pause\n")
+            return True
+        except OSError:
+            return False
 
     def action_pause_extraction(self) -> None:
         if not self.proc or self.proc.state() == QProcess.NotRunning:
@@ -4513,6 +4528,11 @@ class MainWindow(QMainWindow):
             self.cmb_ext_scope.setCurrentIndex(prev_scope)
 
     def _on_proc_finished(self, exit_code: int, _status: Any) -> None:
+        tail = self._ext_out_partial + self._ext_out_decoder.decode(b"", final=True)
+        self._ext_out_partial = ""
+        if tail.strip():
+            self._append_log_lines([tail])
+        self._ext_pause_file = None
         self.btn_start_ext.setVisible(True)
         self.btn_pause_ext.setVisible(False)
         self._reset_pause_button()
@@ -5119,11 +5139,15 @@ def _single_instance_name() -> str:
     except Exception:
         user = "user"
     user = re.sub(r"[^A-Za-z0-9_.-]", "_", user)[:32]
-    digest = hashlib.sha1(str(app_paths.BASE_DIR).encode("utf-8")).hexdigest()[:10]
+    digest = hashlib.sha256(str(app_paths.BASE_DIR).encode("utf-8")).hexdigest()[:10]
     name = "aldet-%s-%s" % (user, digest)
     if sys.platform == "win32":
         return name
-    return os.path.join(tempfile.gettempdir(), name + ".sock")
+    # Prefer the per-user runtime folder (0700) over the shared /tmp, where another user could
+    # create the socket first.
+    runtime_dir = os.environ.get("XDG_RUNTIME_DIR", "")
+    base = runtime_dir if runtime_dir and os.path.isdir(runtime_dir) else tempfile.gettempdir()
+    return os.path.join(base, name + ".sock")
 
 
 def _claim_single_instance(app: QApplication) -> Optional[QLocalServer]:

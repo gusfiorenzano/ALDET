@@ -3,11 +3,10 @@ Entry point of the packaged ALDET executable (see _internal/bin/aldet.spec).
 
     ALDET                                       opens the graphical interface
     ALDET --aldet-run-script <file.py> [args]   runs a generated extraction script
-    ALDET --aldet-run-module <module> [args]    runs one of ALDET's modules as a script
     ALDET --aldet-self-test                     imports every bundled component; exit code 0 = OK
 
 The packaged executable has no separate Python interpreter, so the interface starts
-its helper scripts by running the executable again with one of these flags.
+the extraction scripts by running the executable again with one of these flags.
 """
 
 import os
@@ -136,7 +135,7 @@ def main() -> None:
     # Helper scripts re-run this executable: none of them should show the loading screen.
     os.environ["PYINSTALLER_SUPPRESS_SPLASH_SCREEN"] = "1"
     args = sys.argv[1:]
-    if args and args[0] in (app_paths.RUN_SCRIPT_FLAG, app_paths.RUN_MODULE_FLAG, SELF_TEST_FLAG):
+    if args and args[0] in (app_paths.RUN_SCRIPT_FLAG, SELF_TEST_FLAG):
         app_paths.close_boot_splash()
         _attach_std_streams()
         os.environ.setdefault("PYTHONUNBUFFERED", "1")
@@ -147,13 +146,10 @@ def main() -> None:
             sys.exit(2)
         target = args[1]
         sys.argv = [target] + args[2:]
-        if args[0] == app_paths.RUN_SCRIPT_FLAG:
-            script_dir = os.path.dirname(os.path.abspath(target))
-            if script_dir not in sys.path:
-                sys.path.insert(0, script_dir)
-            runpy.run_path(target, run_name="__main__")
-        else:
-            runpy.run_module(target, run_name="__main__", alter_sys=True)
+        script_dir = os.path.dirname(os.path.abspath(target))
+        if script_dir not in sys.path:
+            sys.path.insert(0, script_dir)
+        runpy.run_path(target, run_name="__main__")
         return
 
     if not app_paths.DATA_DIR_CHOSEN:
