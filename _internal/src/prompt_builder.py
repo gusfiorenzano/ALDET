@@ -97,6 +97,7 @@ def get_default_config() -> Dict[str, Any]:
         "conflict_resolution": "flag_never_guess",
         "vocabulary_normalization": "controlled_synonyms",
         "few_shot_example": "",
+        "domain_rules": [],
         "custom_pitfalls": [
             "Never confuse cited third-party results from the Introduction or Discussion with the article's own original findings.",
             "Never merge distinct groups, conditions, or series into a single row or a min-max range.",
@@ -255,6 +256,7 @@ DISCIPLINE_KEYS = (
     "intended_analysis", "data_focus", "unit_of_observation", "record_id_prefix", "new_row_triggers",
     "not_new_row", "borderline_cases", "special_cases", "confusable_measurements", "excluded_columns",
     "derived_outcomes", "forbidden_assumptions", "custom_columns", "custom_pitfalls", "few_shot_example",
+    "domain_rules",
 )
 TOPIC_KEYS = ("research_field", "research_domain", "research_goal", "inclusion_criteria", "exclusion_criteria", "excel_filename")
 
@@ -928,7 +930,7 @@ def column_key(header: str) -> str:
     text = str(header or "").strip()
     m = re.match(r"^(.*?)\s*\(([^()]*)\)\s*$", text)
     base, unit = (m.group(1), m.group(2)) if m else (text, "")
-    if unit.strip().lower() in ("declared unit", "unit as reported", "as reported"):
+    if not _is_unit(unit):
         unit = ""
     for a, b in _UNIT_TOKENS:
         unit = unit.replace(a, b)
@@ -953,14 +955,22 @@ def _allowed_from_rule(rule: str) -> List[str]:
     return [v for v in vals if v and v.lower() not in ("nan", "null", "none of the above", "etc")]
 
 
+def _is_unit(paren: str) -> bool:
+    """'(°C)', '(g/mol)', '(%)', '(0-1)' are units; '(declared basis)', '(as reported)' are not."""
+    low = paren.strip().lower()
+    return bool(low) and not any(w in low for w in ("declared", "reported", "basis", "optional", "if any"))
+
+
 def _infer_type(name: str, rule: str, allowed: List[str]) -> str:
     if allowed:
         return "integer" if all(re.fullmatch(r"-?\d+", a) for a in allowed) else "text"
     m = re.search(r"\(([^()]*)\)\s*$", name)
-    if m and m.group(1).strip().lower() not in ("declared unit", "unit as reported", "as reported"):
+    if m and _is_unit(m.group(1)):
         return "number"
     low = re.sub(r"\([^()]*\)\s*$", "", name).strip().lower()
     words = [w for w in re.split(r"[^a-z]+", low) if w]
+    if "ph" in words or low.endswith("_ph"):
+        return "number"
     if words and words[-1] in ("n", "count", "value", "estimate", "lower", "upper", "mean", "median", "score"):
         return "number"
     if low in ("year", "p_value") or low.startswith(("n_", "ci_")):
@@ -989,10 +999,11 @@ def get_schema_columns(cfg: Dict[str, Any]) -> List[Dict[str, str]]:
     for item in raw:
         if isinstance(item, dict):
             seq = [item.get("name", ""), item.get("rule", ""), item.get("group", ""),
-                   item.get("type", ""), item.get("allowed", ""), item.get("required_if", "")]
+                   item.get("type", ""), item.get("allowed", ""), item.get("required_if", ""), item.get("key", "")]
         else:
-            seq = (list(item) + [""] * 6)[:6]
-        names, rule, group, ctype, allowed_txt, req = (_clean_cell(x) for x in seq)
+            seq = (list(item) + [""] * 7)[:7]
+        names, rule, group, ctype, allowed_txt, req, own_key = (_clean_cell(x) for x in seq)
+        own_key = re.sub(r"[^0-9A-Za-z_]+", "_", own_key).strip("_")
         allowed = [a.strip() for a in re.split(r"\s*;\s*", allowed_txt) if a.strip()] if allowed_txt else []
         split_names = _split_columns(names)
         first_key = ""
@@ -1005,7 +1016,7 @@ def get_schema_columns(cfg: Dict[str, Any]) -> List[Dict[str, str]]:
             t = _normalize_type(ctype)
             if t not in SCHEMA_TYPES:
                 t = _infer_type(name, rule, col_allowed)
-            key = column_key(name)
+            key = own_key if own_key and len(split_names) == 1 else column_key(name)
             col_rule = rule or "Extract strictly as reported."
             if first_key and rule:
                 col_rule = f"Same rule as {first_key}."  # one copy of a shared rule keeps the prompt short
@@ -1080,6 +1091,53 @@ def all_schema_rows(cfg: Dict[str, Any]) -> List[Dict[str, str]]:
     for r in front + back:
         r["group"] = "Identification" if r in front else "Quality and provenance"
     return front + user + back
+
+
+def mandatory_headers(cfg: Optional[Dict[str, Any]] = None) -> List[str]:
+    """Headers ALDET adds to every prompt by itself (IDs, bibliography, provenance)."""
+    front, back = _mandatory_schema_rows(cfg or get_default_config())
+    return [r["header"] for r in front + back]
+
+
+def parse_markdown_columns(text: str) -> List[Dict[str, str]]:
+    """Column rows of every | Key | Excel_header | Type | Allowed | Rule | table of a Markdown prompt.
+    The group is the nearest '###' heading above the table (the default group otherwise)."""
+    text = re.sub(r"<!--.*?-->", "", text or "", flags=re.DOTALL)
+    rows: List[Dict[str, str]] = []
+    group = DEFAULT_GROUP
+    headers: List[str] = []
+    for ln in text.splitlines():
+        st = ln.strip()
+        if st.startswith("### "):
+            group = st[4:].strip() or DEFAULT_GROUP
+            headers = []
+            continue
+        if st.startswith("#"):
+            group = DEFAULT_GROUP
+            headers = []
+            continue
+        if not st.startswith("|"):
+            headers = []
+            continue
+        cells = [c.strip() for c in st.strip("|").split("|")]
+        if re.fullmatch(r"[\s:|-]+", st):
+            continue
+        if not headers:
+            headers = [c.lower() for c in cells]
+            continue
+        if "key" not in headers or "excel_header" not in headers:
+            continue
+        cell = lambda name: cells[headers.index(name)] if name in headers and headers.index(name) < len(cells) else ""
+        header = cell("excel_header") or cell("key")
+        if not header:
+            continue
+        t = _normalize_type(cell("type"))
+        rows.append({
+            "header": header, "key": cell("key") or column_key(header),
+            "type": t if t in SCHEMA_TYPES else "text", "allowed": cell("allowed"),
+            "rule": cell("rule"), "group": group, "required_if": cell("required_if"),
+        })
+    return rows
 
 
 def _md_cell(text: Any) -> str:
@@ -1234,6 +1292,13 @@ def build_markdown_prompt(cfg: Dict[str, Any], cfg_name: str = "") -> str:
         add("")
         for p in pitfalls:
             add(f"- {p}")
+        add("")
+    domain_rules = _clean_lines(cfg.get("domain_rules", []))
+    if domain_rules:
+        add("## Domain rules")
+        add("")
+        for d in domain_rules:
+            add(f"- {d}")
         add("")
     derived = _get_derived_outcomes(cfg)
     if derived:

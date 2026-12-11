@@ -554,11 +554,12 @@ class ColumnTableDelegate(QStyledItemDelegate):
     PLACEHOLDERS = {
         1: "Group, e.g. Outcomes",
         2: "Column name, e.g. Temperature (°C)",
-        4: "e.g. Covalent; Physical_coating; None",
-        5: "What goes in and what does NOT",
-        6: "e.g. Modification_type != None",
+        3: "Empty = automatic from the column name",
+        5: "e.g. Covalent; Physical_coating; None",
+        6: "What goes in and what does NOT",
+        7: "e.g. Modification_type != None",
     }
-    TYPE_COLUMN = 3
+    TYPE_COLUMN = 4
 
     def createEditor(self, parent, option, index):  # noqa: N802 - Qt override
         if index.column() == self.TYPE_COLUMN:
@@ -585,6 +586,8 @@ class ColumnTableDelegate(QStyledItemDelegate):
             editor.setCurrentIndex(max(0, i))
             return
         super().setEditorData(editor, index)
+        if isinstance(editor, QLineEdit) and index.column() == 3 and str(index.data(Qt.UserRole) or "") == "auto":
+            editor.setText("")  # an automatic key is shown grey; typing replaces it, leaving it empty keeps it automatic
 
     def setModelData(self, editor, model, index):  # noqa: N802 - Qt override
         if isinstance(editor, QComboBox) and index.column() == self.TYPE_COLUMN:
@@ -2562,10 +2565,11 @@ class MainWindow(QMainWindow):
     # PAGE 3: STEP 03 · PROMPT DESIGNER (ZERO HORIZONTAL OVERFLOW)
     # ==========================================================================
 
-    WIZ_STEPS = [
-        "1 Topic", "2 Goal", "3 Include", "4 Exclude", "5 Rows", "6 Special cases", "7 Columns",
-        "8 Keep apart", "9 Derived", "10 Rigor", "11 Units", "12 Sources", "13 Pitfalls", "14 File names",
-    ]
+    WIZ_STEPS = ["1 Topic and goal", "2 Columns", "3 Records", "4 Screening", "5 Rules", "6 Options and save"]
+    WIZ_COLUMNS_STEP = 1
+    # Columns of the schema table (column 0 is the row checkbox).
+    COL_HEADERS = ["", "Group", "Column (unit)", "Key", "Type", "Allowed values ('; ')", "Extraction rule", "Required if"]
+    COL_GROUP, COL_NAME, COL_KEY, COL_TYPE, COL_ALLOWED, COL_RULE, COL_REQ = range(1, 8)
 
     def _build_wizard_page(self) -> QWidget:
         # No scroll area: the page is laid out to fit the window; text boxes grow and shrink with it.
@@ -2575,8 +2579,8 @@ class MainWindow(QMainWindow):
         lay.setSpacing(8)
         _page_header(
             lay, PAGE_DESIGNER,
-            f"Answer {len(self.WIZ_STEPS)} short questions about your research; ALDET turns them into a precise, "
-            "AI-optimized extraction prompt. Unanswered questions keep sensible defaults.",
+            f"{len(self.WIZ_STEPS)} short steps. The Columns table is the heart of the prompt: it is the closed schema the "
+            "AI must fill, checked by ALDET after every answer. Empty answers keep sensible defaults.",
         )
 
         bar = QHBoxLayout()
@@ -2615,11 +2619,11 @@ class MainWindow(QMainWindow):
         bar.addWidget(self.btn_wiz_save)
         lay.addLayout(bar)
 
-        # Question tabs (2 rows of 7). They also show where you are, so no separate progress bar.
+        # Step tabs (one row). They also show where you are, so no separate progress bar.
         pills_grid = QGridLayout()
         pills_grid.setSpacing(4)
         self.step_pills: List[QPushButton] = []
-        per_row = (len(self.WIZ_STEPS) + 1) // 2
+        per_row = len(self.WIZ_STEPS)
         for idx, slbl in enumerate(self.WIZ_STEPS):
             b = QPushButton(slbl)
             b.setObjectName("StepPill")
@@ -2636,8 +2640,7 @@ class MainWindow(QMainWindow):
         self._populate_wizard_cards()
         for box in (
             self.inp_goal, self.inp_inc, self.inp_exc, self.inp_borderline, self.inp_newrow, self.inp_notnewrow,
-            self.inp_special, self.inp_confusable, self.inp_assumptions, self.inp_pitfalls, self.inp_fewshot,
-            self.tbl_cols, self.tbl_derived,
+            self.inp_special, self.tbl_cols,
         ):
             box.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Ignored)
             box.setMinimumHeight(56)
@@ -2645,17 +2648,17 @@ class MainWindow(QMainWindow):
         # Question navigation: large, high-contrast buttons on both sides, with the position in between.
         nav_h = QHBoxLayout()
         nav_h.setSpacing(12)
-        self.btn_wiz_prev = QPushButton("←  Previous Question")
+        self.btn_wiz_prev = QPushButton("←  Previous Step")
         self.btn_wiz_prev.setObjectName("WizNavBtn")
         self.btn_wiz_prev.setStyleSheet("font-size: 15px;")
         self.btn_wiz_prev.setMinimumSize(220, 42)
-        self.btn_wiz_prev.setToolTip("Previous question (Ctrl+PgUp)")
+        self.btn_wiz_prev.setToolTip("Previous step (Ctrl+PgUp)")
         self.btn_wiz_prev.clicked.connect(lambda: self._goto_wizard_step(max(0, self.wizard_step - 1)))
-        self.btn_wiz_next = QPushButton("Next Question  →")
+        self.btn_wiz_next = QPushButton("Next Step  →")
         self.btn_wiz_next.setObjectName("PrimaryBtn")
         self.btn_wiz_next.setStyleSheet("font-size: 15px;")
         self.btn_wiz_next.setMinimumSize(220, 42)
-        self.btn_wiz_next.setToolTip("Next question (Ctrl+PgDown)")
+        self.btn_wiz_next.setToolTip("Next step (Ctrl+PgDown)")
         self.btn_wiz_next.clicked.connect(self._on_wizard_next)
         self.lbl_wiz_pos = QLabel("")
         self.lbl_wiz_pos.setObjectName("Muted")
@@ -2710,174 +2713,59 @@ class MainWindow(QMainWindow):
         return box
 
     def _populate_wizard_cards(self) -> None:
-        # 1 · Topic --------------------------------------------------------------------------
+        # 1 · Topic and goal -----------------------------------------------------------------
         w, l = self._make_step_card(
-            1, "Research field and exact topic",
-            "Name your academic field and the precise subject of the articles you will extract.",
-            [
-                "Clinical Psychology — CBT interventions for adolescent anxiety",
-                "Ecology — effects of urbanization on pollinator diversity",
-                "Economics — minimum wage increases and employment",
-                "Materials Science — biodegradable polymer films for food packaging",
-            ],
-            why="The field sets the AI's expert vocabulary; the topic is how it recognizes relevant data.",
+            1, "Topic and goal",
+            "Your field, the exact topic of the articles, and what the finished table must answer.",
+            [],
+            why="The field sets the AI's vocabulary; the topic is how it recognizes relevant data; the intended "
+                "analysis tells it what to preserve (n and dispersion for meta-analysis, pure numbers for modeling...).",
         )
         self.inp_field = QLineEdit()
-        self.inp_field.setPlaceholderText("e.g. Public Health")
+        self.inp_field.setPlaceholderText("e.g. Materials Science")
         self.inp_domain = QLineEdit()
-        self.inp_domain.setPlaceholderText("e.g. School-based physical activity programs for children")
-        f = QFormLayout()
-        f.setSpacing(10)
-        f.addRow("Academic field:", self.inp_field)
-        f.addRow("Specific topic:", self.inp_domain)
-        l.addLayout(f)
-        l.addStretch(1)
-        self.wiz_stack.addWidget(_wrap_vertical_scroll(w))
-
-        # 2 · Goal ---------------------------------------------------------------------------
-        w, l = self._make_step_card(
-            2, "Research goal and how the data will be used",
-            "Which question must the finished table answer, and what analysis will you run on it?",
-            [
-                "Compare treatment effectiveness, dosage, and dropout rates across randomized trials.",
-                "Relate processing conditions to the mechanical properties of the produced material.",
-                "Map which theories and methods are used to study a policy across countries.",
-            ],
-            why="The intended analysis changes what the AI must preserve: effect sizes and n for meta-analysis, "
-                "one clean numeric variable per column for modeling, verbatim quotes for qualitative synthesis.",
-        )
+        self.inp_domain.setPlaceholderText("e.g. Pickering emulsions stabilized by lignin particles")
         self.inp_goal = self._lines_box("One or two sentences: what you want to learn or compare.")
         self.cmb_analysis = FitComboBox()
         for key, (label, _) in prompt_builder.INTENDED_ANALYSIS.items():
             self.cmb_analysis.addItem(label, key)
-        l.addWidget(QLabel("Research goal:"))
-        l.addWidget(self.inp_goal, 1)
         f = QFormLayout()
+        f.setSpacing(10)
+        f.addRow("Academic field:", self.inp_field)
+        f.addRow("Specific topic:", self.inp_domain)
         f.addRow("The data will be used for:", self.cmb_analysis)
         l.addLayout(f)
+        l.addWidget(QLabel("Research goal:"))
+        l.addWidget(self.inp_goal, 1)
         self.wiz_stack.addWidget(_wrap_vertical_scroll(w))
 
-        # 3 · Inclusion ----------------------------------------------------------------------
+        # 2 · Columns (the heart of the prompt) ---------------------------------------------
         w, l = self._make_step_card(
-            3, "Which articles to INCLUDE",
-            "Objective eligibility rules: study type, population or material, design, and the minimum data an article must report.",
-            [
-                "Original clinical studies reporting quantitative patient outcomes, published after 2015.",
-                "Field studies measuring species richness in urban and rural sites.",
-                "Laboratory studies reporting at least one measured property of the produced material.",
-            ],
-            why="Clear criteria let the AI classify every file in the Screening sheet instead of extracting off-topic papers.",
-        )
-        self.inp_inc = self._lines_box("Default if empty: primary studies reporting original findings on the topic.")
-        l.addWidget(QLabel("Inclusion criteria:"))
-        l.addWidget(self.inp_inc, 1)
-        self.wiz_stack.addWidget(_wrap_vertical_scroll(w))
-
-        # 4 · Exclusion + borderline --------------------------------------------------------
-        w, l = self._make_step_card(
-            4, "Which articles to SKIP, and borderline cases",
-            "Excluded studies are logged in Screening with zero Database rows. Then list the near-misses that look "
-            "relevant but are not (or are), with the decision you want — one per line.",
-            [
-                "Conference abstracts that repeat a full paper in the batch -> Duplicate.",
-                "Modeling studies that only reuse data from another included study -> Out of scope.",
-                "Mixed populations where the target group is reported separately -> Included (target group only).",
-            ],
-            why="Models are least consistent on borderline papers; an explicit decision for each makes screening reproducible.",
-        )
-        self.inp_exc = self._lines_box("Default if empty: reviews without original data, editorials, and off-topic studies.")
-        self.inp_borderline = self._lines_box("Near-miss case -> decision   (one per line, optional)")
-        l.addWidget(QLabel("Exclusion criteria:"))
-        l.addWidget(self.inp_exc, 1)
-        l.addWidget(QLabel("Borderline cases and their decision (optional, one per line):"))
-        l.addWidget(self.inp_borderline, 1)
-        self.wiz_stack.addWidget(_wrap_vertical_scroll(w))
-
-        # 5 · Rows ---------------------------------------------------------------------------
-        w, l = self._make_step_card(
-            5, "What is ONE row of your table?",
-            "Define the unit of one row, what makes a new row, and what must NOT become a new row.",
-            [
-                "One row = one treatment arm (prefix ARM) / one sampling site (SITE) / one tested sample (EXP)",
-                "New row when: the intervention, dose, population subgroup, site, or experimental condition changes",
-                "Not a new row: the same unit measured at several time points (time-qualified columns), replicates",
-            ],
-            why="This is the most common source of extraction errors: collapsed series or replicates split into rows.",
-        )
-        self.inp_unit = QLineEdit()
-        self.inp_prefix = QLineEdit()
-        self.inp_prefix.setMaximumWidth(160)
-        self.cmb_arm_split = FitComboBox()
-        self.cmb_arm_split.addItem("One row for EVERY group, dose & condition (Recommended)", "disaggregate_all")
-        self.cmb_arm_split.addItem("Only primary groups + controls", "primary_and_control")
-        self.cmb_arm_split.addItem("One summary row per article", "study_level_summary")
-        self.inp_newrow = self._lines_box("Create a new row only when ... changes")
-        self.inp_notnewrow = self._lines_box("Do NOT create a new row for ...")
-        f = QFormLayout()
-        f.setSpacing(8)
-        f.addRow("Each row is one:", self.inp_unit)
-        f.addRow("Row ID prefix (2–5 letters):", self.inp_prefix)
-        f.addRow("Studies with several groups:", self.cmb_arm_split)
-        l.addLayout(f)
-        l.addWidget(QLabel("A new row is created when:"))
-        l.addWidget(self.inp_newrow, 1)
-        l.addWidget(QLabel("NOT a new row:"))
-        l.addWidget(self.inp_notnewrow, 1)
-        self.wiz_stack.addWidget(_wrap_vertical_scroll(w))
-
-        # 6 · Special cases ------------------------------------------------------------------
-        w, l = self._make_step_card(
-            6, "Special cases and boundary rules",
-            "How to handle controls, failed or negative results, and systems at the edge of your scope — one rule per line.",
-            [
-                "Keep control and placebo groups as their own rows, tagged in Record_Type.",
-                "Keep failed or null results as rows (outcome recorded as failure, not NaN).",
-                "When a sample is later processed into another product, extract only the stage your topic covers.",
-            ],
-            why="Without these rules the AI drops controls and failures (biasing your data) or extracts the wrong stage of a process.",
-        )
-        self.inp_special = self._lines_box("One rule per line")
-        l.addWidget(self.inp_special, 1)
-        self.wiz_stack.addWidget(_wrap_vertical_scroll(w))
-
-        # 7 · Columns ------------------------------------------------------------------------
-        w, l = self._make_step_card(
-            7, "Columns of the Database (variables to extract)",
-            "These columns are the closed schema: the AI may fill only them, never invent new ones. IDs, title, authors, "
-            "year, DOI, summary, replicates and provenance columns are added automatically. Put units in parentheses, "
-            "e.g. 'Temperature (°C)'. Type and Allowed values are checked by ALDET after every answer; "
-            "Required if makes a column mandatory when another one has a given value.",
-            [
-                "Study Design | Study_Design | text | RCT; Cohort; Case-control | Design as stated by the authors.",
-                "Outcomes | Follow_Up (months) | number | | Time from baseline to the outcome measurement.",
-                "Material | Modifying_agent | text | | Reagent of the modification. | Required if: Modification_type != None",
-            ],
-            why="A closed schema with typed columns is what keeps small and free models from drifting: "
-                "ALDET sends wrong values back to the AI once with the exact problem, then blanks and flags what is still wrong.",
+            2, "Columns — the closed schema",
+            "Every value the AI may extract has a row here; it can never invent other columns. Put units in parentheses "
+            "('Temperature (°C)'). Type, Allowed values and Required if are checked by ALDET after every answer. "
+            "IDs, title, authors, year, DOI, summary, replicates and provenance columns are added automatically.",
+            [],
         )
         # Column 0 holds a checkbox per row; the others are the column definition (one schema row).
-        self.tbl_cols = QTableWidget(0, 7)
+        self.tbl_cols = QTableWidget(0, len(self.COL_HEADERS))
         self.tbl_cols.setAlternatingRowColors(True)
-        self.tbl_cols.setHorizontalHeaderLabels(
-            ["", "Group", "Column (unit)", "Type", "Allowed values ('; ')", "Extraction rule", "Required if"]
-        )
+        self.tbl_cols.setHorizontalHeaderLabels(self.COL_HEADERS)
         for c, tip in (
-            (3, "text, number (decimal) or integer. Number columns accept a single number only: no units, ±, ranges."),
-            (4, "Closed list of values separated by '; '. Empty = free text or number."),
-            (6, "Optional condition checked by ALDET, e.g. 'Modification_type != None', 'Design = RCT' or 'Dose filled'."),
+            (self.COL_KEY, "JSON key the AI writes. Filled from the column name (grey) unless you type your own."),
+            (self.COL_TYPE, "text, number (decimal) or integer. Number columns accept a single number only: no units, ±, ranges."),
+            (self.COL_ALLOWED, "Closed list of values separated by '; '. Empty = free text or number."),
+            (self.COL_REQ, "Optional condition checked by ALDET, e.g. 'Modification_type != None', 'Design = RCT' or 'Dose filled'."),
         ):
             self.tbl_cols.horizontalHeaderItem(c).setToolTip(tip)
         hh = self.tbl_cols.horizontalHeader()
         hh.setSectionResizeMode(0, QHeaderView.Fixed)
-        for c in (1, 2, 3, 4, 6):
+        for c in range(1, len(self.COL_HEADERS)):
             hh.setSectionResizeMode(c, QHeaderView.Interactive)
-        hh.setSectionResizeMode(5, QHeaderView.Stretch)
-        self.tbl_cols.setColumnWidth(0, 34)
-        self.tbl_cols.setColumnWidth(1, 140)
-        self.tbl_cols.setColumnWidth(2, 230)
-        self.tbl_cols.setColumnWidth(3, 80)
-        self.tbl_cols.setColumnWidth(4, 190)
-        self.tbl_cols.setColumnWidth(6, 190)
+        hh.setStretchLastSection(True)  # Required if takes the rest; the rule gets a wide fixed share
+        for c, width in ((0, 34), (self.COL_GROUP, 120), (self.COL_NAME, 190), (self.COL_KEY, 150),
+                         (self.COL_TYPE, 72), (self.COL_ALLOWED, 140), (self.COL_RULE, 360), (self.COL_REQ, 150)):
+            self.tbl_cols.setColumnWidth(c, width)
         self.tbl_cols.setSelectionBehavior(QAbstractItemView.SelectRows)
         # Click a selected cell, press F2 or just start typing to edit; Tab moves to the next cell.
         self.tbl_cols.setEditTriggers(
@@ -2885,7 +2773,7 @@ class MainWindow(QMainWindow):
             | QAbstractItemView.EditKeyPressed | QAbstractItemView.AnyKeyPressed
         )
         self.tbl_cols.setItemDelegate(ColumnTableDelegate(self.tbl_cols))
-        self.tbl_cols.verticalHeader().setDefaultSectionSize(36)
+        self.tbl_cols.verticalHeader().setDefaultSectionSize(34)
         self.tbl_cols.itemChanged.connect(self._on_col_item_changed)
         col_btns = QHBoxLayout()
         self.chk_cols_all = QCheckBox("Select all")
@@ -2896,54 +2784,93 @@ class MainWindow(QMainWindow):
         self.btn_rem_cols = QPushButton("Remove Checked")
         self.btn_rem_cols.setToolTip("Removes the checked columns (or, if none is checked, the selected rows).")
         self.btn_rem_cols.clicked.connect(self._remove_selected_col_rows)
-        col_hint = QLabel("Type in a cell to edit · Tab = next cell")
-        col_hint.setObjectName("Muted")
+        b_import = QPushButton("Import Columns from a Prompt (.md)…")
+        b_import.setToolTip("Reads the COLUMNS tables of a Markdown prompt (e.g. one written by hand) into this table.")
+        b_import.clicked.connect(self.action_import_md_columns)
+        self.lbl_cols_count = QLabel("")
+        self.lbl_cols_count.setObjectName("Muted")
         col_btns.addWidget(self.chk_cols_all)
         col_btns.addSpacing(8)
         col_btns.addWidget(b_add_c)
         col_btns.addWidget(self.btn_rem_cols)
+        col_btns.addWidget(b_import)
         col_btns.addStretch(1)
-        col_btns.addWidget(col_hint)
+        col_btns.addWidget(self.lbl_cols_count)
         l.addLayout(col_btns)
         l.addWidget(self.tbl_cols, 1)
-        self.wiz_stack.addWidget(_wrap_vertical_scroll(w))
+        self.wiz_stack.addWidget(w)  # no scroll wrapper: the table scrolls itself and takes all the height
 
-        # 8 · Keep apart / prohibited --------------------------------------------------------
+        # 3 · Records ------------------------------------------------------------------------
         w, l = self._make_step_card(
-            8, "Measurements that must never be mixed, and columns never to create",
-            "List look-alike measurements that belong to different entities, methods, or moments (one per line). "
-            "Then list columns the AI must never add, separated by ';'.",
-            [
-                "Baseline value vs. follow-up value vs. change from baseline.",
-                "Property of the raw material vs. property of the final product.",
-                "Prohibited columns: Funding_Source; Journal_Impact_Factor",
-            ],
-            why="Putting a value in a right-sounding but wrong column is the error models make most often.",
+            3, "What is one record (one row)",
+            "The unit of one row, what makes a new row, what must NOT, and how to treat controls and failed results.",
+            [],
+            why="Collapsed series and replicates split into rows are the most common extraction errors.",
         )
-        self.inp_confusable = self._lines_box("Measurement A vs. measurement B (one pair per line)")
-        self.inp_excluded = QLineEdit()
-        self.inp_excluded.setPlaceholderText("Column_A; Column_B (optional)")
-        l.addWidget(QLabel("Measurements that must never be mixed:"))
-        l.addWidget(self.inp_confusable, 1)
+        self.inp_unit = QLineEdit()
+        self.inp_unit.setPlaceholderText("e.g. tested emulsion formulation")
+        self.inp_prefix = QLineEdit()
+        self.inp_prefix.setMaximumWidth(160)
+        self.cmb_arm_split = FitComboBox()
+        self.cmb_arm_split.addItem("One row for EVERY group, dose & condition (Recommended)", "disaggregate_all")
+        self.cmb_arm_split.addItem("Only primary groups + controls", "primary_and_control")
+        self.cmb_arm_split.addItem("One summary row per article", "study_level_summary")
+        self.inp_newrow = self._lines_box("A new row is created when ... changes")
+        self.inp_notnewrow = self._lines_box("NOT a new row: e.g. the same sample measured over time, replicates")
+        self.inp_special = self._lines_box("Special cases, one rule per line: controls, failed results, later processing stages...")
         f = QFormLayout()
-        f.addRow("Prohibited columns:", self.inp_excluded)
+        f.setSpacing(8)
+        f.addRow("Each row is one:", self.inp_unit)
+        f.addRow("Row ID prefix (2–5 letters):", self.inp_prefix)
+        f.addRow("Studies with several groups:", self.cmb_arm_split)
         l.addLayout(f)
+        for label, box in (("New row when:", self.inp_newrow), ("NOT a new row:", self.inp_notnewrow),
+                           ("Special cases (one per line):", self.inp_special)):
+            l.addWidget(QLabel(label))
+            l.addWidget(box, 1)
         self.wiz_stack.addWidget(_wrap_vertical_scroll(w))
 
-        # 9 · Derived outcomes ---------------------------------------------------------------
+        # 4 · Screening ----------------------------------------------------------------------
         w, l = self._make_step_card(
-            9, "Derived or standardized outcomes (optional)",
-            "Columns the AI computes from extracted values with a fixed decision rule, e.g. a yes/no outcome. "
-            "Write the rule so two people would always get the same answer, including when to write NaN.",
-            [
-                "Responder | 1 = symptom score reduced by >= 50% at the primary time point; 0 = less; NaN = not reported.",
-                "Meets_Standard | 1 = measured value within the regulatory limit stated in the study; 0 = above it; NaN = limit or value not reported.",
-            ],
-            why="An explicit decision matrix turns a subjective judgement into a reproducible variable for analysis.",
+            4, "Which articles to include or skip",
+            "Excluded articles are logged in Screening with no Database rows. Borderline cases: one per line, "
+            "'near-miss case -> decision'.",
+            [],
+        )
+        self.inp_inc = self._lines_box("Default if empty: primary studies reporting original findings on the topic.")
+        self.inp_exc = self._lines_box("Default if empty: reviews without original data, editorials, and off-topic studies.")
+        self.inp_borderline = self._lines_box("e.g. Dissolved (non-particulate) lignin only -> Out of scope")
+        for label, box in (("Include:", self.inp_inc), ("Skip (out of scope):", self.inp_exc),
+                           ("Borderline cases (optional):", self.inp_borderline)):
+            l.addWidget(QLabel(label))
+            l.addWidget(box, 1)
+        self.wiz_stack.addWidget(_wrap_vertical_scroll(w))
+
+        # 5 · Rules --------------------------------------------------------------------------
+        w, l = self._make_step_card(
+            5, "Rules of your field",
+            "Everything here is optional; one rule per line. Domain rules hold multi-step definitions "
+            "(e.g. what counts as a failure), derived columns are computed with a fixed decision rule.",
+            [],
+            why="Naming the defaults the AI must never assume and the look-alike measurements it must never mix "
+                "removes the errors models make most often.",
+        )
+        self.cmb_rigor = FitComboBox()
+        self.cmb_rigor.addItem("Strict literal only — zero inference (Recommended)", "strict_literal")
+        self.cmb_rigor.addItem("Allow exact calculations (formula noted)", "deterministic_math")
+        self.cmb_rigor.addItem("Anchored qualitative synthesis (each tied to a verbatim quote)", "qualitative_synthesis")
+        self.inp_assumptions = self._lines_box("Never assume ... (e.g. room temperature = 25 °C)")
+        self.inp_confusable = self._lines_box("Measurement A vs. measurement B (e.g. particle size vs. droplet size)")
+        self.inp_domain_rules = self._lines_box(
+            "e.g. Interfacial failure = coalescence, free-oil release or breaking; creaming alone is not failure."
+        )
+        self.inp_pitfalls = self._lines_box("Traps specific to your field")
+        self.inp_fewshot = self._lines_box(
+            "Optional worked example: a tricky source sentence and the exact values you expect."
         )
         self.tbl_derived = QTableWidget(0, 2)
         self.tbl_derived.setAlternatingRowColors(True)
-        self.tbl_derived.setHorizontalHeaderLabels(["Column name", "Decision rule (values, conditions, NaN cases)"])
+        self.tbl_derived.setHorizontalHeaderLabels(["Derived column", "Decision rule (values, conditions, null cases)"])
         self.tbl_derived.horizontalHeader().setSectionResizeMode(0, QHeaderView.Interactive)
         self.tbl_derived.setColumnWidth(0, 220)
         self.tbl_derived.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
@@ -2956,114 +2883,61 @@ class MainWindow(QMainWindow):
         d_btns.addWidget(b_add_d)
         d_btns.addWidget(b_rem_d)
         d_btns.addStretch(1)
-        l.addLayout(d_btns)
-        l.addWidget(self.tbl_derived, 1)
-        self.wiz_stack.addWidget(_wrap_vertical_scroll(w))
-
-        # 10 · Rigor -------------------------------------------------------------------------
-        w, l = self._make_step_card(
-            10, "Inference rules and forbidden assumptions",
-            "May the AI compute values (e.g. a percentage from counts)? Which 'reasonable defaults' must it never assume?",
-            [
-                "Never assume room temperature = 25 °C or any other unstated default condition.",
-                "Never infer the age, sex, or country of participants from the authors' affiliations.",
-                "Never assume an SD when only an SE or CI is reported.",
-            ],
-            why="Models fill gaps with plausible defaults; naming them is the most effective way to stop it.",
-        )
-        self.cmb_rigor = FitComboBox()
-        self.cmb_rigor.addItem("Strict literal only — zero inference (Recommended)", "strict_literal")
-        self.cmb_rigor.addItem("Allow exact calculations (formula logged in Evidence)", "deterministic_math")
-        self.cmb_rigor.addItem("Anchored qualitative synthesis (each tied to a verbatim quote)", "qualitative_synthesis")
-        self.inp_assumptions = self._lines_box("Never assume ... (one per line)")
         f = QFormLayout()
         f.addRow("Inference level:", self.cmb_rigor)
         l.addLayout(f)
-        l.addWidget(QLabel("Forbidden assumptions (one per line):"))
-        l.addWidget(self.inp_assumptions, 1)
+        for label, box in (
+            ("Forbidden assumptions:", self.inp_assumptions),
+            ("Measurements never to mix:", self.inp_confusable),
+            ("Domain rules (definitions, decision logic):", self.inp_domain_rules),
+            ("Pitfalls:", self.inp_pitfalls),
+        ):
+            l.addWidget(QLabel(label))
+            l.addWidget(box)
+        l.addWidget(QLabel("Derived columns (optional):"))
+        l.addLayout(d_btns)
+        l.addWidget(self.tbl_derived)
+        l.addWidget(QLabel("Worked example (optional):"))
+        l.addWidget(self.inp_fewshot)
+        for box in (self.inp_assumptions, self.inp_confusable, self.inp_domain_rules, self.inp_pitfalls, self.inp_fewshot):
+            box.setMinimumHeight(74)
+            box.setMaximumHeight(120)
+        self.tbl_derived.setMinimumHeight(110)
+        self.tbl_derived.setMaximumHeight(180)
         self.wiz_stack.addWidget(_wrap_vertical_scroll(w))
 
-        # 11 · Units -------------------------------------------------------------------------
+        # 6 · Options and save ---------------------------------------------------------------
         w, l = self._make_step_card(
-            11, "Units, numbers and terminology",
-            "How numbers, spread (SD, SE, CI) and synonymous terms are standardized across papers.",
+            6, "Options and file names",
+            "Sensible defaults are already set. Name the Excel workbook and the prompt file, then Save Prompt.",
             [],
-            why="Consistent units and labels are what make rows from different papers comparable.",
         )
-        self.chk_units = QCheckBox("Convert units automatically when the conversion is exact (e.g. h → days), logged in Evidence")
+        self.chk_units = QCheckBox("Convert units automatically when the conversion is exact (e.g. h → days)")
+        self.chk_figs = QCheckBox("Read numbers printed on figures and diagrams")
+        self.chk_charts = QCheckBox("Estimate values from plotted charts (noted for human review)")
         self.cmb_vocab = FitComboBox()
-        self.cmb_vocab.addItem("Standardize synonyms into one label (keep the original in Dictionary)", "controlled_synonyms")
+        self.cmb_vocab.addItem("Standardize synonyms into one label", "controlled_synonyms")
         self.cmb_vocab.addItem("Keep each paper's exact terms", "verbatim_terms")
-        self.cmb_focus = FitComboBox()
-        self.cmb_focus.addItems(["Mixed (both quantitative and qualitative)", "Quantitative", "Qualitative"])
         self.cmb_dispersion = FitComboBox()
         self.cmb_dispersion.addItem("Value + typed dispersion columns (SD / SE / 95% CI / IQR)", "explicit_typed")
-        self.cmb_dispersion.addItem("Value only; spread noted in Evidence", "point_only")
-        l.addWidget(self.chk_units)
-        f = QFormLayout()
-        f.setSpacing(10)
-        f.addRow("Terminology:", self.cmb_vocab)
-        f.addRow("Main type of data:", self.cmb_focus)
-        f.addRow("Spread (± values):", self.cmb_dispersion)
-        l.addLayout(f)
-        l.addStretch(1)
-        self.wiz_stack.addWidget(_wrap_vertical_scroll(w))
-
-        # 12 · Sources -----------------------------------------------------------------------
-        w, l = self._make_step_card(
-            12, "Figures, supplements and contradictions",
-            "Where the AI may take values from, and what it does when sources disagree.",
-            [],
-            why="Supplements often hold the exact values; contradictions handled silently are invisible errors.",
-        )
-        self.chk_figs = QCheckBox("Read numbers printed on figures and diagrams")
-        self.chk_charts = QCheckBox("Estimate values from plotted charts (tagged DIGITIZED for human review)")
+        self.cmb_dispersion.addItem("Value only; spread noted in Notes", "point_only")
         self.cmb_supp = FitComboBox()
         self.cmb_supp.addItem("Read main text + supplements together (prefer exact tables)", "cross_check_prefer_tables")
         self.cmb_supp.addItem("Main article first; supplements only to fill gaps", "main_primary_supp_fill")
         self.cmb_conflict = FitComboBox()
-        self.cmb_conflict.addItem("Flag as CONFLICT (NaN + all values in Evidence)", "flag_never_guess")
+        self.cmb_conflict.addItem("Flag as conflict (null + note in Pending_Issues)", "flag_never_guess")
         self.cmb_conflict.addItem("Prefer the Results table; note the discrepancy", "prefer_results_table")
-        l.addWidget(self.chk_figs)
-        l.addWidget(self.chk_charts)
-        f = QFormLayout()
-        f.setSpacing(10)
-        f.addRow("Supplementary files:", self.cmb_supp)
-        f.addRow("Contradictions:", self.cmb_conflict)
-        l.addLayout(f)
-        l.addStretch(1)
-        self.wiz_stack.addWidget(_wrap_vertical_scroll(w))
-
-        # 13 · Pitfalls + example ------------------------------------------------------------
-        w, l = self._make_step_card(
-            13, "Domain pitfalls and one worked example",
-            "Traps specific to your field (one per line), and ideally one example: a tricky source sentence and the exact values you expect.",
-            [],
-            why="A single worked example is the biggest accuracy boost for edge cases; pitfalls are repeated to the AI with every batch.",
-        )
-        self.inp_pitfalls = self._lines_box("One pitfall per line")
-        self.inp_fewshot = self._lines_box(
-            "Example: Table 2 reports 'Group B (n = 42): 12.3 ± 2.1 mg/L at 6 weeks'. Expected: Sample_Size = 42; "
-            "Outcome_Value = 12.3; Follow_Up (weeks) = 6; Result_Dispersion = 2.1; Dispersion_Type = NaN (± not defined)."
-        )
-        l.addWidget(QLabel("Pitfalls to avoid (one per line):"))
-        l.addWidget(self.inp_pitfalls, 1)
-        l.addWidget(QLabel("Worked example (optional, strongly recommended):"))
-        l.addWidget(self.inp_fewshot, 1)
-        self.wiz_stack.addWidget(_wrap_vertical_scroll(w))
-
-        # 14 · Output ------------------------------------------------------------------------
-        w, l = self._make_step_card(
-            14, "File names",
-            "Name the Excel workbook the extraction will fill and the prompt file. Everything the AI writes is in English.",
-            [],
-        )
-        self.chk_roles = QCheckBox("Also ask the AI to suggest each variable's role (predictor, outcome...) in the Dictionary")
         # The fields hold only the name; the extension is fixed and shown beside them.
         self.inp_xlsx_name = QLineEdit()
         self.inp_docx_name = QLineEdit()
+        for cb in (self.chk_units, self.chk_figs, self.chk_charts):
+            l.addWidget(cb)
         f = QFormLayout()
-        f.setSpacing(12)
+        f.setSpacing(10)
+        f.addRow("Terminology:", self.cmb_vocab)
+        f.addRow("Spread (± values):", self.cmb_dispersion)
+        f.addRow("Supplementary files:", self.cmb_supp)
+        f.addRow("Contradictions:", self.cmb_conflict)
         for label, field, ext in (
             ("Excel file (in Results/):", self.inp_xlsx_name, ".xlsx"),
             ("Prompt file (in Prompts/):", self.inp_docx_name, ".md"),
@@ -3079,13 +2953,11 @@ class MainWindow(QMainWindow):
             row.addWidget(suffix)
             f.addRow(label, row)
         l.addLayout(f)
-        l.addWidget(self.chk_roles)
         nxt = QLabel(
-            "<b style='color:#FBBF24;'>Last question — what to do now:</b><br>"
+            "<b style='color:#FBBF24;'>Last step — what to do now:</b><br>"
             "<b>1.</b> Click <b>Save Prompt</b> (top right, highlighted). Nothing is saved until you do.<br>"
-            "<b>2.</b> ALDET writes your prompt to <b>Prompts/</b> and prepares the extraction for it.<br>"
-            "<b>3.</b> Then choose: <b>Run Extraction</b> now, or open the <b>Prompt Editor</b> (optional) to fine-tune the text.<br>"
-            "<span style='color:#94A3B8;'>You can come back later: pick your prompt in <i>Start from</i> to change your answers.</span>"
+            "<b>2.</b> Run a pilot on 5–10 articles, review the Audit sheet and check <b>Column Accuracy</b> (step 08).<br>"
+            "<b>3.</b> Improve the rules of the weakest columns here and save again."
         )
         nxt.setTextFormat(Qt.RichText)
         nxt.setWordWrap(True)
@@ -3121,17 +2993,38 @@ class MainWindow(QMainWindow):
         return rows
 
     def _add_col_row(self, name: str, desc: str, group: str = "", ctype: str = "text",
-                     allowed: str = "", required_if: str = "") -> None:
+                     allowed: str = "", required_if: str = "", key: str = "") -> None:
+        """Appends one schema row. An empty or derived key stays automatic (grey) and follows the name."""
         tbl = self.tbl_cols
         tbl.blockSignals(True)
-        self._add_table_row(tbl, ["", group, name, ctype or "text", allowed, desc, required_if])
+        self._add_table_row(tbl, ["", group, name, "", ctype or "text", allowed, desc, required_if])
+        r = tbl.rowCount() - 1
         check = QTableWidgetItem()
         check.setFlags(Qt.ItemIsUserCheckable | Qt.ItemIsEnabled | Qt.ItemIsSelectable)
         check.setCheckState(Qt.Unchecked)
         check.setToolTip("Check to select this column.")
-        tbl.setItem(tbl.rowCount() - 1, 0, check)
+        tbl.setItem(r, 0, check)
+        auto = not key or key == prompt_builder.column_key(name)
+        self._set_key_cell(r, key, auto)
         tbl.blockSignals(False)
         self._sync_col_checks()
+
+    def _set_key_cell(self, row: int, key: str, auto: bool) -> None:
+        """Key cell: automatic keys are grey and recomputed from the column name; typed keys are kept."""
+        tbl = self.tbl_cols
+        name_item = tbl.item(row, self.COL_NAME)
+        name = name_item.text().strip() if name_item else ""
+        it = tbl.item(row, self.COL_KEY)
+        if it is None:
+            it = QTableWidgetItem()
+            tbl.setItem(row, self.COL_KEY, it)
+        was = tbl.signalsBlocked()
+        tbl.blockSignals(True)
+        it.setText(prompt_builder.column_key(name) if auto and name else ("" if auto else key))
+        it.setData(Qt.UserRole, "auto" if auto else "manual")
+        it.setForeground(QColor(COLORS["text_disabled"]) if auto else QColor(COLORS["text"]))
+        it.setToolTip("Automatic key (from the column name). Type to set your own." if auto else "Your own key.")
+        tbl.blockSignals(was)
 
     def _add_blank_col_row(self) -> None:
         """Adds an empty row and puts the cursor in its name cell. Empty group and rule fall back to
@@ -3140,9 +3033,9 @@ class MainWindow(QMainWindow):
         self._add_col_row("", "", "", "text")
         r = tbl.rowCount() - 1
         tbl.scrollToBottom()
-        tbl.setCurrentCell(r, 2)
+        tbl.setCurrentCell(r, self.COL_NAME)
         tbl.setFocus()
-        tbl.editItem(tbl.item(r, 2))
+        tbl.editItem(tbl.item(r, self.COL_NAME))
 
     def _checked_col_rows(self) -> List[int]:
         return [
@@ -3162,10 +3055,80 @@ class MainWindow(QMainWindow):
         self.chk_cols_all.blockSignals(False)
         self.chk_cols_all.setEnabled(total > 0)
         self.btn_rem_cols.setText(f"Remove Checked ({n})" if n else "Remove Checked")
+        if hasattr(self, "lbl_cols_count"):
+            self.lbl_cols_count.setText(f"{total} column(s) · Type in a cell to edit · Tab = next cell")
 
     def _on_col_item_changed(self, item: QTableWidgetItem) -> None:
         if item.column() == 0:
             self._sync_col_checks()
+        elif item.column() == self.COL_NAME:
+            key_item = self.tbl_cols.item(item.row(), self.COL_KEY)
+            if key_item is None or str(key_item.data(Qt.UserRole) or "auto") == "auto":
+                self._set_key_cell(item.row(), "", True)
+        elif item.column() == self.COL_KEY and str(item.data(Qt.UserRole) or "") != "":
+            typed = re.sub(r"[^0-9A-Za-z_]+", "_", item.text().strip()).strip("_")
+            self._set_key_cell(item.row(), typed, not typed)
+
+    def _col_rows(self) -> List[List[str]]:
+        """[name, rule, group, type, allowed, required_if, key] for every named row (key '' = automatic)."""
+        cols: List[List[str]] = []
+        for r in range(self.tbl_cols.rowCount()):
+            cell = lambda c: (self.tbl_cols.item(r, c).text() if self.tbl_cols.item(r, c) else "").strip()
+            name = cell(self.COL_NAME)
+            if not name:
+                continue
+            key_item = self.tbl_cols.item(r, self.COL_KEY)
+            key = "" if key_item is None or str(key_item.data(Qt.UserRole) or "auto") == "auto" else cell(self.COL_KEY)
+            cols.append([name, cell(self.COL_RULE) or "Extract strictly as reported.",
+                         cell(self.COL_GROUP) or prompt_builder.DEFAULT_GROUP, cell(self.COL_TYPE) or "text",
+                         cell(self.COL_ALLOWED), cell(self.COL_REQ), key])
+        return cols
+
+    def action_import_md_columns(self) -> None:
+        """Reads the COLUMNS tables of a Markdown prompt into the table (replace or add)."""
+        start = str(launcher.PROMPTS_DIR) if launcher.PROMPTS_DIR.exists() else str(Path.home())
+        path, _ = QFileDialog.getOpenFileName(self, "Import Columns from a Markdown Prompt", start, "Markdown prompt (*.md)")
+        if not path:
+            return
+        try:
+            rows = prompt_builder.parse_markdown_columns(Path(path).read_text(encoding="utf-8-sig"))
+        except Exception as e:
+            show_structured_error(self, "Import Columns", e, exc=e, open_logs_cb=self.open_developer_logs_tab)
+            return
+        auto = {h.lower() for h in prompt_builder.mandatory_headers()}
+        skipped = [r["header"] for r in rows if r["header"].lower() in auto]
+        rows = [r for r in rows if r["header"].lower() not in auto]
+        if not rows:
+            QMessageBox.information(
+                self, "No Columns Found",
+                "This file has no | Key | Excel_header | Type | Allowed | Rule | table with columns to import.",
+            )
+            return
+        box = QMessageBox(self)
+        box.setWindowTitle("Import Columns")
+        box.setIcon(QMessageBox.Question)
+        box.setText(f"{len(rows)} column(s) found in {Path(path).name}.")
+        box.setInformativeText(
+            (f"{len(skipped)} column(s) that ALDET adds by itself were skipped (IDs, bibliography, provenance).\n\n"
+             if skipped else "")
+            + "Replace the current columns, or add these after them (names already in the table are skipped)?"
+        )
+        b_rep = box.addButton("Replace", QMessageBox.AcceptRole)
+        b_add = box.addButton("Add", QMessageBox.ActionRole)
+        box.addButton(QMessageBox.Cancel)
+        box.exec()
+        if box.clickedButton() not in (b_rep, b_add):
+            return
+        if box.clickedButton() == b_rep:
+            self.tbl_cols.setRowCount(0)
+        present = {r[0].lower() for r in self._col_rows()}
+        for r in rows:
+            if r["header"].lower() in present:
+                continue
+            present.add(r["header"].lower())
+            self._add_col_row(r["header"], r["rule"], r["group"], r["type"], r["allowed"], r["required_if"], r["key"])
+        self._sync_col_checks()
+        self._refresh_wizard_save_status()
 
     def _on_select_all_cols(self) -> None:
         # A click on a partly checked box selects everything; otherwise it toggles.
@@ -3194,9 +3157,9 @@ class MainWindow(QMainWindow):
         self.btn_wiz_prev.setEnabled(idx > 0)
         self.btn_wiz_next.setEnabled(idx < last)  # saving lives only in the top bar
         if idx == last:
-            self.lbl_wiz_pos.setText("<b style='color:#FBBF24;'>Last question.</b> Click <b>Save Prompt</b> at the top right to finish.")
+            self.lbl_wiz_pos.setText("<b style='color:#FBBF24;'>Last step.</b> Click <b>Save Prompt</b> at the top right to finish.")
         else:
-            self.lbl_wiz_pos.setText(f"Question {idx + 1} of {len(self.WIZ_STEPS)} · {self.WIZ_STEPS[idx].split(' ', 1)[1]}")
+            self.lbl_wiz_pos.setText(f"Step {idx + 1} of {len(self.WIZ_STEPS)} · {self.WIZ_STEPS[idx].split(' ', 1)[1]}")
         self.btn_wiz_save.setProperty("attention", "true" if idx == last else "false")
         self.btn_wiz_save.style().unpolish(self.btn_wiz_save)
         self.btn_wiz_save.style().polish(self.btn_wiz_save)
@@ -3308,7 +3271,8 @@ class MainWindow(QMainWindow):
                 self.wizard_filename = "prompt_data_extraction_custom.md"
                 self._load_cfg_into_wizard_widgets()
                 self.lbl_wiz_loaded.setText("Blank form.")
-            self._goto_wizard_step(0)
+            # A template or saved prompt already answers the topic: open it on its columns.
+            self._goto_wizard_step(0 if kind == "blank" else self.WIZ_COLUMNS_STEP)
         except Exception as e:
             show_structured_error(self, "Load Prompt", e, exc=e, open_logs_cb=self.open_developer_logs_tab)
 
@@ -3354,12 +3318,11 @@ class MainWindow(QMainWindow):
         self.tbl_cols.setRowCount(0)
         for col in prompt_builder.get_schema_columns(cfg):
             self._add_col_row(col["header"], col["rule"], col["group"] or prompt_builder.DEFAULT_GROUP,
-                              col["type"], col["allowed"], col["required_if"])
+                              col["type"], col["allowed"], col["required_if"], col["key"])
         self._sync_col_checks()
 
         self.inp_confusable.setPlainText(self._as_lines(cfg.get("confusable_measurements", [])))
-        excl = cfg.get("excluded_columns", [])
-        self.inp_excluded.setText(excl if isinstance(excl, str) else "; ".join(excl))
+        self.inp_domain_rules.setPlainText(self._as_lines(cfg.get("domain_rules", [])))
 
         self.tbl_derived.setRowCount(0)
         for dname, drule in prompt_builder._get_derived_outcomes(cfg):
@@ -3370,8 +3333,6 @@ class MainWindow(QMainWindow):
 
         self.chk_units.setChecked(bool(cfg.get("auto_convert_units", True)))
         self._set_combo_by_data(self.cmb_vocab, cfg.get("vocabulary_normalization", "controlled_synonyms"))
-        fi = self.cmb_focus.findText(cfg.get("data_focus", "Mixed (both quantitative and qualitative)"))
-        self.cmb_focus.setCurrentIndex(max(0, fi))
         self._set_combo_by_data(self.cmb_dispersion, cfg.get("dispersion_handling", "explicit_typed"))
 
         self.chk_figs.setChecked(bool(cfg.get("extract_from_figures", True)))
@@ -3382,7 +3343,6 @@ class MainWindow(QMainWindow):
         self.inp_pitfalls.setPlainText(self._as_lines(cfg.get("custom_pitfalls", [])))
         self.inp_fewshot.setPlainText(cfg.get("few_shot_example", ""))
 
-        self.chk_roles.setChecked(bool(cfg.get("classify_variable_roles", False)))
         self.inp_xlsx_name.setText(self._strip_ext(cfg.get("excel_filename", "Extracted_Research_Database.xlsx"), ".xlsx"))
         self.inp_docx_name.setText(self._strip_ext(self._strip_ext(self.wizard_filename, ".docx"), ".md"))
         self._wiz_saved_sig = self._wizard_signature()
@@ -3405,15 +3365,15 @@ class MainWindow(QMainWindow):
         cfg["not_new_row"] = " ".join(self.inp_notnewrow.toPlainText().split()) or cfg["not_new_row"]
         cfg["special_cases"] = self._from_lines(self.inp_special)
 
-        cols: List[List[str]] = []
-        for _check, group, name, ctype, allowed, rule, req in self._table_values(self.tbl_cols):
-            if name:
-                cols.append([name, rule or "Extract strictly as reported.", group or prompt_builder.DEFAULT_GROUP,
-                             ctype or "text", allowed, req])
+        cols = self._col_rows()
         cfg["custom_columns"] = cols if cols else cfg["custom_columns"]
 
         cfg["confusable_measurements"] = self._from_lines(self.inp_confusable)
-        cfg["excluded_columns"] = [c.strip() for c in re.split(r"[;\n]", self.inp_excluded.text()) if c.strip()]
+        cfg["domain_rules"] = self._from_lines(self.inp_domain_rules)
+        # Answers without a widget any more (closed schema) keep a loaded prompt's values.
+        for k in ("excluded_columns", "data_focus", "classify_variable_roles"):
+            if k in self.wizard_cfg:
+                cfg[k] = self.wizard_cfg[k]
         cfg["derived_outcomes"] = [[n, r] for n, r in self._table_values(self.tbl_derived) if n]
 
         cfg["extraction_rigor"] = self.cmb_rigor.currentData() or "strict_literal"
@@ -3422,7 +3382,6 @@ class MainWindow(QMainWindow):
 
         cfg["auto_convert_units"] = self.chk_units.isChecked()
         cfg["vocabulary_normalization"] = self.cmb_vocab.currentData() or "controlled_synonyms"
-        cfg["data_focus"] = self.cmb_focus.currentText()
         cfg["dispersion_handling"] = self.cmb_dispersion.currentData() or "explicit_typed"
 
         cfg["extract_from_figures"] = self.chk_figs.isChecked()
@@ -3434,7 +3393,6 @@ class MainWindow(QMainWindow):
         cfg["few_shot_example"] = " ".join(self.inp_fewshot.toPlainText().split())
 
         cfg["output_language"] = "English"  # all extracted text is always written in English
-        cfg["classify_variable_roles"] = self.chk_roles.isChecked()
         # The audit share is chosen in the Audit & Results step; keep a loaded prompt's value.
         cfg["audit_sample_percent"] = int(self.wizard_cfg.get("audit_sample_percent", 20) or 20)
         cfg["excel_filename"] = prompt_builder._sanitize_filename(
