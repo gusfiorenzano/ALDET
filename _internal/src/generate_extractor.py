@@ -224,6 +224,7 @@ def parse_prompt_metadata(
     schema_keys: Dict[str, str] = {}      # JSON key -> spreadsheet header
     col_types: Dict[str, str] = {}        # header -> number | integer | text
     col_allowed: Dict[str, List[str]] = {}  # header -> closed vocabulary
+    col_required_if: Dict[str, str] = {}  # header -> condition checked in code (e.g. "Modification_type != None")
 
     for etype, content in op_elements:
         if etype == "p":
@@ -254,6 +255,9 @@ def parse_prompt_metadata(
                     col_types[header] = ctype if ctype in SCHEMA_TYPE_TO_JSON else "text"
                     if allowed:
                         col_allowed[header] = allowed
+                    req = cell(row, "required_if")
+                    if req:
+                        col_required_if[header] = req
                 continue
             if not headers or "column" not in headers[0].strip().lower():
                 continue
@@ -300,11 +304,13 @@ def parse_prompt_metadata(
     else:
         excel_filename = "Extracted_Research_Database.xlsx"
 
-    record_id_style = "article_form" if re.search(r"ART-x{2,3}_FORM-y{2,3}", operational_text) else "prefix"
+    # "ART-xxx_FORM-yyy" (or any other prefix: ART-xxx_ARM-yyy) numbers records within each article.
+    m_af = re.search(r"ART-x{2,3}_([A-Z][A-Z0-9]{1,7})-y{2,3}", operational_text)
+    record_id_style = "article_form" if m_af else "prefix"
     m_rec = re.search(r"Record_ID\s*\(([A-Z0-9]+)-001", operational_text)
     if not m_rec:
         m_rec = re.search(r"and\s+([A-Z0-9]+)-001", operational_text)
-    record_prefix = m_rec.group(1) if m_rec else "REC"
+    record_prefix = m_af.group(1) if m_af else (m_rec.group(1) if m_rec else "REC")
 
     m_audit = re.search(r"random human audit of (\d+)%", operational_text, re.IGNORECASE)
     audit_percent = int(m_audit.group(1)) if m_audit else 20
@@ -324,6 +330,7 @@ def parse_prompt_metadata(
         "schema_keys": schema_keys,
         "col_types": col_types,
         "col_allowed": col_allowed,
+        "col_required_if": col_required_if,
         "record_id_style": record_id_style,
         "auto_convert_units": "AUTOMATIC UNIT CONVERSION: DISABLED" not in up_text,
         "extract_from_figures": "EXTRACT DATA FROM FIGURES: DISABLED" not in up_text,
@@ -924,6 +931,13 @@ SCHEMA_KEY_TO_HEADER: Dict[str, str] = __SCHEMA_KEYS_REPR__
 SCHEMA_COLUMN_TYPES: Dict[str, str] = __SCHEMA_TYPES_REPR__
 SCHEMA_ALLOWED_VALUES: Dict[str, List[str]] = __SCHEMA_ALLOWED_REPR__
 RECORD_ID_STYLE = __RECORD_ID_STYLE_REPR__
+SCHEMA_REQUIRED_IF: Dict[str, str] = __SCHEMA_REQUIRED_IF_REPR__
+# Records that break the schema (type, allowed value, Required_if, unknown key) are sent back to the
+# AI with the list of problems, in groups, before anything still wrong is blanked and flagged.
+SCHEMA_REPAIR_MAX_CALLS = 3
+SCHEMA_REPAIR_RECORDS_PER_CALL = 8
+# "None" is a real category when a column allows it (e.g. Modification_type = None).
+_NONE_IS_VALUE = any(str(a).strip().lower() == "none" for vals in SCHEMA_ALLOWED_VALUES.values() for a in vals)
 CUSTOM_VALIDATION_RULES = __CUSTOM_VALIDATION_RULES_REPR__
 EMBEDDED_OPERATIONAL_PROMPT = __EMBEDDED_PROMPT_REPR__
 JSON_SCHEMA_INSTRUCTION = __JSON_SCHEMA_REPR__
@@ -2640,7 +2654,10 @@ def process_batch(provider: str, api_key: str, gemini_client: Any, model: str, b
 def is_missing_val(val: Any) -> bool:
     if val is None:
         return True
-    return str(val).strip() in ("", "NaN", "nan", "None", "null", "NULL", "N/A", "n/a", "-")
+    s = str(val).strip()
+    if s == "None" and _NONE_IS_VALUE:
+        return False
+    return s in ("", "NaN", "nan", "None", "null", "NULL", "N/A", "n/a", "-")
 
 
 _HEADER_BY_LOWER = {h.lower(): h for h in CANONICAL_HEADERS_DATABASE}
@@ -2713,7 +2730,153 @@ def enforce_closed_schema(cleaned: Dict[str, Any]) -> Dict[str, Any]:
                 _schema_note(cleaned, f"{col}: non-numeric value '{str(val)[:40]}' removed")
                 continue
             cleaned[col] = int(num) if ctype == "integer" or (num.is_integer() and "." not in str(val)) else num
+    for col, cond in SCHEMA_REQUIRED_IF.items():
+        if condition_holds(cleaned, cond) and is_missing_val(cleaned.get(col)):
+            _schema_note(cleaned, f"{col} is empty but required when {cond}")
     return cleaned
+
+
+KEY_FOR_HEADER: Dict[str, str] = {h: k for k, h in SCHEMA_KEY_TO_HEADER.items()}
+_COND_RE = re.compile(r"^\s*([A-Za-z0-9_ ()%/.\-°µ³²·]+?)\s*(!=|==|=|\s+is\s+filled|\s+filled|\s+is\s+not\s+null)\s*(.*?)\s*$", re.IGNORECASE)
+
+
+def _key_of(header: str) -> str:
+    return KEY_FOR_HEADER.get(header, header)
+
+
+def condition_holds(record: Dict[str, Any], condition: str) -> bool:
+    """Required_if: "Col != value", "Col = value" or "Col filled" (Col is a key or a header).
+    An unknown or unreadable condition never holds, so it never blanks anything."""
+    m = _COND_RE.match(str(condition or ""))
+    if not m:
+        return False
+    col, op, value = header_for(m.group(1).strip()), m.group(2).strip().lower(), m.group(3).strip().strip("'\"")
+    current = record.get(col)
+    if is_missing_val(current):
+        return False
+    if op in ("=", "=="):
+        return str(current).strip().lower() == value.lower()
+    if op == "!=":
+        return str(current).strip().lower() != value.lower()
+    return True  # filled / is filled / is not null
+
+
+def _value_problem(col: str, val: Any) -> str:
+    """Why a non-missing value breaks the schema type or vocabulary of its column ('' when it does not)."""
+    ctype = SCHEMA_COLUMN_TYPES.get(col, "text")
+    allowed = SCHEMA_ALLOWED_VALUES.get(col)
+    sval = str(val).strip()
+    if allowed:
+        probe = sval
+        if ctype == "integer":
+            try:
+                probe = str(int(float(sval)))
+            except ValueError:
+                pass
+        if not any(probe.lower() == a.lower() for a in allowed):
+            return f"'{sval[:40]}' is not an allowed value (allowed: {'; '.join(allowed)})"
+        return ""
+    if ctype in ("number", "integer") and not isinstance(val, bool):
+        try:
+            float(sval)
+        except ValueError:
+            return f"'{sval[:40]}' is not a single number (no units, ±, ranges or text)"
+    return ""
+
+
+def schema_problems(record: Dict[str, Any]) -> List[str]:
+    """Every schema problem of one raw AI record, phrased with the JSON keys the AI uses."""
+    if not SCHEMA_MODE:
+        return []
+    rec = apply_schema_keys(dict(record))
+    internal = {"Article_ID", "Record_ID", "Record_Label", "Extraction_Model"}
+    problems: List[str] = []
+    extra = [k for k in rec if k not in CANONICAL_HEADERS_DATABASE and k not in internal]
+    if extra:
+        problems.append("keys outside the schema: " + ", ".join(sorted(extra)[:12]) + " (move their values to Notes)")
+    for col in SCHEMA_COLUMN_TYPES:
+        val = rec.get(col)
+        if is_missing_val(val):
+            continue
+        why = _value_problem(col, val)
+        if why:
+            problems.append(f"{_key_of(col)}: {why}")
+    for col, cond in SCHEMA_REQUIRED_IF.items():
+        if condition_holds(rec, cond) and is_missing_val(rec.get(col)):
+            problems.append(f"{_key_of(col)} is empty but required when {cond}")
+    return problems
+
+
+def _repair_label(rec: Dict[str, Any]) -> str:
+    lb = _record_label(rec)
+    if lb:
+        return lb
+    for k, v in rec.items():
+        if "original" in k.lower() and "code" in k.lower() and not is_missing_val(v):
+            return str(v).strip()
+    return ""
+
+
+def repair_schema_errors(pdata: Dict[str, Any], call_ai: Any) -> Dict[str, Any]:
+    """Sends records that break the schema back to the AI once, with the exact problems found.
+
+    Only records with problems cost extra calls, grouped SCHEMA_REPAIR_RECORDS_PER_CALL at a time.
+    A corrected record replaces the original only when it has fewer problems; whatever is still
+    wrong is blanked and written to Pending_Issues when the record is saved."""
+    if not SCHEMA_MODE or SCHEMA_REPAIR_MAX_CALLS <= 0:
+        return pdata
+    db = _as_dict_list(pdata.get("Database"))
+    bad = [(i, _repair_label(r), schema_problems(r)) for i, r in enumerate(db)]
+    bad = [(i, lb, pr) for i, lb, pr in bad if pr and lb]
+    if not bad:
+        return pdata
+    _log_step("Schema check", f"{len(bad)} record(s) break the COLUMNS schema · asking the AI to correct them")
+    fixed = 0
+    calls = 0
+    for start in range(0, len(bad), SCHEMA_REPAIR_RECORDS_PER_CALL):
+        if calls >= SCHEMA_REPAIR_MAX_CALLS or _stop_new_work():
+            break
+        group = bad[start:start + SCHEMA_REPAIR_RECORDS_PER_CALL]
+        listing = "\n".join(f"- Record_Label \"{lb}\": " + " | ".join(pr) for _i, lb, pr in group)
+        instruction = (
+            "\n\n================================================================================\n"
+            "CORRECTION REQUEST FOR THIS ARTICLE: the application checked your records against the COLUMNS schema\n"
+            "and found these problems:\n"
+            f"{listing}\n"
+            "Answer ONLY with a JSON object {\"Database\": [...]} holding the corrected COMPLETE records listed above\n"
+            "(every key of each record, not only the corrected ones), each with the same \"Record_Label\". No other records.\n"
+            "Fix only the listed problems, using the article. If a value cannot be fixed from the article, write null\n"
+            "and explain it briefly in Pending_Issues. Never add keys outside the COLUMNS tables.\n"
+        )
+        calls += 1
+        res = call_ai(instruction)
+        if not res:
+            break
+        by_label = {_repair_label(r): r for r in _as_dict_list(res.get("Database")) if _repair_label(r)}
+        for i, lb, pr in group:
+            new = by_label.get(lb)
+            if not new:
+                continue
+            merged = {**db[i], **new}
+            for k in list(merged):
+                # A key left out of the correction means null: drop it when it was outside the schema
+                # or held a value that broke it, so the old error does not come back through the merge.
+                if k in new or k in ("Record_Label", "Record_ID"):
+                    continue
+                h = header_for(k)
+                if h not in CANONICAL_HEADERS_DATABASE or (not is_missing_val(merged[k]) and _value_problem(h, merged[k])):
+                    merged.pop(k)
+            if len(schema_problems(merged)) < len(pr):
+                db[i] = merged
+                fixed += 1
+    pdata["Database"] = db
+    left = sum(1 for r in db if schema_problems(r))
+    msg = f"{fixed} record(s) corrected after {calls} call(s)"
+    if left:
+        _log_warn(f"Schema check: {msg}", f"{left} record(s) still have problems; those values are blanked and listed in Pending_Issues.")
+    else:
+        _log_ok(f"Schema check: {msg}")
+    return pdata
 
 
 def sanitize_record(record: Dict[str, Any], canonical_article_id: str, record_index: int) -> Dict[str, Any]:
@@ -2729,7 +2892,7 @@ def sanitize_record(record: Dict[str, Any], canonical_article_id: str, record_in
             cleaned[col] = "NaN"
     cleaned["Article_ID"] = canonical_article_id
     if RECORD_ID_STYLE == "article_form":
-        cleaned["Record_ID"] = f"{canonical_article_id}_FORM-{record_index:03d}"
+        cleaned["Record_ID"] = f"{canonical_article_id}_{RECORD_ID_PREFIX}-{record_index:03d}"
     else:
         cleaned["Record_ID"] = f"{RECORD_ID_PREFIX}-{record_index:03d}"
     for std_col in ("Standardized_Primary_Outcome", "Standardized_Outcome"):
@@ -3411,7 +3574,7 @@ def complete_missing_records(pdata: Dict[str, Any], main_path: Path, call_ai: An
             _log_ok(f"Record completion: {len(db)}/{identified} record(s) after {calls} follow-up call(s)")
         else:
             _log_warn(f"Record completion: {len(db)}/{identified} record(s)", f"Stopped after {calls} follow-up call(s); the article is marked PARTIAL.")
-    return pdata
+    return repair_schema_errors(pdata, call_ai)
 
 
 def main():
@@ -3883,6 +4046,7 @@ def render_extractor_script(
         "__SCHEMA_TYPES_REPR__": repr(meta.get("col_types", {})),
         "__SCHEMA_ALLOWED_REPR__": repr(meta.get("col_allowed", {})),
         "__RECORD_ID_STYLE_REPR__": repr(meta.get("record_id_style", "prefix")),
+        "__SCHEMA_REQUIRED_IF_REPR__": repr(meta.get("col_required_if", {})),
     }.items():
         code = code.replace(placeholder, val)
     return code

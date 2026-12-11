@@ -553,10 +553,17 @@ class ColumnTableDelegate(QStyledItemDelegate):
     PLACEHOLDERS = {
         1: "Group, e.g. Outcomes",
         2: "Column name, e.g. Temperature (°C)",
-        3: "What goes in, what does NOT, allowed values",
+        4: "e.g. Covalent; Physical_coating; None",
+        5: "What goes in and what does NOT",
+        6: "e.g. Modification_type != None",
     }
+    TYPE_COLUMN = 3
 
     def createEditor(self, parent, option, index):  # noqa: N802 - Qt override
+        if index.column() == self.TYPE_COLUMN:
+            combo = QComboBox(parent)
+            combo.addItems(list(prompt_builder.SCHEMA_TYPES))
+            return combo
         editor = super().createEditor(parent, option, index)
         if isinstance(editor, QLineEdit):
             editor.setPlaceholderText(self.PLACEHOLDERS.get(index.column(), ""))
@@ -570,6 +577,19 @@ class ColumnTableDelegate(QStyledItemDelegate):
                 completer.setFilterMode(Qt.MatchContains)
                 editor.setCompleter(completer)
         return editor
+
+    def setEditorData(self, editor, index):  # noqa: N802 - Qt override
+        if isinstance(editor, QComboBox) and index.column() == self.TYPE_COLUMN:
+            i = editor.findText(str(index.data() or "text"))
+            editor.setCurrentIndex(max(0, i))
+            return
+        super().setEditorData(editor, index)
+
+    def setModelData(self, editor, model, index):  # noqa: N802 - Qt override
+        if isinstance(editor, QComboBox) and index.column() == self.TYPE_COLUMN:
+            model.setData(index, editor.currentText())
+            return
+        super().setModelData(editor, model, index)
 
 
 class FitComboBox(QComboBox):
@@ -647,7 +667,7 @@ class MainWindow(QMainWindow):
         self.pip_proc: Optional[QProcess] = None
         self.ping_thread: Optional[ApiPingThread] = None
         self.wizard_cfg: Dict[str, Any] = prompt_builder.get_default_config()
-        self.wizard_filename: str = "prompt_data_extraction_custom.docx"
+        self.wizard_filename: str = "prompt_data_extraction_custom.md"
         self.wizard_step: int = 0
         self.editor_current_docx: Optional[Path] = None
         self._editor_loaded_mtime: float = 0.0
@@ -1364,7 +1384,7 @@ class MainWindow(QMainWindow):
     def _reset_project_ui_state(self) -> None:
         """Forgets what belonged to the previous project (editor file, designer draft, extraction log)."""
         self.wizard_cfg = prompt_builder.get_default_config()
-        self.wizard_filename = "prompt_data_extraction_custom.docx"
+        self.wizard_filename = "prompt_data_extraction_custom.md"
         self.wizard_step = 0
         self.editor_current_docx = None
         self._clear_editor_silently()
@@ -2825,26 +2845,41 @@ class MainWindow(QMainWindow):
         # 7 · Columns ------------------------------------------------------------------------
         w, l = self._make_step_card(
             7, "Columns of the Database (variables to extract)",
-            "IDs, title, authors, year, DOI, summary, replicates and provenance columns are added automatically. "
-            "Group related columns (each group becomes a section of the prompt). Put units in parentheses, "
-            "e.g. 'Temperature (°C)', and for categories list the allowed values in the rule.",
+            "These columns are the closed schema: the AI may fill only them, never invent new ones. IDs, title, authors, "
+            "year, DOI, summary, replicates and provenance columns are added automatically. Put units in parentheses, "
+            "e.g. 'Temperature (°C)'. Type and Allowed values are checked by ALDET after every answer; "
+            "Required if makes a column mandatory when another one has a given value.",
             [
-                "Group: Study Design | Study_Design | Allowed values: RCT, Cohort, Case-control, Cross-sectional, or NaN.",
-                "Group: Outcomes | Follow_Up (months) | Time from baseline to the outcome measurement for this row.",
+                "Study Design | Study_Design | text | RCT; Cohort; Case-control | Design as stated by the authors.",
+                "Outcomes | Follow_Up (months) | number | | Time from baseline to the outcome measurement.",
+                "Material | Modifying_agent | text | | Reagent of the modification. | Required if: Modification_type != None",
             ],
+            why="A closed schema with typed columns is what keeps small and free models from drifting: "
+                "ALDET sends wrong values back to the AI once with the exact problem, then blanks and flags what is still wrong.",
         )
-        # Column 0 holds a checkbox per row; the other three are the column definition.
-        self.tbl_cols = QTableWidget(0, 4)
+        # Column 0 holds a checkbox per row; the others are the column definition (one schema row).
+        self.tbl_cols = QTableWidget(0, 7)
         self.tbl_cols.setAlternatingRowColors(True)
-        self.tbl_cols.setHorizontalHeaderLabels(["", "Group", "Column name(s) ('; ' separates)", "Extraction rule (what goes in, what does NOT, allowed values)"])
+        self.tbl_cols.setHorizontalHeaderLabels(
+            ["", "Group", "Column (unit)", "Type", "Allowed values ('; ')", "Extraction rule", "Required if"]
+        )
+        for c, tip in (
+            (3, "text, number (decimal) or integer. Number columns accept a single number only: no units, ±, ranges."),
+            (4, "Closed list of values separated by '; '. Empty = free text or number."),
+            (6, "Optional condition checked by ALDET, e.g. 'Modification_type != None', 'Design = RCT' or 'Dose filled'."),
+        ):
+            self.tbl_cols.horizontalHeaderItem(c).setToolTip(tip)
         hh = self.tbl_cols.horizontalHeader()
         hh.setSectionResizeMode(0, QHeaderView.Fixed)
-        hh.setSectionResizeMode(1, QHeaderView.Interactive)
-        hh.setSectionResizeMode(2, QHeaderView.Interactive)
-        hh.setSectionResizeMode(3, QHeaderView.Stretch)
+        for c in (1, 2, 3, 4, 6):
+            hh.setSectionResizeMode(c, QHeaderView.Interactive)
+        hh.setSectionResizeMode(5, QHeaderView.Stretch)
         self.tbl_cols.setColumnWidth(0, 34)
-        self.tbl_cols.setColumnWidth(1, 170)
-        self.tbl_cols.setColumnWidth(2, 300)
+        self.tbl_cols.setColumnWidth(1, 140)
+        self.tbl_cols.setColumnWidth(2, 230)
+        self.tbl_cols.setColumnWidth(3, 80)
+        self.tbl_cols.setColumnWidth(4, 190)
+        self.tbl_cols.setColumnWidth(6, 190)
         self.tbl_cols.setSelectionBehavior(QAbstractItemView.SelectRows)
         # Click a selected cell, press F2 or just start typing to edit; Tab moves to the next cell.
         self.tbl_cols.setEditTriggers(
@@ -2942,12 +2977,10 @@ class MainWindow(QMainWindow):
         self.cmb_rigor.addItem("Strict literal only — zero inference (Recommended)", "strict_literal")
         self.cmb_rigor.addItem("Allow exact calculations (formula logged in Evidence)", "deterministic_math")
         self.cmb_rigor.addItem("Anchored qualitative synthesis (each tied to a verbatim quote)", "qualitative_synthesis")
-        self.chk_autocol = QCheckBox("Let the AI add new columns for important variables that fit no existing column")
         self.inp_assumptions = self._lines_box("Never assume ... (one per line)")
         f = QFormLayout()
         f.addRow("Inference level:", self.cmb_rigor)
         l.addLayout(f)
-        l.addWidget(self.chk_autocol)
         l.addWidget(QLabel("Forbidden assumptions (one per line):"))
         l.addWidget(self.inp_assumptions, 1)
         self.wiz_stack.addWidget(_wrap_vertical_scroll(w))
@@ -3035,7 +3068,7 @@ class MainWindow(QMainWindow):
         f.setSpacing(12)
         for label, field, ext in (
             ("Excel file (in Results/):", self.inp_xlsx_name, ".xlsx"),
-            ("Prompt file (in Prompts/):", self.inp_docx_name, ".docx"),
+            ("Prompt file (in Prompts/):", self.inp_docx_name, ".md"),
         ):
             field.setPlaceholderText("File name, without extension")
             row = QHBoxLayout()
@@ -3089,10 +3122,11 @@ class MainWindow(QMainWindow):
             rows.append([(tbl.item(r, c).text() if tbl.item(r, c) else "").strip() for c in range(tbl.columnCount())])
         return rows
 
-    def _add_col_row(self, name: str, desc: str, group: str = "") -> None:
+    def _add_col_row(self, name: str, desc: str, group: str = "", ctype: str = "text",
+                     allowed: str = "", required_if: str = "") -> None:
         tbl = self.tbl_cols
         tbl.blockSignals(True)
-        self._add_table_row(tbl, ["", group, name, desc])
+        self._add_table_row(tbl, ["", group, name, ctype or "text", allowed, desc, required_if])
         check = QTableWidgetItem()
         check.setFlags(Qt.ItemIsUserCheckable | Qt.ItemIsEnabled | Qt.ItemIsSelectable)
         check.setCheckState(Qt.Unchecked)
@@ -3105,7 +3139,7 @@ class MainWindow(QMainWindow):
         """Adds an empty row and puts the cursor in its name cell. Empty group and rule fall back to
         the defaults when the prompt is built."""
         tbl = self.tbl_cols
-        self._add_col_row("", "", "")
+        self._add_col_row("", "", "", "text")
         r = tbl.rowCount() - 1
         tbl.scrollToBottom()
         tbl.setCurrentCell(r, 2)
@@ -3257,7 +3291,7 @@ class MainWindow(QMainWindow):
                 cfg = prompt_builder.get_default_config()
                 cfg.update(json.loads(cfg_p.read_text(encoding="utf-8")))
                 self.wizard_cfg = cfg
-                self.wizard_filename = cfg_p.with_suffix("").with_suffix(".docx").name
+                self.wizard_filename = cfg_p.with_suffix("").with_suffix(".md").name
                 self._load_cfg_into_wizard_widgets()
                 self.lbl_wiz_loaded.setText(f"Loaded {self.wizard_filename} — saving updates it.")
             elif kind == "preset":
@@ -3273,7 +3307,7 @@ class MainWindow(QMainWindow):
                     self.lbl_wiz_loaded.setText(f"Template applied: {label}. Your topic answers were kept.")
             else:
                 self.wizard_cfg = prompt_builder.get_default_config()
-                self.wizard_filename = "prompt_data_extraction_custom.docx"
+                self.wizard_filename = "prompt_data_extraction_custom.md"
                 self._load_cfg_into_wizard_widgets()
                 self.lbl_wiz_loaded.setText("Blank form.")
             self._goto_wizard_step(0)
@@ -3320,8 +3354,9 @@ class MainWindow(QMainWindow):
         self.inp_special.setPlainText(self._as_lines(cfg.get("special_cases", base["special_cases"])))
 
         self.tbl_cols.setRowCount(0)
-        for cname, cdesc, cgroup in prompt_builder._get_all_user_columns(cfg):
-            self._add_col_row(cname, cdesc, cgroup or prompt_builder.DEFAULT_GROUP)
+        for col in prompt_builder.get_schema_columns(cfg):
+            self._add_col_row(col["header"], col["rule"], col["group"] or prompt_builder.DEFAULT_GROUP,
+                              col["type"], col["allowed"], col["required_if"])
         self._sync_col_checks()
 
         self.inp_confusable.setPlainText(self._as_lines(cfg.get("confusable_measurements", [])))
@@ -3333,7 +3368,6 @@ class MainWindow(QMainWindow):
             self._add_table_row(self.tbl_derived, [dname, drule])
 
         self._set_combo_by_data(self.cmb_rigor, cfg.get("extraction_rigor", "strict_literal"))
-        self.chk_autocol.setChecked(bool(cfg.get("auto_create_new_columns", True)))
         self.inp_assumptions.setPlainText(self._as_lines(cfg.get("forbidden_assumptions", base["forbidden_assumptions"])))
 
         self.chk_units.setChecked(bool(cfg.get("auto_convert_units", True)))
@@ -3352,7 +3386,7 @@ class MainWindow(QMainWindow):
 
         self.chk_roles.setChecked(bool(cfg.get("classify_variable_roles", False)))
         self.inp_xlsx_name.setText(self._strip_ext(cfg.get("excel_filename", "Extracted_Research_Database.xlsx"), ".xlsx"))
-        self.inp_docx_name.setText(self._strip_ext(self.wizard_filename, ".docx"))
+        self.inp_docx_name.setText(self._strip_ext(self._strip_ext(self.wizard_filename, ".docx"), ".md"))
         self._wiz_saved_sig = self._wizard_signature()
 
     def _collect_cfg_from_wizard_widgets(self) -> Tuple[Dict[str, Any], str]:
@@ -3374,9 +3408,10 @@ class MainWindow(QMainWindow):
         cfg["special_cases"] = self._from_lines(self.inp_special)
 
         cols: List[List[str]] = []
-        for _check, group, name, rule in self._table_values(self.tbl_cols):
+        for _check, group, name, ctype, allowed, rule, req in self._table_values(self.tbl_cols):
             if name:
-                cols.append([name, rule or "Extract strictly as reported; write NaN if unavailable.", group or prompt_builder.DEFAULT_GROUP])
+                cols.append([name, rule or "Extract strictly as reported.", group or prompt_builder.DEFAULT_GROUP,
+                             ctype or "text", allowed, req])
         cfg["custom_columns"] = cols if cols else cfg["custom_columns"]
 
         cfg["confusable_measurements"] = self._from_lines(self.inp_confusable)
@@ -3384,7 +3419,7 @@ class MainWindow(QMainWindow):
         cfg["derived_outcomes"] = [[n, r] for n, r in self._table_values(self.tbl_derived) if n]
 
         cfg["extraction_rigor"] = self.cmb_rigor.currentData() or "strict_literal"
-        cfg["auto_create_new_columns"] = self.chk_autocol.isChecked()
+        cfg["auto_create_new_columns"] = False  # the Markdown prompt is a closed schema
         cfg["forbidden_assumptions"] = self._from_lines(self.inp_assumptions)
 
         cfg["auto_convert_units"] = self.chk_units.isChecked()
@@ -3408,14 +3443,14 @@ class MainWindow(QMainWindow):
             self.inp_xlsx_name.text(), ".xlsx", "Extracted_Research_Database.xlsx"
         ).replace(" ", "_")
         safe_docx = prompt_builder._sanitize_filename(
-            self.inp_docx_name.text(), ".docx", "prompt_data_extraction_custom.docx"
+            self._strip_ext(self.inp_docx_name.text(), ".docx"), ".md", "prompt_data_extraction_custom.md"
         )
         return cfg, safe_docx
 
     def action_preview_prompt(self) -> None:
         try:
             cfg, fname = self._collect_cfg_from_wizard_widgets()
-            text = prompt_builder.render_plain_text(prompt_builder.build_prompt_blocks(cfg))
+            text = prompt_builder.build_markdown_prompt(cfg, Path(fname).with_suffix(".config.json").name)
             dlg = QDialog(self)
             dlg.setWindowTitle(f"Full Prompt Preview — {fname}")
             dlg.resize(820, 620)
