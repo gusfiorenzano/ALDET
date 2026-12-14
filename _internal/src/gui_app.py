@@ -31,7 +31,7 @@ if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
 from PySide6.QtCore import (
-    QDateTime, QEvent, QProcess, QProcessEnvironment, QRect, QSize, Qt, QThread, QTimer, QUrl, Signal,
+    QDateTime, QEvent, QObject, QProcess, QProcessEnvironment, QRect, QSize, Qt, QThread, QTimer, QUrl, Signal,
 )
 from PySide6.QtGui import (
     QCloseEvent,
@@ -78,6 +78,7 @@ from PySide6.QtWidgets import (
     QScrollArea,
     QSizePolicy,
     QSpinBox,
+    QSystemTrayIcon,
     QSplashScreen,
     QSplitter,
     QStackedWidget,
@@ -667,6 +668,66 @@ class FileDropFrame(QFrame):
             self.files_dropped.emit(paths)
 
 
+class AttentionNotifier(QObject):
+    """Makes ALDET ask for attention while it is minimized or behind other windows.
+
+    Whenever a dialog or message box appears and the user is not looking at ALDET, the taskbar
+    entry flashes (Windows) / gets the "urgent" mark (Linux) until ALDET is brought back, and a
+    desktop notification is shown. Clicking the notification brings ALDET to the front.
+    """
+
+    def __init__(self, win: QMainWindow, icon: Optional[QIcon] = None) -> None:
+        super().__init__(win)
+        self._win = win
+        self._icon = icon if icon and not icon.isNull() else QIcon()
+        self._tray: Optional[QSystemTrayIcon] = None
+        self._last_msg_at = 0.0
+        QApplication.instance().installEventFilter(self)
+
+    def user_is_away(self) -> bool:
+        return (
+            self._win.isMinimized()
+            or not self._win.isVisible()
+            or QGuiApplication.applicationState() != Qt.ApplicationState.ApplicationActive
+        )
+
+    def request(self, title: str, message: str = "") -> None:
+        if not self.user_is_away():
+            return
+        QApplication.alert(self._win, 0)  # keeps flashing until ALDET is activated
+        if not QSystemTrayIcon.isSystemTrayAvailable() or self._icon.isNull():
+            return
+        if time.monotonic() - self._last_msg_at < 3:
+            return  # one event often opens a dialog right after its status update: one notification is enough
+        self._last_msg_at = time.monotonic()
+        if self._tray is None:
+            self._tray = QSystemTrayIcon(self._icon, self)
+            self._tray.setToolTip("ALDET")
+            self._tray.activated.connect(lambda *_: self.bring_forward())
+            self._tray.messageClicked.connect(self.bring_forward)
+        self._tray.show()
+        self._tray.showMessage(title or "ALDET", message or "ALDET needs your attention.", self._icon, 15000)
+
+    def bring_forward(self) -> None:
+        if self._win.isMinimized():
+            self._win.showNormal()
+        self._win.show()
+        self._win.raise_()
+        self._win.activateWindow()
+
+    def eventFilter(self, obj: QObject, event: QEvent) -> bool:
+        et = event.type()
+        if et == QEvent.Type.Show and isinstance(obj, QDialog) and obj.isWindow():
+            if isinstance(obj, QMessageBox):
+                text = re.sub(r"<[^>]+>", "", obj.text() or "").strip()
+                QTimer.singleShot(0, lambda t=obj.windowTitle(), m=text: self.request(t, m))
+            else:
+                QTimer.singleShot(0, lambda t=obj.windowTitle(): self.request(t, "ALDET is waiting for you."))
+        elif et == QEvent.Type.ApplicationActivate and self._tray is not None:
+            self._tray.hide()  # the user is back: the tray icon was only there for the notification
+        return False
+
+
 class MainWindow(QMainWindow):
     def __init__(self, app_icon: Optional[QIcon] = None) -> None:
         super().__init__()
@@ -680,6 +741,7 @@ class MainWindow(QMainWindow):
         self._fit_to_screen()
         if app_icon and not app_icon.isNull():
             self.setWindowIcon(app_icon)
+        self.attention = AttentionNotifier(self, app_icon or QApplication.windowIcon())
 
         self.proc: Optional[QProcess] = None
         self.pip_proc: Optional[QProcess] = None
@@ -4691,8 +4753,7 @@ class MainWindow(QMainWindow):
             self.cmb_ext_scope.setCurrentIndex(prev_scope)
 
     def _notify_extraction_done(self, saved: int, total: int, remaining: int) -> None:
-        QApplication.alert(self)  # flashes the taskbar entry if ALDET is in the background
-        box = QMessageBox(self)
+        box = QMessageBox(self)  # AttentionNotifier flashes the taskbar if ALDET is in the background
         box.setWindowTitle("Extraction Finished")
         box.setIcon(QMessageBox.Information)
         box.setText("✓ The extraction finished and everything is OK.")
@@ -4773,6 +4834,8 @@ class MainWindow(QMainWindow):
             self.ext_progress.setFormat(f"Stopped (code {exit_code}) — {counts}")
         self._set_saved_label()
         self.lbl_ext_eta.setText("")
+        # Outcomes that show no dialog (paused, stopped, daily limit...) still deserve a heads-up.
+        self.attention.request("ALDET — Extraction", self.ext_progress.format() or "The extraction stopped.")
         self._ext_pause_state = ""
         self.refresh_extract_page()
         self._refresh_top_ai_badge()
