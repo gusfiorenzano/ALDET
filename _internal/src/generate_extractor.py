@@ -1679,6 +1679,74 @@ def _compute_file_sha256(file_path: Path) -> str:
     return h.hexdigest()
 
 
+# ------------------------------------------------------------------------------
+# Article read cache (per project, shared by every spreadsheet)
+# ------------------------------------------------------------------------------
+# What the AI extracted from an article is kept in the project's state folder, keyed by the
+# exact bytes of the article and its supplements plus the extraction prompt. Any later
+# extraction in the project (a new spreadsheet, a reset, another run of the same prompt) reuses
+# it instead of asking the AI again. Only complete extractions are kept: a PARTIAL article is
+# always extracted again.
+ARTICLE_CACHE_DIR = Path("_internal/state/.article_cache")
+ARTICLE_CACHE_VERSION = "v1"
+USE_ARTICLE_CACHE = True
+
+
+def _article_cache_key(main_path: Path, supps: List[Path], system_prompt: str) -> Optional[str]:
+    try:
+        h = hashlib.sha256(ARTICLE_CACHE_VERSION.encode())
+        h.update(hashlib.sha256(system_prompt.encode("utf-8", errors="ignore")).digest())
+        h.update(_compute_file_sha256(main_path).encode())
+        for s in sorted(supps, key=lambda p: p.name):
+            h.update(b"|" + _compute_file_sha256(s).encode())
+        return h.hexdigest()
+    except OSError:
+        return None
+
+
+def load_cached_article(main_path: Path, supps: List[Path], system_prompt: str) -> Optional[Tuple[Dict[str, Any], str]]:
+    """(extraction, model used) saved for this article and prompt, or None."""
+    if not USE_ARTICLE_CACHE:
+        return None
+    key = _article_cache_key(main_path, supps, system_prompt)
+    if not key:
+        return None
+    try:
+        data = json.loads((ARTICLE_CACHE_DIR / f"{key}.json").read_text(encoding="utf-8"))
+        pdata = data.get("extraction")
+        if isinstance(pdata, dict) and (pdata.get("Screening") or pdata.get("Database")):
+            return pdata, str(data.get("model") or "")
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def save_cached_article(main_path: Path, supps: List[Path], system_prompt: str, pdata: Dict[str, Any], model_used: str) -> None:
+    """Keeps a complete extraction for later runs; never stops the extraction if it cannot."""
+    try:
+        db = pdata.get("Database") or []
+        identified = _to_int(pdata.get("_identified"))
+        if (identified and len(db) < identified) or (pdata.get("_truncated") and not identified):
+            return  # PARTIAL: not worth reusing
+        key = _article_cache_key(main_path, supps, system_prompt)
+        if not key:
+            return
+        ARTICLE_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "file": main_path.name,
+            "supplements": [s.name for s in supps],
+            "model": model_used,
+            "saved": datetime.datetime.now().isoformat(timespec="seconds"),
+            "extraction": pdata,
+        }
+        target = ARTICLE_CACHE_DIR / f"{key}.json"
+        tmp = target.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(payload, ensure_ascii=False, default=str), encoding="utf-8")
+        os.replace(tmp, target)
+    except Exception:
+        pass
+
+
 def extract_text_from_pdf(file_path: Path, max_chars: int = 160000, trim_references: Optional[bool] = None) -> str:
     do_trim = TRIM_PDF_REFERENCES if trim_references is None else bool(trim_references)
     cache_file: Optional[Path] = None
@@ -3885,10 +3953,13 @@ def main():
     parser.add_argument("--single-file", type=str, default=None)
     parser.add_argument("--trim-references", dest="trim_references", action="store_true", default=True)
     parser.add_argument("--no-trim-references", dest="trim_references", action="store_false")
+    parser.add_argument("--no-article-cache", dest="article_cache", action="store_false", default=True,
+                        help="Ask the AI again even for articles this project has already read with this prompt")
     args = parser.parse_args()
 
-    global TRIM_PDF_REFERENCES
+    global TRIM_PDF_REFERENCES, USE_ARTICLE_CACHE
     TRIM_PDF_REFERENCES = bool(args.trim_references)
+    USE_ARTICLE_CACHE = bool(args.article_cache)
 
     if args.audit_sample:
         sample_human_verification(excel_path=args.output, seed=args.audit_seed, percent=args.audit_percent)
@@ -3966,6 +4037,20 @@ def main():
     if args.max_articles and args.max_articles > 0:
         pending_papers = pending_papers[:args.max_articles]
 
+    # Articles this project already read with this same prompt (in any earlier run, for any
+    # spreadsheet) come from the article cache: no AI request, no tokens.
+    cached_hits: List[Tuple[Path, List[Path], Dict[str, Any], str]] = []
+    if USE_ARTICLE_CACHE:
+        still_pending = []
+        for mp in pending_papers:
+            supps_mp = list(main_to_supps.get(mp.name, []))
+            hit = load_cached_article(mp, supps_mp, system_prompt)
+            if hit:
+                cached_hits.append((mp, supps_mp, hit[0], hit[1]))
+            else:
+                still_pending.append(mp)
+        pending_papers = still_pending
+
     batches = build_smart_batches(pending_papers, main_to_supps, len(system_prompt), max(1, args.batch_size), args.max_batch_mb, args.max_batch_tokens)
 
     _banner(
@@ -3975,7 +4060,8 @@ def main():
     )
     print()
     print(f"    {_dim('AI Engine   ')} {_bold(args.provider.upper())} {_dim('→')} {_brand(args.model)}   {_dim('(Fallback: ' + (', '.join(fallback_list) if fallback_list else 'Disabled') + ')')}")
-    print(f"    {_dim('Queue       ')} {_ok(f'{already_done} done')}  {_dim('·')}  {_bold(f'{len(pending_papers)} queued')}  {_dim(f'({len(batches)} batch(es))')}")
+    print(f"    {_dim('Queue       ')} {_ok(f'{already_done} done')}  {_dim('·')}  {_bold(f'{len(pending_papers)} queued')}  {_dim(f'({len(batches)} batch(es))')}"
+          + (f"  {_dim('·')}  {_ok(f'{len(cached_hits)} already read (cache)')}" if cached_hits else ""))
     print(f"    {_dim('Output      ')} {args.output}  {_dim('(+ .csv copy)')}")
     workers = int(args.workers or 0)
     if workers <= 0:
@@ -3993,8 +4079,19 @@ def main():
     skipped_for_retry: List[Tuple[Path, List[Path]]] = []
     total_session_articles = len(pending_papers)
     total_batches = len(batches)
-    target_total = (already_done + total_session_articles) if (args.max_articles and args.max_articles > 0) else len(main_papers)
+    target_total = (already_done + total_session_articles + len(cached_hits)) if (args.max_articles and args.max_articles > 0) else len(main_papers)
     stop_reason = "completed"
+
+    if cached_hits:
+        print()
+        _log_step("Article cache", f"{len(cached_hits)} article(s) already read by this project with this prompt: reusing them (no AI request)")
+        for mp, supps_mp, pdata, model_c in cached_hits:
+            excel_manager.append_data(pdata, mp, supps_mp, model_used=(model_c or f"{args.provider} / {args.model}") + " (cache)")
+            rate_limiter.mark_processed(mp.name)
+            clear_failed_file(args.failed_file, mp.name)
+            already_done += 1
+        _log_ok(f"{len(cached_hits)} article(s) written from the cache · {already_done}/{target_total} articles saved")
+        print(_divider())
 
     def _overall_progress_line(done_batches: int) -> str:
         bar = render_progress_bar(already_done + processed_count, target_total)
@@ -4111,6 +4208,7 @@ def main():
                         skipped_for_retry.append((main_path, supps))
                         continue
                     _log_step("Step 3/3 · Saving", f"Writing '{sanitize_filename_for_upload(fn)}' to Excel & CSV...")
+                    save_cached_article(main_path, supps, system_prompt, json.loads(json.dumps(pdata, default=str)), model_used or f"{args.provider} / {args.model}")
                     excel_manager.append_data(pdata, main_path, supps, model_used=model_used or f"{args.provider} / {args.model}")
                     rate_limiter.mark_processed(fn)
                     clear_failed_file(args.failed_file, fn)
@@ -4143,6 +4241,7 @@ def main():
         if not single_ext:
             return False
         _log_step("Step 3/3 · Saving", f"Writing '{sanitize_filename_for_upload(fn)}' to Excel & CSV...")
+        save_cached_article(main_path, supps, system_prompt, json.loads(json.dumps(single_ext, default=str)), _TS.last_used_model or f"{args.provider} / {args.model}")
         excel_manager.append_data(single_ext, main_path, supps, model_used=_TS.last_used_model or f"{args.provider} / {args.model}")
         rate_limiter.mark_processed(fn)
         clear_failed_file(args.failed_file, fn)
@@ -4227,7 +4326,7 @@ def main():
     if stop_reason == "completed" and failed_session:
         stop_reason = "errors"
     all_completed = (len(main_papers) > 0 and remaining_total == 0 and not stopped_early)
-    pilot_completed = (bool(args.max_articles and args.max_articles > 0) and processed_count >= len(pending_papers) and processed_count > 0 and not stopped_early)
+    pilot_completed = (bool(args.max_articles and args.max_articles > 0) and processed_count >= len(pending_papers) and (processed_count + len(cached_hits)) > 0 and not stopped_early)
 
     elapsed_total = time.time() - session_start_t
     e_mins, e_secs = divmod(int(elapsed_total), 60)
@@ -4249,7 +4348,7 @@ def main():
     _banner(st_title, st_sub, badge=st_badge)
     print()
     print(f"    {_dim('Progress    ')} {render_progress_bar(len(main_papers) - remaining_total, len(main_papers))}")
-    print(f"    {_dim('This Run    ')} {_ok(f'{processed_count} extracted')}  {_dim('·')}  {_err(f'{len(failed_session)} failed') if failed_session else _dim('0 failed')}  {_dim('·')}  {_dim(f'{remaining_total} remaining')}  {_dim(f'· Elapsed {elapsed_str}')}")
+    print(f"    {_dim('This Run    ')} {_ok(f'{processed_count} extracted')}{_ok(f' + {len(cached_hits)} from cache') if cached_hits else ''}  {_dim('·')}  {_err(f'{len(failed_session)} failed') if failed_session else _dim('0 failed')}  {_dim('·')}  {_dim(f'{remaining_total} remaining')}  {_dim(f'· Elapsed {elapsed_str}')}")
     print(f"    {_dim('Output      ')} {args.output}  {_dim('(+ .csv copy)')}")
     if stop_reason != "completed" and remaining_total:
         print(f"    {_dim('Resume      ')} {_bold(f'{len(main_papers) - remaining_total}/{len(main_papers)} articles saved')}  {_dim(f'· the next run continues with the {remaining_total} remaining')}")

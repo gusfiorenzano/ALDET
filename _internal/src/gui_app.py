@@ -4116,7 +4116,19 @@ class MainWindow(QMainWindow):
         self.chk_trim_refs.setToolTip("Removes the References, Bibliography and Acknowledgments at the end of PDFs "
                                       "before sending them to the AI. Saves tokens without losing data.")
         self.chk_trim_refs.setChecked(True)
-        grid.addWidget(self.chk_trim_refs, 4, 0, 1, 4)
+        self.chk_article_cache = QCheckBox("Reuse articles already read in this project (no AI cost)")
+        self.chk_article_cache.setToolTip(
+            "ALDET keeps what the AI extracted from every article in this project, for any spreadsheet. "
+            "An article already read with the same prompt (same file, same supplements) is written from that "
+            "cache instead of being sent to the AI again. Uncheck it to make the AI read every article again."
+        )
+        self.chk_article_cache.setChecked(True)
+        trim_h = QHBoxLayout()
+        trim_h.addWidget(self.chk_trim_refs)
+        trim_h.addSpacing(18)
+        trim_h.addWidget(self.chk_article_cache)
+        trim_h.addStretch(1)
+        grid.addLayout(trim_h, 4, 0, 1, 4)
 
         self.spn_parallel = QSpinBox()
         self.spn_parallel.setRange(0, 8)
@@ -4239,7 +4251,7 @@ class MainWindow(QMainWindow):
     def _open_extract_result(self) -> None:
         p_str = self.cmb_ext_prompt.currentData()
         if p_str:
-            xlsx_n, _csv_n = launcher.get_expected_output_filenames(Path(p_str))
+            xlsx_n, _csv_n = launcher.get_current_output_filenames(Path(p_str))
             xlsx_p = launcher.RESULTS_DIR / xlsx_n
             if xlsx_n and xlsx_p.is_file():
                 _open_local_path(xlsx_p)
@@ -4257,10 +4269,14 @@ class MainWindow(QMainWindow):
             self.lbl_ext_output_file.setText("<span style='color:#94A3B8;'>No protocol selected.</span>")
             return
         p = Path(p_str)
-        xlsx_n, csv_n = launcher.get_expected_output_filenames(p)
+        xlsx_n, csv_n = launcher.get_current_output_filenames(p)
+        note = ""
+        if (launcher.RESULTS_DIR / xlsx_n).exists():
+            note = (" <span style='color:#94A3B8;'>· resuming adds to it; a new extraction (reset, or nothing "
+                    "saved yet) goes to a new file with a _2, _3... suffix and never overwrites it</span>")
         self.lbl_ext_output_file.setText(
             f"Results/<b>{html_escape(xlsx_n)}</b> <span style='color:#94A3B8;'>and the same table as "
-            f"{html_escape(Path(csv_n).suffix)}</span>"
+            f"{html_escape(Path(csv_n).suffix)}</span>{note}"
         )
 
     def refresh_extract_page(self) -> None:
@@ -4474,7 +4490,9 @@ class MainWindow(QMainWindow):
             self._ext_state_file = state_file
             self._ext_failed_file = failed_file
             self._ext_saved_n, self._ext_total_n = min(done_already, total_articles), total_articles
-            self._ext_output_name = launcher.get_expected_output_filenames(prompt_path)[0]
+            new_extraction = self.cmb_ext_mode.currentIndex() == 1 or done_already == 0
+            self._ext_output_name = launcher.choose_output_for_run(prompt_path, new_extraction)
+            self._update_extract_output_preview()
             self._set_saved_label("already saved before this run" if done_already else "")
             if total_articles > 0:
                 self.ext_progress.setRange(0, total_articles)
@@ -4485,6 +4503,7 @@ class MainWindow(QMainWindow):
                 )
             args = [
                 "--input-dir", str(launcher.ARTICLES_DIR),
+                "--output", str(launcher.RESULTS_DIR / self._ext_output_name),
                 "--state-file", str(state_file),
                 "--failed-file", str(failed_file),
                 "--provider", str(settings["provider"]),
@@ -4497,6 +4516,8 @@ class MainWindow(QMainWindow):
             if settings.get("base_url"):
                 args.extend(["--base-url", str(settings["base_url"])])
             args.append("--trim-references" if self.chk_trim_refs.isChecked() else "--no-trim-references")
+            if not self.chk_article_cache.isChecked():
+                args.append("--no-article-cache")
             args.extend(["--workers", str(self.spn_parallel.value())])
             if self.cmb_ext_mode.currentIndex() == 1:
                 args.append("--reset-state")
@@ -5441,8 +5462,9 @@ class MainWindow(QMainWindow):
         pdf_cache_dir = launcher.STATE_DIR / ".pdf_cache"
         cached_files = [f for f in pdf_cache_dir.glob("*.txt") if f.is_file()] if pdf_cache_dir.exists() else []
         n_up = launcher.count_reusable_article_reads()
-        self.btn_clear_pdf_cache.setEnabled(bool(cached_files) or launcher.get_article_upload_registry().exists())
-        self.btn_clear_pdf_cache.setText(f"Clear Article Read Cache ({len(cached_files)} text · {n_up} uploaded)")
+        n_ext = launcher.count_cached_article_extractions()
+        self.btn_clear_pdf_cache.setEnabled(bool(cached_files) or bool(n_ext) or launcher.get_article_upload_registry().exists())
+        self.btn_clear_pdf_cache.setText(f"Clear Article Read Cache ({len(cached_files)} text · {n_up} uploaded · {n_ext} extracted)")
 
         self.txt_dev_log.setPlainText(diagnostics.read_recent_error_log())
 
@@ -5452,15 +5474,19 @@ class MainWindow(QMainWindow):
         registry = launcher.get_article_upload_registry()
         if registry.exists():
             cached_files.append(registry)
+        art_cache_dir = launcher.STATE_DIR / ".article_cache"
+        if art_cache_dir.is_dir():
+            cached_files.extend(f for f in art_cache_dir.glob("*.json") if f.is_file())
         if not cached_files:
             QMessageBox.information(self, "Read Cache Empty", "No article has been read and cached for this project yet.")
             return
         ans = QMessageBox.question(
             self,
             "Clear Article Read Cache",
-            "Forget every article this project has already read (converted texts and the record of uploaded "
-            "files)? The next extraction, with any prompt, reads and sends every article again.\n\n"
-            "Your original files in Articles/ are NOT touched.",
+            "Forget every article this project has already read (converted texts, the record of uploaded "
+            "files and the data the AI already extracted)? The next extraction, with any prompt, reads, sends "
+            "and extracts every article again.\n\n"
+            "Spreadsheets in Results/ and your original files in Articles/ are NOT touched.",
             QMessageBox.Yes | QMessageBox.No,
         )
         if ans == QMessageBox.Yes:

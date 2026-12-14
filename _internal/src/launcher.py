@@ -379,6 +379,49 @@ def get_prompt_failed_file(prompt_path: Path) -> Path:
     return STATE_DIR / f"failed_{_prompt_state_stem(prompt_path)}.json"
 
 
+def _get_prompt_output_record(prompt_path: Path) -> Path:
+    """Remembers which spreadsheet in Results/ the prompt's current extraction writes to."""
+    return STATE_DIR / f"output_{_prompt_state_stem(prompt_path)}.json"
+
+
+def get_current_output_filenames(prompt_path: Path) -> Tuple[str, str]:
+    """(xlsx_name, csv_name) of the spreadsheet the prompt's current extraction writes to: the one
+    chosen when it started (it may carry a _2, _3... suffix), or the prompt's own name."""
+    try:
+        name = Path(str(json.loads(_get_prompt_output_record(prompt_path).read_text(encoding="utf-8")).get("xlsx", ""))).name
+    except Exception:
+        name = ""
+    if name.lower().endswith(".xlsx"):
+        return name, Path(name).with_suffix(".csv").name
+    return get_expected_output_filenames(prompt_path)
+
+
+def choose_output_for_run(prompt_path: Path, new_extraction: bool) -> str:
+    """Spreadsheet name (in Results/) for a run. Resuming keeps writing to the current one; a new
+    extraction never overwrites an existing spreadsheet: it gets the next free name (Name_2.xlsx...)."""
+    if not new_extraction:
+        cur = get_current_output_filenames(prompt_path)[0]
+        _write_private_file(_get_prompt_output_record(prompt_path), json.dumps({"xlsx": cur}))
+        return cur
+    base_xlsx, _csv = get_expected_output_filenames(prompt_path)
+    stem = Path(base_xlsx).stem
+
+    def _taken(xlsx: str) -> bool:
+        return any((RESULTS_DIR / n).exists() for n in (xlsx, Path(xlsx).with_suffix(".csv").name))
+
+    name, n = base_xlsx, 2
+    while _taken(name):
+        name, n = f"{stem}_{n}.xlsx", n + 1
+    _write_private_file(_get_prompt_output_record(prompt_path), json.dumps({"xlsx": name}))
+    return name
+
+
+def count_cached_article_extractions() -> int:
+    """Articles whose AI extraction this project keeps (any prompt, any spreadsheet)."""
+    d = STATE_DIR / ".article_cache"
+    return sum(1 for f in d.glob("*.json") if f.is_file()) if d.is_dir() else 0
+
+
 def get_expected_output_filenames(prompt_path: Path) -> Tuple[str, str]:
     """Returns the exact (xlsx_name, csv_name) that will be generated in Results/ for a prompt."""
     xlsx_name = ""
