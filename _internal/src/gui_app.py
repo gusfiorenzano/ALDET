@@ -4243,6 +4243,18 @@ class MainWindow(QMainWindow):
         grid.addWidget(par_lbl, 5, 0)
         grid.addWidget(self.spn_parallel, 5, 1, Qt.AlignLeft)
 
+        self.cmb_ext_dup = FitComboBox()
+        for label, key in (("Skip it (no AI cost)", "skip"), ("Replace its rows", "replace"),
+                           ("Keep both (new version)", "version")):
+            self.cmb_ext_dup.addItem(label, key)
+        self.cmb_ext_dup.setToolTip(
+            "An article that is already in the spreadsheet (same file, DOI or title): skip it, replace the rows "
+            "written before, or keep both (the new extraction is written as a new article). If you resume a "
+            "spreadsheet that already has some of the articles, ALDET also asks before starting."
+        )
+        grid.addWidget(QLabel("Already in spreadsheet:"), 5, 2)
+        grid.addWidget(self.cmb_ext_dup, 5, 3)
+
         grid.setColumnStretch(1, 1)
         grid.setColumnStretch(3, 1)
         lay.addWidget(cfg_card)
@@ -4519,6 +4531,128 @@ class MainWindow(QMainWindow):
             f"{'▾ Hide' if self.ext_log.isVisible() else '▸ Show'} Detailed Log ({n_lines} lines)"
         )
 
+    def _pending_article_count(self, state_file: Path, done_already: int) -> int:
+        """Main articles this run will send to the AI (before the article cache, which costs nothing)."""
+        mains = [f for f in launcher._list_input_article_files(launcher.ARTICLES_DIR)
+                 if not aldet_shared.is_supplement_name(f.name)]
+        scope_idx = self.cmb_ext_scope.currentIndex()
+        if scope_idx == 2:
+            return launcher.get_failed_count(launcher.get_prompt_failed_file(Path(self.cmb_ext_prompt.currentData())))
+        n = max(0, len(mains) - done_already)
+        return min(n, self.spn_pilot_n.value()) if scope_idx == 1 else n
+
+    def _confirm_model_and_cost(self, settings: Dict[str, Any], articles: int) -> Optional[Dict[str, Any]]:
+        """Shows requests, tokens and days each model of the provider needs for this run, and lets the
+        user pick the model. Returns the settings for the run (model and rates updated), or None."""
+        if articles <= 0:
+            return settings
+        provider, plan = settings["provider"], settings.get("plan", "free")
+        models = [m for m, _d in launcher.PROVIDERS.get(provider, {}).get("models", [])]
+        if settings["model"] not in models:
+            models.insert(0, settings["model"])
+        avg, n_seen = launcher.average_records_per_article()
+        usage = launcher.get_today_api_usage_summary(settings)
+        rows = launcher.estimate_extraction_cost(provider, plan, models, articles, avg, usage.get("requests_today", 0))
+        custom_plan = plan not in launcher.PROVIDERS.get(provider, {}).get("plans", {})
+
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Before Starting: Model and Cost")
+        v = QVBoxLayout(dlg)
+        basis = (f"{avg:.0f} records per article on average in this project's earlier extractions ({n_seen} articles)"
+                 if n_seen else f"about {launcher.EST_DEFAULT_RECORDS} records per article (no earlier extraction yet)")
+        info = QLabel(
+            f"<b>{articles} article(s)</b> will be sent to the AI. With {basis}, each article takes about "
+            f"<b>{rows[0]['per_article']} requests</b>: the record list, a completeness check, the records in "
+            f"groups of {launcher.EST_RECORDS_PER_CALL} and the Evidence in groups of {launcher.EST_EVIDENCE_PER_CALL}. "
+            f"That is about <b>{rows[0]['requests']:,} requests</b> and <b>{rows[0]['tokens'] / 1e6:.1f} million input "
+            f"tokens</b> (estimate). Articles already read with this prompt come from the cache and cost nothing.<br>"
+            f"Already used today: {usage.get('requests_today', 0)} request(s). Paid plans charge per token: check "
+            f"your provider's price list."
+            + ("<br><i>Custom plan: the times use your own rate limits for the current model.</i>" if custom_plan else "")
+        )
+        info.setWordWrap(True)
+        info.setTextFormat(Qt.RichText)
+        v.addWidget(info)
+        tbl = QTableWidget(len(rows), 4)
+        tbl.setHorizontalHeaderLabels(["Model", "Daily quota (requests)", "Days needed", "Minimum time at your RPM/TPM"])
+        tbl.setSelectionBehavior(QAbstractItemView.SelectRows)
+        tbl.setSelectionMode(QAbstractItemView.SingleSelection)
+        tbl.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        tbl.verticalHeader().setVisible(False)
+        for i, r in enumerate(rows):
+            rpd = settings.get("rpd") if (custom_plan and r["model"] == settings["model"]) else r["rpd"]
+            days = r["days"] if not custom_plan else max(1, -(-r["requests"] // max(1, int(rpd or 1))))
+            mins = r["minutes"]
+            label = r["model"] + ("  (current)" if r["model"] == settings["model"] else "")
+            for j, val in enumerate([label, f"{rpd:,}", str(days) + (" (today)" if days == 1 else ""),
+                                     f"{mins // 60} h {mins % 60:02d} min" if mins >= 60 else f"{mins} min"]):
+                tbl.setItem(i, j, QTableWidgetItem(val))
+            if r["model"] == settings["model"]:
+                tbl.selectRow(i)
+        tbl.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
+        tbl.horizontalHeader().setStretchLastSection(True)
+        v.addWidget(tbl)
+        note = QLabel("Stronger models extract more records and values but usually have smaller free quotas. "
+                      "The model you pick is used for this run only; the AI & API Key step keeps your default.")
+        note.setWordWrap(True)
+        note.setObjectName("Muted")
+        v.addWidget(note)
+        btns = QHBoxLayout()
+        btns.addStretch(1)
+        b_cancel = QPushButton("Cancel")
+        b_ok = QPushButton("Start with Selected Model")
+        b_ok.setObjectName("PrimaryBtn")
+        b_cancel.clicked.connect(dlg.reject)
+        b_ok.clicked.connect(dlg.accept)
+        btns.addWidget(b_cancel)
+        btns.addWidget(b_ok)
+        v.addLayout(btns)
+        dlg.resize(760, 420)
+        if dlg.exec() != QDialog.Accepted:
+            return None
+        sel = tbl.selectionModel().selectedRows()
+        chosen = rows[sel[0].row()] if sel else rows[0]
+        run_settings = dict(settings)
+        if chosen["model"] != settings["model"]:
+            run_settings["model"] = chosen["model"]
+            run_settings["fallback_models"] = [m for m in settings.get("fallback_models", []) if m != chosen["model"]]
+            if not custom_plan:
+                run_settings.update(chosen["rates"])
+        return run_settings
+
+    def _ask_about_duplicates(self, prompt_path: Path, state_file: Path) -> bool:
+        """Resuming a spreadsheet that already holds some of the articles still to extract: ask what to do.
+        Returns False if the user cancels."""
+        out_xlsx = launcher.RESULTS_DIR / launcher.get_current_output_filenames(prompt_path)[0]
+        in_sheet = launcher.articles_in_output(out_xlsx)
+        if not in_sheet:
+            return True
+        try:
+            done = set(json.loads(state_file.read_text(encoding="utf-8")).get("processed_files", {}))
+        except Exception:
+            done = set()
+        clash = [f.name for f in launcher._list_input_article_files(launcher.ARTICLES_DIR)
+                 if f.name in in_sheet and f.name not in done]
+        if not clash:
+            return True
+        box = QMessageBox(self)
+        box.setWindowTitle("Articles Already in the Spreadsheet")
+        box.setIcon(QMessageBox.Question)
+        shown = "\n".join(f"• {n} ({in_sheet[n]})" for n in clash[:8]) + (f"\n• ... and {len(clash) - 8} more" if len(clash) > 8 else "")
+        box.setText(f"{len(clash)} article(s) to extract are already in {out_xlsx.name}:\n\n{shown}\n\nWhat should ALDET do with them?")
+        b_skip = box.addButton("Skip them", QMessageBox.AcceptRole)
+        b_rep = box.addButton("Replace their rows", QMessageBox.AcceptRole)
+        b_ver = box.addButton("Keep both", QMessageBox.AcceptRole)
+        box.addButton(QMessageBox.Cancel)
+        box.setDefaultButton(b_skip)
+        box.exec()
+        clicked = box.clickedButton()
+        key = {b_skip: "skip", b_rep: "replace", b_ver: "version"}.get(clicked)
+        if not key:
+            return False
+        self.cmb_ext_dup.setCurrentIndex(max(0, self.cmb_ext_dup.findData(key)))
+        return True
+
     def action_start_extraction(self) -> None:
         if self.proc and self.proc.state() != QProcess.NotRunning:
             return
@@ -4562,6 +4696,15 @@ class MainWindow(QMainWindow):
                 )
                 self.switch_page(PAGE_ARTICLES)
                 return
+
+            state_file0 = launcher.get_prompt_state_file(prompt_path)
+            done0 = 0 if self.cmb_ext_mode.currentIndex() == 1 else launcher.get_resume_count(state_file0)
+            if self.cmb_ext_mode.currentIndex() == 0 and done0 > 0 and not self._ask_about_duplicates(prompt_path, state_file0):
+                return
+            run_settings = self._confirm_model_and_cost(settings, self._pending_article_count(state_file0, done0))
+            if run_settings is None:
+                return
+            settings = run_settings
 
             self.ext_log.clear()
             diagnostics.ensure_logs_dir()
@@ -4619,6 +4762,7 @@ class MainWindow(QMainWindow):
             if not self.chk_article_cache.isChecked():
                 args.append("--no-article-cache")
             args.extend(["--workers", str(self.spn_parallel.value())])
+            args.extend(["--on-duplicate", str(self.cmb_ext_dup.currentData() or "skip")])
             if self.cmb_ext_mode.currentIndex() == 1:
                 args.append("--reset-state")
             scope_idx = self.cmb_ext_scope.currentIndex()

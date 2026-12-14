@@ -422,6 +422,112 @@ def count_cached_article_extractions() -> int:
     return sum(1 for f in d.glob("*.json") if f.is_file()) if d.is_dir() else 0
 
 
+# Requests the extractor makes per article (see generate_extractor): record list, completeness
+# check, records RECORDS_PER_CALL at a time, Evidence EVIDENCE_PER_CALL records at a time, and
+# about one schema correction every few articles.
+EST_RECORDS_PER_CALL = 8
+EST_EVIDENCE_PER_CALL = 5
+EST_DEFAULT_RECORDS = 10
+EST_TOKENS_PER_ARTICLE = 25000  # article + supplements + prompt sent with each request (typical)
+
+
+def plan_rates(provider: str, plan: str, model: str) -> Dict[str, int]:
+    """RPM/TPM/RPD of a model on a plan (the plan's default when the model has no own entry)."""
+    plans = PROVIDERS.get(provider, {}).get("plans", {})
+    rates = plans.get(plan, {}).get("rates") or {}
+    r = rates.get(model) or rates.get("_default") or {"rpm": 6, "tpm": 180000, "rpd": 450}
+    return {"rpm": int(r["rpm"]), "tpm": int(r["tpm"]), "rpd": int(r["rpd"])}
+
+
+def average_records_per_article() -> Tuple[float, int]:
+    """(average records per included article, articles counted) from this project's spreadsheets in
+    Results/, or (EST_DEFAULT_RECORDS, 0) when nothing was extracted yet."""
+    total, n = 0, 0
+    try:
+        import openpyxl
+        for x in sorted(RESULTS_DIR.glob("*.xlsx"))[-5:]:
+            try:
+                wb = openpyxl.load_workbook(x, read_only=True)
+            except Exception:
+                continue
+            try:
+                if "Screening" not in wb.sheetnames:
+                    continue
+                rows = wb["Screening"].iter_rows(values_only=True)
+                hdr = list(next(rows, []) or [])
+                if "Records_Extracted" not in hdr:
+                    continue
+                ri = hdr.index("Records_Extracted")
+                ti = hdr.index("Document_Type") if "Document_Type" in hdr else None
+                ci = hdr.index("Screening_Category") if "Screening_Category" in hdr else None
+                for r in rows:
+                    if ti is not None and "supplementary" in str(r[ti] or "").lower():
+                        continue
+                    if ci is not None and str(r[ci] or "").strip().lower() != "included":
+                        continue
+                    try:
+                        total += int(float(r[ri]))
+                        n += 1
+                    except (TypeError, ValueError):
+                        continue
+            finally:
+                wb.close()
+    except ImportError:
+        pass
+    return ((total / n) if n else float(EST_DEFAULT_RECORDS)), n
+
+
+def estimate_extraction_cost(provider: str, plan: str, models: List[str], articles: int,
+                             avg_records: float, used_today: int = 0) -> List[Dict[str, Any]]:
+    """Requests, tokens and time an extraction needs with each model (estimates, shown before a run)."""
+    import math
+    r = max(1.0, float(avg_records))
+    per_article = 2 + math.ceil(r / EST_RECORDS_PER_CALL) + math.ceil(r / EST_EVIDENCE_PER_CALL) + 0.3
+    requests = int(math.ceil(per_article * max(0, articles)))
+    tokens = requests * EST_TOKENS_PER_ARTICLE
+    out = []
+    for m in models:
+        rt = plan_rates(provider, plan, m)
+        left_today = max(0, rt["rpd"] - int(used_today))
+        days = 1 if requests <= left_today else 1 + math.ceil((requests - left_today) / max(1, rt["rpd"]))
+        minutes = max(requests / max(1, rt["rpm"]), tokens / max(1, rt["tpm"]))
+        out.append({"model": m, "requests": requests, "tokens": tokens, "per_article": round(per_article, 1),
+                    "rpd": rt["rpd"], "rpm": rt["rpm"], "days": days, "minutes": int(math.ceil(minutes)), "rates": rt})
+    return out
+
+
+def articles_in_output(xlsx_path: Path) -> Dict[str, str]:
+    """{main article filename: Article_ID} already written to a spreadsheet (duplicates excluded)."""
+    out: Dict[str, str] = {}
+    if not xlsx_path.is_file():
+        return out
+    try:
+        import openpyxl
+        wb = openpyxl.load_workbook(xlsx_path, read_only=True)
+    except Exception:
+        return out
+    try:
+        if "Screening" not in wb.sheetnames:
+            return out
+        rows = wb["Screening"].iter_rows(values_only=True)
+        hdr = list(next(rows, []) or [])
+        if "Filename" not in hdr or "Article_ID" not in hdr:
+            return out
+        fi, ai = hdr.index("Filename"), hdr.index("Article_ID")
+        ti = hdr.index("Document_Type") if "Document_Type" in hdr else None
+        ci = hdr.index("Screening_Category") if "Screening_Category" in hdr else None
+        for r in rows:
+            if ti is not None and "supplementary" in str(r[ti] or "").lower():
+                continue
+            if ci is not None and str(r[ci] or "").strip().lower() == "duplicate":
+                continue
+            if r[fi] and r[ai]:
+                out.setdefault(str(r[fi]).strip(), str(r[ai]).strip())
+    finally:
+        wb.close()
+    return out
+
+
 def get_expected_output_filenames(prompt_path: Path) -> Tuple[str, str]:
     """Returns the exact (xlsx_name, csv_name) that will be generated in Results/ for a prompt."""
     xlsx_name = ""
