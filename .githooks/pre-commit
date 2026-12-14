@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+# ALDET pre-commit check: staged Python files must compile and the app's
+# self-test (every component imports) must pass. About 2 seconds.
+# Turn on once per clone:   git config core.hooksPath .githooks
+# Skip once (not advised):  git commit --no-verify
+set -u
+cd "$(git rev-parse --show-toplevel)" || exit 1
+
+staged_py=$(git diff --cached --name-only --diff-filter=ACMR -- '*.py' '*.spec')
+staged_any=$(git diff --cached --name-only --diff-filter=ACMR)
+
+# Never commit secrets or research data by accident (.gitignore can be bypassed with -f).
+if printf '%s\n' "$staged_any" | grep -Eq '(^|/)\.env$|(^|/)\.env\.[^e]|^Projects/[^.]'; then
+  echo "[pre-commit] Refused: a .env file or Projects/ data is staged:" >&2
+  printf '%s\n' "$staged_any" | grep -E '(^|/)\.env$|(^|/)\.env\.[^e]|^Projects/[^.]' | sed 's/^/  /' >&2
+  exit 1
+fi
+
+[ -z "$staged_py" ] && exit 0
+
+for candidate in .venv/bin/python .venv/Scripts/python.exe python3 python; do
+  if command -v "$candidate" >/dev/null 2>&1 || [ -x "$candidate" ]; then PY=$candidate; break; fi
+done
+if [ -z "${PY:-}" ]; then
+  echo "[pre-commit] No Python found: skipping the checks." >&2
+  exit 0
+fi
+
+echo "[pre-commit] Compiling staged Python files ..."
+py_only=$(printf '%s\n' "$staged_py" | grep '\.py$' || true)
+if [ -n "$py_only" ]; then
+  # shellcheck disable=SC2086
+  "$PY" -m py_compile $py_only || { echo "[pre-commit] Syntax error: commit stopped." >&2; exit 1; }
+fi
+
+echo "[pre-commit] Running the ALDET self-test ..."
+if ! QT_QPA_PLATFORM=offscreen "$PY" _internal/src/aldet_app.py --aldet-self-test; then
+  echo "[pre-commit] Self-test failed: commit stopped (see the lines above)." >&2
+  exit 1
+fi

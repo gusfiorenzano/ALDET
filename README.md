@@ -105,6 +105,15 @@ python _internal/bin/build_release.py
 
 Any Python 3.9+ works, conda included: the script builds inside its own clean environment (`build/venv-<platform>`, created and filled from `_internal/requirements-build.txt` on the first run), so packages from your main environment never end up in the executable. The result goes to `release/` together with its `.sha256` file, after a self-test (`--aldet-self-test`) confirms every bundled component loads.
 
+### Pre-commit check
+Turn it on once per clone:
+
+```bash
+git config core.hooksPath .githooks
+```
+
+Before each commit that touches Python, `.githooks/pre-commit` compiles the staged files and runs the self-test from source (about 2 seconds); it also refuses a staged `.env` file or `Projects/` data. `git commit --no-verify` skips it once.
+
 ### Branch workflow
 - `main` holds released code only. It changes only through a pull request from `develop`, and each merge publishes a release (see below).
 - `develop` is the everyday base. Small changes can go straight to it.
@@ -112,9 +121,9 @@ Any Python 3.9+ works, conda included: the script builds inside its own clean en
 
 ### Publishing a release
 Work happens on `develop`; `main` only receives merges from `develop`.
-1. On `develop`, update `APP_VERSION_NUMBER` / `APP_RELEASE_STAGE` in `_internal/src/launcher.py` and the "What's New" section above.
+1. On `develop`, update `APP_VERSION_NUMBER` / `APP_RELEASE_STAGE` in `_internal/src/launcher.py` and rename `## Unreleased` above to `## What's New in v<version> (<Stage>)`. `python _internal/bin/changelog.py draft` lists the commits since the last release as bullets to start from.
 2. Open a pull request from `develop` into `main` and merge it.
-3. GitHub Actions builds the Windows `.exe` and the Linux `.tar.gz` and publishes them as release `v<version>-<stage>` (e.g. `v2.5.0-beta`). If that release already exists, nothing is published, so bump the version to release again.
+3. GitHub Actions builds the Windows `.exe` and the Linux `.tar.gz` and publishes them as release `v<version>-<stage>` (e.g. `v2.5.0-beta`), with that README section as the release text (`changelog.py notes`). If that release already exists, nothing is published, so bump the version to release again.
 
 ---
 
