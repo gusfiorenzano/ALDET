@@ -1771,8 +1771,14 @@ class MainWindow(QMainWindow):
         btn_folder = QPushButton("Open Folder")
         btn_folder.setToolTip("You can also copy files straight into this folder.")
         btn_folder.clicked.connect(lambda: _open_local_path(launcher.ARTICLES_DIR))
+        btn_find = QPushButton("Find Articles Online...")
+        btn_find.setToolTip(
+            "Search Europe PMC, PubMed and OpenAlex, download the open-access PDFs and supplementary files, "
+            "and get the paywalled ones through CAPES / your institution.")
+        btn_find.clicked.connect(self.action_find_articles)
         dl.addWidget(d_txt, 1)
         dl.addWidget(btn_add)
+        dl.addWidget(btn_find)
         dl.addWidget(btn_folder)
         drop.files_dropped.connect(self._add_article_paths)
         lay.addWidget(drop)
@@ -1833,6 +1839,14 @@ class MainWindow(QMainWindow):
         self.tbl_articles.cellDoubleClicked.connect(self._open_article_row)
         lay.addWidget(self.tbl_articles, 1)
         return container
+
+    def action_find_articles(self) -> None:
+        from article_search_dialog import ArticleSearchDialog
+        dlg = ArticleSearchDialog(self)
+        self._polish_interaction(dlg)
+        dlg.exec()
+        if dlg.changed_files:
+            self.refresh_articles_page()
 
     def refresh_articles_page(self) -> None:
         files = sorted(launcher._list_input_article_files(launcher.ARTICLES_DIR), key=lambda p: p.name.lower())

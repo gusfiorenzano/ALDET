@@ -1,0 +1,656 @@
+"""
+ALDET · "Find Articles Online" (Step 04 · Articles): search Europe PMC, PubMed and OpenAlex,
+download the open-access PDFs and supplementary files, and fetch the paywalled ones through
+CAPES / the institution: ALDET opens each article in the browser and moves the file the
+researcher downloads from the Downloads folder into the project, with the right name.
+"""
+
+import json
+from dataclasses import asdict
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+from PySide6.QtCore import QStandardPaths, Qt, QThread, QTimer, QUrl, Signal
+from PySide6.QtGui import QDesktopServices
+from PySide6.QtWidgets import (
+    QAbstractItemView, QCheckBox, QDialog, QFileDialog, QFormLayout, QFrame, QHBoxLayout, QHeaderView,
+    QLabel, QLineEdit, QMessageBox, QPushButton, QSpinBox, QTableWidget, QTableWidgetItem, QVBoxLayout,
+    QWidget,
+)
+
+import article_finder as af
+import launcher
+
+SETTINGS_FILE_NAME = "article_finder.json"
+LAST_SEARCH_FILE_NAME = "last_article_search.json"
+
+ST_IN_PROJECT = "In project"
+ST_CAPES = "Get via CAPES"
+ST_SKIPPED = "Skipped"
+STATUS_LABELS = {
+    "downloaded": ST_IN_PROJECT,
+    "capes": ST_IN_PROJECT,
+    "not_open_access": ST_CAPES,
+    "skipped": ST_SKIPPED,
+}
+COL_USE, COL_TITLE, COL_AUTHORS, COL_YEAR, COL_JOURNAL, COL_FOUND, COL_ACCESS, COL_STATUS = range(8)
+
+
+def _settings_path() -> Path:
+    return launcher.GLOBAL_STATE_DIR / SETTINGS_FILE_NAME
+
+
+def load_finder_settings() -> Dict[str, Any]:
+    try:
+        d = json.loads(_settings_path().read_text(encoding="utf-8"))
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_finder_settings(d: Dict[str, Any]) -> None:
+    _settings_path().parent.mkdir(parents=True, exist_ok=True)
+    _settings_path().write_text(json.dumps(d, indent=1), encoding="utf-8")
+
+
+class _SearchThread(QThread):
+    progress = Signal(str)
+    done = Signal(object, object, object)  # articles, summary, error
+
+    def __init__(self, query: str, dbs: List[str], limit: int, openalex_key: str) -> None:
+        super().__init__()
+        self.query, self.dbs, self.limit, self.key = query, dbs, limit, openalex_key
+
+    def run(self) -> None:
+        try:
+            arts, summ = af.search(self.query, self.dbs, self.limit, self.key, progress=self.progress.emit)
+            self.done.emit(arts, summ, None)
+        except Exception as e:
+            self.done.emit(None, None, e)
+
+
+class _DownloadThread(QThread):
+    progress = Signal(str)
+    one_done = Signal(str, object)  # article key, result dict
+    finished_all = Signal()
+
+    def __init__(self, articles: List[af.Article], folder: Path, email: str) -> None:
+        super().__init__()
+        self.articles, self.folder, self.email = articles, folder, email
+        self.cancelled = False
+
+    def run(self) -> None:
+        taken: set = set()
+        for i, a in enumerate(self.articles, 1):
+            if self.cancelled:
+                break
+            self.progress.emit(f"{i}/{len(self.articles)} · {a.citation()[:90]}")
+            try:
+                res = af.download_open_access(a, self.folder, self.email, taken=taken,
+                                              progress=lambda m, i=i: self.progress.emit(
+                                                  f"{i}/{len(self.articles)} · {m}"))
+            except Exception as e:  # one bad article must not stop the batch
+                res = {"status": "not_open_access", "file": "", "supplements": [], "source": "",
+                       "error": str(e)[:200]}
+            self.one_done.emit(a.key(), res)
+        self.finished_all.emit()
+
+
+class ArticleSearchDialog(QDialog):
+    def __init__(self, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Find Articles Online")
+        self.resize(1250, 780)
+        self.settings = load_finder_settings()
+        self.articles: List[af.Article] = []
+        self.registry: Dict[str, Any] = af.load_registry(launcher.STATE_DIR)
+        self._search_thread: Optional[_SearchThread] = None
+        self._dl_thread: Optional[_DownloadThread] = None
+        self.changed_files = False
+        # CAPES mode
+        self.capes_queue: List[af.Article] = []
+        self.capes_current: Optional[af.Article] = None
+        self.capes_main_file = ""
+        self.watcher: Optional[af.DownloadWatcher] = None
+        self.watch_timer = QTimer(self)
+        self.watch_timer.setInterval(1500)
+        self.watch_timer.timeout.connect(self._poll_downloads)
+
+        lay = QVBoxLayout(self)
+        lay.setSpacing(10)
+        intro = QLabel(
+            "Search the databases, tick the articles you want and click <b>Download Open Access</b>: "
+            "ALDET downloads the free PDFs and their supplementary files legally (PubMed Central, "
+            "publisher open-access links, Unpaywall). The paywalled ones go to <b>Get the Rest via CAPES</b>: "
+            "ALDET opens each article in your browser; you download it with your CAFe login and ALDET moves "
+            "the file into the project with the right name. Each search is logged in the project's "
+            "<i>Search</i> folder (for the PRISMA flow diagram)."
+        )
+        intro.setWordWrap(True)
+        intro.setTextFormat(Qt.RichText)
+        lay.addWidget(intro)
+
+        # --- search bar
+        row = QHBoxLayout()
+        self.ed_query = QLineEdit(self.settings.get("last_query", ""))
+        self.ed_query.setPlaceholderText('e.g.  creatine AND (sarcopenia OR "muscle mass") AND elderly')
+        self.ed_query.returnPressed.connect(self.action_search)
+        row.addWidget(self.ed_query, 1)
+        self.chk_db: Dict[str, QCheckBox] = {}
+        chosen = self.settings.get("databases") or list(af.DATABASES)
+        for db in af.DATABASES:
+            c = QCheckBox(db)
+            c.setChecked(db in chosen)
+            self.chk_db[db] = c
+            row.addWidget(c)
+        row.addWidget(QLabel("Max per database:"))
+        self.sp_limit = QSpinBox()
+        self.sp_limit.setRange(10, 5000)
+        self.sp_limit.setSingleStep(50)
+        self.sp_limit.setValue(int(self.settings.get("limit", 200)))
+        row.addWidget(self.sp_limit)
+        self.btn_search = QPushButton("Search")
+        self.btn_search.setObjectName("PrimaryBtn")
+        self.btn_search.clicked.connect(self.action_search)
+        row.addWidget(self.btn_search)
+        self.btn_opts = QPushButton("Access Settings ▾")
+        self.btn_opts.setCheckable(True)
+        self.btn_opts.toggled.connect(lambda on: self.opts.setVisible(on))
+        row.addWidget(self.btn_opts)
+        lay.addLayout(row)
+
+        tip = QLabel(
+            "Each database understands AND, OR, NOT, quotes and parentheses. PubMed also accepts field tags "
+            "such as <i>[tiab]</i> or <i>[MeSH]</i>; use the same words in all of them."
+        )
+        tip.setObjectName("Muted")
+        tip.setTextFormat(Qt.RichText)
+        tip.setWordWrap(True)
+        lay.addWidget(tip)
+
+        # --- access settings
+        self.opts = QFrame()
+        self.opts.setFrameShape(QFrame.StyledPanel)
+        form = QFormLayout(self.opts)
+        self.ed_email = QLineEdit(self.settings.get("email", ""))
+        self.ed_email.setPlaceholderText("your e-mail: Unpaywall asks for it to find more free PDFs (optional)")
+        form.addRow("E-mail for Unpaywall:", self.ed_email)
+        self.ed_oa_key = QLineEdit(self.settings.get("openalex_key", ""))
+        self.ed_oa_key.setEchoMode(QLineEdit.Password)
+        self.ed_oa_key.setPlaceholderText("optional free key from openalex.org/settings/api (more searches per day)")
+        form.addRow("OpenAlex API key:", self.ed_oa_key)
+        self.ed_proxy = QLineEdit(self.settings.get("proxy_prefix", ""))
+        self.ed_proxy.setPlaceholderText("e.g. https://ezNN.periodicos.capes.gov.br/login?url=   (leave empty on campus)")
+        self.ed_proxy.setToolTip(
+            "Off campus, CAPES gives access through your institution's proxy. Log in on the CAPES portal "
+            "with CAFe, open any article there and copy the start of the address up to 'login?url=' "
+            "(or the part before the publisher's address). Use {url} or {doi} to place the article "
+            "anywhere in the link. On the campus network leave it empty: access is by IP."
+        )
+        form.addRow("Institution proxy link:", self.ed_proxy)
+        drow = QHBoxLayout()
+        self.ed_dl = QLineEdit(self.settings.get("downloads_dir", "") or
+                               QStandardPaths.writableLocation(QStandardPaths.DownloadLocation))
+        b = QPushButton("Choose...")
+        b.clicked.connect(self._choose_downloads)
+        drow.addWidget(self.ed_dl, 1)
+        drow.addWidget(b)
+        form.addRow("Browser's Downloads folder:", drow)
+        self.opts.setVisible(False)
+        lay.addWidget(self.opts)
+
+        # --- results
+        self.lbl_summary = QLabel("")
+        self.lbl_summary.setObjectName("SectionLabel")
+        self.lbl_summary.setWordWrap(True)
+        self.lbl_summary.setTextFormat(Qt.RichText)
+        lay.addWidget(self.lbl_summary)
+
+        self.tbl = QTableWidget(0, 8)
+        self.tbl.setHorizontalHeaderLabels(["Use", "Title", "Authors", "Year", "Journal", "Found in", "Access", "Status"])
+        self.tbl.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.tbl.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.tbl.setAlternatingRowColors(True)
+        self.tbl.verticalHeader().setVisible(False)
+        self.tbl.setWordWrap(False)
+        self.tbl.setSortingEnabled(True)
+        hh = self.tbl.horizontalHeader()
+        hh.setSectionResizeMode(COL_TITLE, QHeaderView.Stretch)
+        for c in (COL_USE, COL_YEAR, COL_FOUND, COL_ACCESS, COL_STATUS):
+            hh.setSectionResizeMode(c, QHeaderView.ResizeToContents)
+        self.tbl.setColumnWidth(COL_AUTHORS, 170)
+        self.tbl.setColumnWidth(COL_JOURNAL, 170)
+        self.tbl.cellDoubleClicked.connect(self._open_row_link)
+        self.tbl.itemChanged.connect(lambda _i: self._update_buttons())
+        lay.addWidget(self.tbl, 1)
+
+        sel = QHBoxLayout()
+        for text, fn in (("Tick All", lambda: self._tick(lambda a: True)),
+                         ("Tick Open Access", lambda: self._tick(lambda a: a.is_oa or bool(a.pmcid))),
+                         ("Untick All", lambda: self._tick(lambda a: False))):
+            b = QPushButton(text)
+            b.clicked.connect(fn)
+            sel.addWidget(b)
+        hint = QLabel("Double-click a row to open the article's page.")
+        hint.setObjectName("Muted")
+        sel.addWidget(hint)
+        sel.addStretch(1)
+        self.btn_export = QPushButton("Export List (CSV)...")
+        self.btn_export.clicked.connect(self.action_export)
+        sel.addWidget(self.btn_export)
+        lay.addLayout(sel)
+
+        # --- CAPES panel
+        self.capes = QFrame()
+        self.capes.setObjectName("Card")
+        self.capes.setFrameShape(QFrame.StyledPanel)
+        cl = QVBoxLayout(self.capes)
+        self.lbl_capes = QLabel("")
+        self.lbl_capes.setWordWrap(True)
+        self.lbl_capes.setTextFormat(Qt.RichText)
+        self.lbl_capes.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        cl.addWidget(self.lbl_capes)
+        cb = QHBoxLayout()
+        b_portal = QPushButton("Open CAPES Portal (log in with CAFe)")
+        b_portal.clicked.connect(lambda: QDesktopServices.openUrl(QUrl(af.CAPES_PORTAL)))
+        cb.addWidget(b_portal)
+        self.btn_capes_open = QPushButton("Open Article Again")
+        self.btn_capes_open.clicked.connect(self._capes_open_current)
+        cb.addWidget(self.btn_capes_open)
+        cb.addStretch(1)
+        self.btn_capes_skip = QPushButton("Skip (no access)")
+        self.btn_capes_skip.clicked.connect(lambda: self._capes_next(skip=True))
+        cb.addWidget(self.btn_capes_skip)
+        self.btn_capes_next = QPushButton("Next Article →")
+        self.btn_capes_next.setObjectName("PrimaryBtn")
+        self.btn_capes_next.clicked.connect(lambda: self._capes_next(skip=False))
+        cb.addWidget(self.btn_capes_next)
+        self.btn_capes_stop = QPushButton("Stop")
+        self.btn_capes_stop.clicked.connect(self._capes_stop)
+        cb.addWidget(self.btn_capes_stop)
+        cl.addLayout(cb)
+        self.capes.setVisible(False)
+        lay.addWidget(self.capes)
+
+        # --- bottom bar
+        bottom = QHBoxLayout()
+        self.lbl_status = QLabel("")
+        self.lbl_status.setObjectName("Muted")
+        self.lbl_status.setWordWrap(True)
+        bottom.addWidget(self.lbl_status, 1)
+        self.btn_download = QPushButton("Download Open Access")
+        self.btn_download.setObjectName("PrimaryBtn")
+        self.btn_download.clicked.connect(self.action_download)
+        bottom.addWidget(self.btn_download)
+        self.btn_capes_start = QPushButton("Get the Rest via CAPES...")
+        self.btn_capes_start.clicked.connect(self.action_capes)
+        bottom.addWidget(self.btn_capes_start)
+        self.btn_close = QPushButton("Close")
+        self.btn_close.clicked.connect(self.close)
+        bottom.addWidget(self.btn_close)
+        lay.addLayout(bottom)
+
+        self._load_last_search()
+        self._update_buttons()
+
+    # ------------------------------------------------------------------ helpers
+    def _save_settings(self) -> None:
+        self.settings.update(
+            email=self.ed_email.text().strip(),
+            openalex_key=self.ed_oa_key.text().strip(),
+            proxy_prefix=self.ed_proxy.text().strip(),
+            downloads_dir=self.ed_dl.text().strip(),
+            last_query=self.ed_query.text().strip(),
+            databases=[db for db, c in self.chk_db.items() if c.isChecked()],
+            limit=self.sp_limit.value(),
+        )
+        save_finder_settings(self.settings)
+
+    def _choose_downloads(self) -> None:
+        d = QFileDialog.getExistingDirectory(self, "Browser's Downloads folder", self.ed_dl.text())
+        if d:
+            self.ed_dl.setText(d)
+
+    def _last_search_path(self) -> Path:
+        return launcher.STATE_DIR / LAST_SEARCH_FILE_NAME
+
+    def _load_last_search(self) -> None:
+        try:
+            d = json.loads(self._last_search_path().read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return
+        self.articles = [af.article_from_dict(x) for x in d.get("articles") or []]
+        if d.get("query"):
+            self.ed_query.setText(d["query"])
+        self.lbl_summary.setText(d.get("summary_html", ""))
+        self._fill_table()
+
+    def _store_last_search(self, summary_html: str) -> None:
+        launcher.STATE_DIR.mkdir(parents=True, exist_ok=True)
+        self._last_search_path().write_text(json.dumps({
+            "query": self.ed_query.text().strip(), "summary_html": summary_html,
+            "articles": [asdict(a) for a in self.articles]}, ensure_ascii=False), encoding="utf-8")
+
+    def _status_of(self, a: af.Article) -> str:
+        e = self.registry.get(a.key())
+        if not e:
+            return ""
+        if e.get("status") in ("downloaded", "capes") and not (launcher.ARTICLES_DIR / e.get("file", "")).is_file():
+            return ""  # file removed from the project since
+        return STATUS_LABELS.get(e.get("status"), "")
+
+    def _in_project(self, a: af.Article) -> bool:
+        return self._status_of(a) == ST_IN_PROJECT
+
+    def _fill_table(self) -> None:
+        self.tbl.blockSignals(True)
+        self.tbl.setSortingEnabled(False)
+        self.tbl.setRowCount(len(self.articles))
+        for r, a in enumerate(self.articles):
+            use = QTableWidgetItem()
+            use.setFlags(Qt.ItemIsUserCheckable | Qt.ItemIsEnabled | Qt.ItemIsSelectable)
+            use.setCheckState(Qt.Unchecked)
+            use.setData(Qt.UserRole, a.key())
+            self.tbl.setItem(r, COL_USE, use)
+            authors = a.authors[0] + (" et al." if len(a.authors) > 1 else "") if a.authors else ""
+            access = "Open" if (a.is_oa or a.pmcid or a.oa_pdf_url) else "Paywalled?"
+            vals = {COL_TITLE: a.title, COL_AUTHORS: authors, COL_YEAR: a.year, COL_JOURNAL: a.journal,
+                    COL_FOUND: ", ".join(a.sources), COL_ACCESS: access, COL_STATUS: self._status_of(a)}
+            for c, v in vals.items():
+                it = QTableWidgetItem(v)
+                if c == COL_TITLE:
+                    it.setToolTip(f"{a.title}\n{', '.join(a.authors[:8])}\n{a.journal} {a.year}\nDOI: {a.doi or '—'}")
+                self.tbl.setItem(r, c, it)
+        self.tbl.setSortingEnabled(True)
+        self.tbl.blockSignals(False)
+        self._update_buttons()
+
+    def _article_by_key(self) -> Dict[str, af.Article]:
+        return {a.key(): a for a in self.articles}
+
+    def _row_of(self, key: str) -> int:
+        for r in range(self.tbl.rowCount()):
+            it = self.tbl.item(r, COL_USE)
+            if it and it.data(Qt.UserRole) == key:
+                return r
+        return -1
+
+    def _set_row_status(self, key: str, text: str) -> None:
+        r = self._row_of(key)
+        if r >= 0:
+            self.tbl.item(r, COL_STATUS).setText(text)
+
+    def _ticked(self) -> List[af.Article]:
+        by_key = self._article_by_key()
+        out = []
+        for r in range(self.tbl.rowCount()):
+            it = self.tbl.item(r, COL_USE)
+            if it and it.checkState() == Qt.Checked and it.data(Qt.UserRole) in by_key:
+                out.append(by_key[it.data(Qt.UserRole)])
+        return out
+
+    def _tick(self, pred) -> None:
+        by_key = self._article_by_key()
+        self.tbl.blockSignals(True)
+        for r in range(self.tbl.rowCount()):
+            it = self.tbl.item(r, COL_USE)
+            a = by_key.get(it.data(Qt.UserRole))
+            it.setCheckState(Qt.Checked if a and pred(a) and not self._in_project(a) else Qt.Unchecked)
+        self.tbl.blockSignals(False)
+        self._update_buttons()
+
+    def _busy(self) -> bool:
+        return bool((self._search_thread and self._search_thread.isRunning()) or
+                    (self._dl_thread and self._dl_thread.isRunning()) or self.capes_current)
+
+    def _update_buttons(self) -> None:
+        busy = self._busy()
+        todo = [a for a in self._ticked() if not self._in_project(a)]
+        capes_todo = [a for a in todo if self.registry.get(a.key(), {}).get("status") in ("not_open_access", "skipped")]
+        self.btn_search.setEnabled(not busy)
+        self.btn_download.setEnabled(not busy and bool(todo))
+        self.btn_download.setText(f"Download Open Access ({len(todo)})" if todo else "Download Open Access")
+        self.btn_capes_start.setEnabled(not busy and bool(capes_todo))
+        self.btn_capes_start.setText(f"Get the Rest via CAPES ({len(capes_todo)})..." if capes_todo
+                                     else "Get the Rest via CAPES...")
+        if self._dl_thread and self._dl_thread.isRunning():
+            self.btn_download.setText("Stop Download")
+            self.btn_download.setEnabled(True)
+
+    def _open_row_link(self, row: int, _col: int) -> None:
+        a = self._article_by_key().get(self.tbl.item(row, COL_USE).data(Qt.UserRole))
+        if a and a.landing_url():
+            QDesktopServices.openUrl(QUrl(a.landing_url()))
+
+    # ------------------------------------------------------------------ search
+    def action_search(self) -> None:
+        q = self.ed_query.text().strip()
+        dbs = [db for db, c in self.chk_db.items() if c.isChecked()]
+        if not q or not dbs or self._busy():
+            if not dbs:
+                QMessageBox.information(self, "Find Articles", "Tick at least one database.")
+            return
+        self._save_settings()
+        self.lbl_status.setText("Searching...")
+        self._search_thread = _SearchThread(q, dbs, self.sp_limit.value(), self.ed_oa_key.text().strip())
+        self._search_thread.progress.connect(self.lbl_status.setText)
+        self._search_thread.done.connect(self._search_done)
+        self._search_thread.start()
+        self._update_buttons()
+
+    def _search_done(self, arts, summary, err) -> None:
+        self._search_thread = None
+        if err is not None:
+            self.lbl_status.setText(f"Search failed: {err}")
+            self._update_buttons()
+            return
+        self.articles = arts
+        parts = []
+        for db, s in summary.items():
+            if s["error"]:
+                parts.append(f"{db}: <span style='color:#F87171;'>failed ({s['error']})</span>")
+            else:
+                parts.append(f"{db}: {s['retrieved']} of {s['total']:,}")
+        n_retrieved = sum(s["retrieved"] for s in summary.values())
+        summary_html = (f"<b>{len(arts)}</b> unique articles ({n_retrieved - len(arts)} duplicates removed) · "
+                        + " · ".join(parts))
+        self.lbl_summary.setText(summary_html)
+        try:
+            log = af.write_search_records(launcher.PROJECT_DIR / "Search", self.ed_query.text().strip(), summary, arts)
+            self.lbl_status.setText(f"Search logged in Search/{log.name} and Search/search_log.csv.")
+        except OSError as e:
+            self.lbl_status.setText(f"Could not write the search log: {e}")
+        self._store_last_search(summary_html)
+        self._fill_table()
+        if any(s["retrieved"] < s["total"] and not s["error"] for s in summary.values()):
+            self.lbl_status.setText(self.lbl_status.text() + "  Only the first results of each database were "
+                                    "retrieved: raise 'Max per database' or narrow the search.")
+
+    # ------------------------------------------------------------------ open access download
+    def action_download(self) -> None:
+        if self._dl_thread and self._dl_thread.isRunning():
+            self._dl_thread.cancelled = True
+            self.lbl_status.setText("Stopping after the current article...")
+            return
+        todo = [a for a in self._ticked() if not self._in_project(a)]
+        if not todo:
+            return
+        self._save_settings()
+        if not self.ed_email.text().strip():
+            self.lbl_status.setText("Tip: add your e-mail in Access Settings so Unpaywall can find more free PDFs.")
+        self._dl_counts = {"ok": 0, "no": 0, "supp": 0}
+        self._dl_thread = _DownloadThread(todo, launcher.ARTICLES_DIR, self.ed_email.text().strip())
+        self._dl_thread.progress.connect(self.lbl_status.setText)
+        self._dl_thread.one_done.connect(self._download_one_done)
+        self._dl_thread.finished_all.connect(self._download_finished)
+        self._dl_thread.start()
+        self._update_buttons()
+
+    def _download_one_done(self, key: str, res: Dict[str, Any]) -> None:
+        a = self._article_by_key().get(key)
+        if not a:
+            return
+        self.registry[key] = af.registry_entry(a, res["status"], res.get("file", ""), res.get("supplements"),
+                                               res.get("source", ""))
+        af.save_registry(launcher.STATE_DIR, self.registry)
+        if res["status"] == "downloaded":
+            self.changed_files = True
+            self._dl_counts["ok"] += 1
+            self._dl_counts["supp"] += len(res.get("supplements") or [])
+            n = len(res.get("supplements") or [])
+            self._set_row_status(key, ST_IN_PROJECT + (f" + {n} suppl." if n else ""))
+        else:
+            self._dl_counts["no"] += 1
+            self._set_row_status(key, ST_CAPES)
+
+    def _download_finished(self) -> None:
+        self._dl_thread = None
+        c = self._dl_counts
+        self.lbl_status.setText(
+            f"Downloaded {c['ok']} article(s) with {c['supp']} supplementary file(s). "
+            f"{c['no']} have no legal free copy: click 'Get the Rest via CAPES'.")
+        if c["no"]:
+            self._tick(lambda a: self.registry.get(a.key(), {}).get("status") == "not_open_access")
+        self._update_buttons()
+
+    # ------------------------------------------------------------------ CAPES flow
+    def action_capes(self) -> None:
+        queue = [a for a in self._ticked()
+                 if self.registry.get(a.key(), {}).get("status") in ("not_open_access", "skipped")]
+        if not queue:
+            return
+        self._save_settings()
+        dl = Path(self.ed_dl.text().strip())
+        if not dl.is_dir():
+            QMessageBox.warning(self, "Get via CAPES",
+                                "Set your browser's Downloads folder in Access Settings first.")
+            self.btn_opts.setChecked(True)
+            return
+        no_link = [a for a in queue if not a.landing_url()]
+        queue = [a for a in queue if a.landing_url()]
+        if not queue:
+            QMessageBox.information(self, "Get via CAPES", "These articles have no DOI or PubMed link to open.")
+            return
+        ans = QMessageBox.question(
+            self, "Get the Rest via CAPES",
+            f"ALDET will open {len(queue)} article(s) in your browser, one at a time.\n\n"
+            "1. First, log in on the CAPES portal with CAFe (button 'Open CAPES Portal'), or be on the campus network.\n"
+            "2. On each article page, download the PDF (and the supplementary files, if you want them).\n"
+            "3. ALDET watches your Downloads folder and moves the files into the project:\n"
+            "   the first PDF becomes the article, the next files become its supplements.\n"
+            "4. Click 'Next Article' to continue, or 'Skip' when you have no access.\n\n"
+            + (f"{len(no_link)} article(s) without a DOI are left out.\n\n" if no_link else "")
+            + "Start now?",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.Yes)
+        if ans != QMessageBox.Yes:
+            return
+        self.capes_queue = queue
+        self.watcher = af.DownloadWatcher(dl)
+        self.capes.setVisible(True)
+        self.watch_timer.start()
+        self._capes_next(skip=False, first=True)
+
+    def _capes_open_current(self) -> None:
+        if self.capes_current:
+            url = af.institutional_url(self.capes_current, self.ed_proxy.text().strip())
+            QDesktopServices.openUrl(QUrl(url))
+
+    def _capes_label(self) -> None:
+        a = self.capes_current
+        if not a:
+            return
+        left = len(self.capes_queue)
+        if self.capes_main_file:
+            state = (f"<span style='color:#34D399;'>✔ Saved as <b>{self.capes_main_file}</b></span>. "
+                     "Download its supplementary files now if you want them (they are added automatically), "
+                     "then click <b>Next Article</b>.")
+        else:
+            state = ("<span style='color:#FBBF24;'>Waiting for the PDF</span> in "
+                     f"<i>{self.watcher.folder if self.watcher else ''}</i> ...")
+        self.lbl_capes.setText(
+            f"<b>Via CAPES</b> · {left} more after this one<br><b>{a.citation()}</b><br>"
+            f"{a.journal} · DOI: {a.doi or '—'}<br>{state}")
+
+    def _capes_next(self, skip: bool, first: bool = False) -> None:
+        if self.capes_current and not first:
+            key = self.capes_current.key()
+            if not self.capes_main_file:
+                self.registry[key] = af.registry_entry(self.capes_current, "skipped")
+                self._set_row_status(key, ST_SKIPPED)
+                af.save_registry(launcher.STATE_DIR, self.registry)
+        self.capes_main_file = ""
+        if not self.capes_queue:
+            self._capes_stop(finished=True)
+            return
+        self.capes_current = self.capes_queue.pop(0)
+        self._set_row_status(self.capes_current.key(), "Waiting for download...")
+        self._capes_open_current()
+        self._capes_label()
+        self._update_buttons()
+
+    def _capes_stop(self, finished: bool = False) -> None:
+        if self.capes_current and not self.capes_main_file and not finished:
+            self._set_row_status(self.capes_current.key(), self._status_of(self.capes_current))
+        self.watch_timer.stop()
+        self.capes_current = None
+        self.capes_queue = []
+        self.capes_main_file = ""
+        self.capes.setVisible(False)
+        if finished:
+            self.lbl_status.setText("CAPES list finished. Articles still marked 'Skipped' can be requested from "
+                                    "the authors or the library (Export List gives their DOIs).")
+        self._update_buttons()
+
+    def _poll_downloads(self) -> None:
+        if not self.watcher or not self.capes_current:
+            return
+        for path in self.watcher.poll():
+            kind = af.file_kind(path)
+            a = self.capes_current
+            key = a.key()
+            try:
+                if kind == "pdf" and not self.capes_main_file:
+                    self.capes_main_file = af.move_in_main(path, launcher.ARTICLES_DIR, a)
+                    self.registry[key] = af.registry_entry(a, "capes", self.capes_main_file, [], "CAPES / institution")
+                    self._set_row_status(key, ST_IN_PROJECT)
+                elif kind in ("pdf", "supplement") and self.capes_main_file:
+                    saved = af.move_in_supplement(path, launcher.ARTICLES_DIR, self.capes_main_file)
+                    e = self.registry.setdefault(key, af.registry_entry(a, "capes", self.capes_main_file))
+                    e["supplements"] = list(e.get("supplements") or []) + saved
+                    self._set_row_status(key, f"{ST_IN_PROJECT} + {len(e['supplements'])} suppl.")
+                else:
+                    self.lbl_status.setText(f"Ignored {path.name} (not a PDF; the article's PDF is expected first).")
+                    continue
+            except OSError as e:
+                self.lbl_status.setText(f"Could not move {path.name}: {e}")
+                continue
+            self.changed_files = True
+            af.save_registry(launcher.STATE_DIR, self.registry)
+            self.lbl_status.setText(f"Moved {path.name} into the project.")
+            self._capes_label()
+
+    # ------------------------------------------------------------------ export / close
+    def action_export(self) -> None:
+        if not self.articles:
+            return
+        default = str(launcher.PROJECT_DIR / "Search" / "article_list.csv")
+        path, _ = QFileDialog.getSaveFileName(self, "Export article list", default, "CSV (*.csv)")
+        if path:
+            try:
+                af.write_articles_csv(Path(path), self.articles, self.registry)
+                self.lbl_status.setText(f"List saved: {path}")
+            except OSError as e:
+                QMessageBox.warning(self, "Export", f"Could not save the list:\n{e}")
+
+    def closeEvent(self, ev) -> None:
+        if self._dl_thread and self._dl_thread.isRunning():
+            if QMessageBox.question(self, "Find Articles", "A download is running. Stop it and close?") != QMessageBox.Yes:
+                ev.ignore()
+                return
+            self._dl_thread.cancelled = True
+            self._dl_thread.wait(60000)
+        if self._search_thread and self._search_thread.isRunning():
+            self._search_thread.wait(60000)
+        self.watch_timer.stop()
+        self._save_settings()
+        super().closeEvent(ev)
