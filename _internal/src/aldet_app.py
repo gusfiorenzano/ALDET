@@ -95,7 +95,11 @@ def _self_test() -> int:
 
 
 def _register_linux_desktop_entry() -> None:
-    """Linux: adds ALDET (with its icon) to the applications menu, pointing at this executable."""
+    """Linux: adds ALDET (with its icon) to the applications menu, pointing at this executable.
+
+    A Linux executable carries no icon of its own: the file manager draws it. The
+    executable also gets a custom icon, which Nautilus, Nemo and Caja show (Thunar and
+    Dolphin have no per-file icons: there ALDET has its icon in the applications menu)."""
     if not (app_paths.FROZEN and sys.platform.startswith("linux")):
         return
     import shutil
@@ -108,7 +112,10 @@ def _register_linux_desktop_entry() -> None:
             if source.exists() and (not target.exists() or target.stat().st_size != source.stat().st_size):
                 target.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(source, target)
-        exe = str(Path(sys.executable).resolve()).replace('"', '\\"')
+        exe_path = Path(sys.executable).resolve()
+        exe = str(exe_path).replace('"', '\\"')
+        icon_file = data_home / "icons" / "hicolor" / "256x256" / "apps" / "aldet.png"
+
         entry = (
             "[Desktop Entry]\n"
             "Version=1.0\n"
@@ -127,8 +134,22 @@ def _register_linux_desktop_entry() -> None:
         if not desktop_file.exists() or desktop_file.read_text(encoding="utf-8") != entry:
             desktop_file.parent.mkdir(parents=True, exist_ok=True)
             desktop_file.write_text(entry, encoding="utf-8")
+        _set_linux_file_icon(exe_path, icon_file)
     except Exception:
         pass  # a menu entry is a convenience: never block the app
+
+
+def _set_linux_file_icon(exe_path: Path, icon_file: Path) -> None:
+    """Custom icon on the executable file (GIO metadata, read by Nautilus, Nemo and Caja)."""
+    import shutil
+    import subprocess
+
+    gio = shutil.which("gio", path="/usr/bin:/bin") or shutil.which("gio")
+    if gio and icon_file.exists():
+        subprocess.run(
+            [gio, "set", str(exe_path), "metadata::custom-icon", icon_file.as_uri()],
+            capture_output=True, timeout=10, check=False,
+        )
 
 
 def main() -> None:
