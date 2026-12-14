@@ -116,6 +116,12 @@ class ArticleSearchDialog(QDialog):
         self.watch_timer = QTimer(self)
         self.watch_timer.setInterval(1500)
         self.watch_timer.timeout.connect(self._poll_downloads)
+        # Auto-advance: once the article's PDF arrives, the next article opens after a short wait
+        # (time to download supplementary files; each new file restarts the wait).
+        self.auto_timer = QTimer(self)
+        self.auto_timer.setInterval(1000)
+        self.auto_timer.timeout.connect(self._auto_tick)
+        self._auto_left = 0
 
         lay = QVBoxLayout(self)
         lay.setSpacing(10)
@@ -270,6 +276,24 @@ class ArticleSearchDialog(QDialog):
         self.btn_capes_stop.clicked.connect(self._capes_stop)
         cb.addWidget(self.btn_capes_stop)
         cl.addLayout(cb)
+        ab = QHBoxLayout()
+        self.chk_auto_next = QCheckBox("Open the next article automatically")
+        self.chk_auto_next.setToolTip(
+            "When the article's PDF arrives in your Downloads folder, ALDET waits the seconds set here and "
+            "opens the next article in your browser. Every supplementary file you download restarts the wait. "
+            "You only have to download the PDFs in the browser; use Skip when you have no access.")
+        self.chk_auto_next.setChecked(bool(self.settings.get("capes_auto_next", True)))
+        self.chk_auto_next.toggled.connect(self._auto_toggled)
+        ab.addWidget(self.chk_auto_next)
+        ab.addWidget(QLabel("after"))
+        self.sp_auto_wait = QSpinBox()
+        self.sp_auto_wait.setRange(3, 300)
+        self.sp_auto_wait.setSuffix(" s")
+        self.sp_auto_wait.setValue(int(self.settings.get("capes_auto_wait", 15)))
+        self.sp_auto_wait.setToolTip("Time to download supplementary files before the next article opens.")
+        ab.addWidget(self.sp_auto_wait)
+        ab.addStretch(1)
+        cl.addLayout(ab)
         self.capes.setVisible(False)
         lay.addWidget(self.capes)
 
@@ -317,6 +341,8 @@ class ArticleSearchDialog(QDialog):
             last_query=self.ed_query.text().strip(),
             databases=[db for db, c in self.chk_db.items() if c.isChecked()],
             limit=self.sp_limit.value(),
+            capes_auto_next=self.chk_auto_next.isChecked(),
+            capes_auto_wait=self.sp_auto_wait.value(),
         )
         save_finder_settings(self.settings)
 
@@ -552,7 +578,10 @@ class ArticleSearchDialog(QDialog):
             "2. On each article page, download the PDF (and the supplementary files, if you want them).\n"
             "3. ALDET watches your Downloads folder and moves the files into the project:\n"
             "   the first PDF becomes the article, the next files become its supplements.\n"
-            "4. Click 'Next Article' to continue, or 'Skip' when you have no access.\n\n"
+            + ("4. The next article opens by itself a few seconds after the PDF arrives "
+               "(turn this off in the CAPES panel); 'Skip' when you have no access.\n\n"
+               if self.chk_auto_next.isChecked() else
+               "4. Click 'Next Article' to continue, or 'Skip' when you have no access.\n\n")
             + (f"{len(no_link)} article(s) without a DOI are left out.\n\n" if no_link else "")
             + "Start now?",
             QMessageBox.Yes | QMessageBox.No, QMessageBox.Yes)
@@ -574,7 +603,12 @@ class ArticleSearchDialog(QDialog):
         if not a:
             return
         left = len(self.capes_queue)
-        if self.capes_main_file:
+        if self.capes_main_file and self.auto_timer.isActive():
+            nxt = "the next article opens" if self.capes_queue else "the list finishes"
+            state = (f"<span style='color:#34D399;'>✔ Saved as <b>{self.capes_main_file}</b></span>. "
+                     f"Download its supplementary files now if you want them: {nxt} in "
+                     f"<b>{self._auto_left} s</b> (each new file restarts the wait).")
+        elif self.capes_main_file:
             state = (f"<span style='color:#34D399;'>✔ Saved as <b>{self.capes_main_file}</b></span>. "
                      "Download its supplementary files now if you want them (they are added automatically), "
                      "then click <b>Next Article</b>.")
@@ -585,7 +619,28 @@ class ArticleSearchDialog(QDialog):
             f"<b>Via CAPES</b> · {left} more after this one<br><b>{a.citation()}</b><br>"
             f"{a.journal} · DOI: {a.doi or '—'}<br>{state}")
 
+    def _auto_restart(self) -> None:
+        """(Re)starts the countdown to the next article, if auto-advance is on and the PDF is in."""
+        if self.chk_auto_next.isChecked() and self.capes_current and self.capes_main_file:
+            self._auto_left = self.sp_auto_wait.value()
+            self.auto_timer.start()
+        else:
+            self.auto_timer.stop()
+
+    def _auto_toggled(self, _on: bool) -> None:
+        self._auto_restart()
+        self._capes_label()
+
+    def _auto_tick(self) -> None:
+        self._auto_left -= 1
+        if self._auto_left <= 0:
+            self.auto_timer.stop()
+            self._capes_next(skip=False)
+            return
+        self._capes_label()
+
     def _capes_next(self, skip: bool, first: bool = False) -> None:
+        self.auto_timer.stop()
         if self.capes_current and not first:
             key = self.capes_current.key()
             if not self.capes_main_file:
@@ -606,6 +661,7 @@ class ArticleSearchDialog(QDialog):
         if self.capes_current and not self.capes_main_file and not finished:
             self._set_row_status(self.capes_current.key(), self._status_of(self.capes_current))
         self.watch_timer.stop()
+        self.auto_timer.stop()
         self.capes_current = None
         self.capes_queue = []
         self.capes_main_file = ""
@@ -641,6 +697,7 @@ class ArticleSearchDialog(QDialog):
             self.changed_files = True
             af.save_registry(launcher.STATE_DIR, self.registry)
             self.lbl_status.setText(f"Moved {path.name} into the project.")
+            self._auto_restart()
             self._capes_label()
 
     # ------------------------------------------------------------------ export / close
@@ -666,5 +723,6 @@ class ArticleSearchDialog(QDialog):
         if self._search_thread and self._search_thread.isRunning():
             self._search_thread.wait(60000)
         self.watch_timer.stop()
+        self.auto_timer.stop()
         self._save_settings()
         super().closeEvent(ev)
