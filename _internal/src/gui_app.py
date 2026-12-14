@@ -4655,6 +4655,27 @@ class MainWindow(QMainWindow):
             self.action_start_extraction()
             self.cmb_ext_scope.setCurrentIndex(prev_scope)
 
+    def _notify_extraction_done(self, saved: int, total: int, remaining: int) -> None:
+        QApplication.alert(self)  # flashes the taskbar entry if ALDET is in the background
+        box = QMessageBox(self)
+        box.setWindowTitle("Extraction Finished")
+        box.setIcon(QMessageBox.Information)
+        box.setText("✓ The extraction finished and everything is OK.")
+        info = f"{saved} of {total} articles were extracted and saved in the Excel table, with no errors."
+        if remaining:
+            info += f"\n\n{remaining} article(s) were not part of this run (e.g. a pilot test); Start Extraction continues with them."
+        info += f"\n\nNext: check the AI's work in {step_label(PAGE_AUDIT)}."
+        box.setInformativeText(info)
+        b_view = box.addButton("View Result", QMessageBox.ActionRole)
+        b_audit = box.addButton(f"Go to {step_name(PAGE_AUDIT)}", QMessageBox.ActionRole)
+        b_ok = box.addButton("OK", QMessageBox.AcceptRole)
+        box.setDefaultButton(b_ok)
+        box.exec()
+        if box.clickedButton() == b_view:
+            self._open_extract_result()
+        elif box.clickedButton() == b_audit:
+            self.switch_page(PAGE_AUDIT)
+
     def _on_proc_finished(self, exit_code: int, _status: Any) -> None:
         tail = self._ext_out_partial + self._ext_out_decoder.decode(b"", final=True)
         self._ext_out_partial = ""
@@ -4703,6 +4724,14 @@ class MainWindow(QMainWindow):
         elif "SCHEDULED STOP TIME REACHED" in log_tail:
             self.ext_progress.setFormat(f"Scheduled stop — {counts}")
             self.lbl_ext_action.setText(f"Scheduled stop time reached. {saved} of {total} articles are saved.")
+        elif exit_code == 0 and "EXTRACTION SESSION COMPLETE" in log_tail:
+            self.ext_progress.setFormat(f"✓ Finished — {counts}" if counts else "✓ Finished")
+            left_txt = f" {remaining} article(s) are still left for a later run." if remaining else ""
+            self.lbl_ext_action.setText(
+                f"✓ Extraction finished successfully. {saved} of {total} articles are saved in the Excel table "
+                f"with no errors.{left_txt}"
+            )
+            QTimer.singleShot(0, lambda: self._notify_extraction_done(saved, total, remaining))
         elif exit_code == 0:
             self.ext_progress.setFormat(f"Finished — {counts}" if counts else "Finished")
         else:
