@@ -958,6 +958,41 @@ HEADERS_EVIDENCE = [
     "Pending_Issue", "Reviewer", "Verification_Status"
 ]
 
+def _field_norm(name: Any) -> str:
+    return re.sub(r"[^a-z0-9]", "", str(name).lower())
+
+
+# Evidence field names a prompt may use (e.g. the PASS 2 table of a Markdown prompt) -> ALDET's headers.
+EVIDENCE_FIELD_ALIASES = {_field_norm(h): h for h in HEADERS_EVIDENCE}
+EVIDENCE_FIELD_ALIASES.update({
+    "columnkey": "Column_Name", "column": "Column_Name", "key": "Column_Name", "field": "Column_Name",
+    "file": "Filename", "sourcefile": "Filename", "page": "PDF_Page", "pdfpagenumber": "PDF_Page",
+    "tableorfigure": "Table_Figure", "figure": "Table_Figure", "table": "Table_Figure",
+    "excerpt": "Short_Excerpt", "quote": "Short_Excerpt", "conversion": "Conversion_Operation",
+    "pendingissues": "Pending_Issue", "recordlabel": "Record_ID",
+})
+
+
+def normalize_evidence_entry(ev: Dict[str, Any]) -> Dict[str, Any]:
+    """Maps an Evidence entry's keys to ALDET's Evidence headers, whatever spelling the AI used
+    (Column_key, File_name, PDF_page...). Value_quality, which has no column, is kept next to
+    Value_Source; other unknown keys are dropped."""
+    out: Dict[str, Any] = {}
+    quality = None
+    for k, v in ev.items():
+        nk = _field_norm(k)
+        if nk == "valuequality":
+            quality = v
+            continue
+        h = EVIDENCE_FIELD_ALIASES.get(nk)
+        if h and (h not in out or is_missing_val(out[h])):
+            out[h] = v
+    if not is_missing_val(quality):
+        src = out.get("Value_Source")
+        out["Value_Source"] = f"{src} ({quality})" if not is_missing_val(src) else str(quality)
+    return out
+
+
 SHEET_THEMES = {
     "Summary":    ("4B2C5E", "4B2C5E"),
     "Database":   ("1F4E78", "1F4E78"),
@@ -3556,7 +3591,7 @@ class ExcelManager:
             evid_entries = extraction_result.get("Evidence", [])
             if isinstance(evid_entries, list) and not duplicate_of_id:
                 next_ev = ws_evid.max_row
-                for ev in evid_entries:
+                for ev in [normalize_evidence_entry(e) for e in evid_entries if isinstance(e, dict)]:
                     ev["Evidence_ID"] = f"EV-{next_ev:04d}"
                     next_ev += 1
                     ev["Article_ID"] = canonical_article_id
@@ -3877,8 +3912,10 @@ def collect_evidence(pdata: Dict[str, Any], call_ai: Any) -> Dict[str, Any]:
             "value in the files (filename, page, section, table or figure) and copy a short excerpt. Never change the "
             "record values here: if the article does not support a value, say so in Pending_Issue.\n"
             + guide
-            + "Answer ONLY with a JSON object {\"Evidence\": [...]} using the Evidence fields of the output format: "
-            "no Screening, no Database, no other records.\n"
+            + "Answer ONLY with a JSON object {\"Evidence\": [...]}: no Screening, no Database, no other records. "
+            "Each Evidence entry uses EXACTLY these field names (they replace any other names given above): "
+            + ", ".join(h for h in HEADERS_EVIDENCE if h not in ("Evidence_ID", "Article_ID", "Reviewer", "Verification_Status"))
+            + ". Column_Name is always filled with the record key.\n"
         )
         calls += 1
         _log_step("Collecting evidence", f"{len(covered) + len(group)}/{len(db)} record(s) · request {calls}")
@@ -3893,14 +3930,14 @@ def collect_evidence(pdata: Dict[str, Any], call_ai: Any) -> Dict[str, Any]:
         ids = {str(r["Record_ID"]) for r in group}
         by_label = {_record_label(r): str(r["Record_ID"]) for r in group if _record_label(r)}
         got = []
-        for e in _as_dict_list(res.get("Evidence")):
+        for e in map(normalize_evidence_entry, _as_dict_list(res.get("Evidence"))):
             rid = str(e.get("Record_ID", "")).strip()
             if rid not in ids and rid in by_label:
                 e["Record_ID"] = rid = by_label[rid]
             if rid in ids:
                 got.append(e)
         if not got and len(group) == 1:
-            got = [dict(e, Record_ID=group[0]["Record_ID"]) for e in _as_dict_list(res.get("Evidence"))]
+            got = [dict(normalize_evidence_entry(e), Record_ID=group[0]["Record_ID"]) for e in _as_dict_list(res.get("Evidence"))]
         if got:
             new_evidence.extend(got)
             covered.update(str(e.get("Record_ID", "")).strip() for e in got)
