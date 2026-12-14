@@ -370,3 +370,66 @@ def dictionary_rules(wb: Any) -> Dict[str, str]:
         if row and row[i_name]:
             out[str(row[i_name])] = str(row[i_def] or "")
     return out
+
+
+# Articles worth extracting again, read from the Quality_Report sheet (scope "Re-extract weak articles").
+WEAK_MIN_NOT_VERIFIED = 3          # at least this many Evidence values not found in the article text...
+WEAK_NOT_VERIFIED_SHARE = 0.30     # ...and at least this share of the Evidence values checked
+WEAK_MIN_EVIDENCE_SHARE = 0.50     # numeric values with Evidence below this share...
+WEAK_MIN_NUMERIC = 5               # ...in an article with at least this many numeric values
+
+
+def _num(v: Any) -> float:
+    try:
+        return float(str(v).split()[0])
+    except (TypeError, ValueError, IndexError):
+        return 0.0
+
+
+def weak_articles_in_report(xlsx_path: Path) -> Dict[str, str]:
+    """{main article filename: reason} for the articles of a spreadsheet that should be extracted again:
+    PARTIAL (records missing), many Evidence values not found in the article text, or few numeric values
+    with Evidence. Uses the latest Quality_Report row of each article; {} if there is no report."""
+    out: Dict[str, str] = {}
+    try:
+        import openpyxl
+        wb = openpyxl.load_workbook(str(xlsx_path), read_only=True)
+    except Exception:
+        return out
+    try:
+        if "Quality_Report" not in wb.sheetnames:
+            return out
+        rows = wb["Quality_Report"].iter_rows(values_only=True)
+        hdr = [str(h or "") for h in (next(rows, None) or [])]
+        if "Filename" not in hdr:
+            return out
+        col = {h: i for i, h in enumerate(hdr)}
+
+        def get(r: Any, name: str) -> Any:
+            i = col.get(name)
+            return r[i] if i is not None and i < len(r) else None
+
+        latest: Dict[str, Any] = {}
+        for r in rows:
+            fn = str(get(r, "Filename") or "").strip()
+            if fn:
+                latest[fn] = r
+        for fn, r in latest.items():
+            cat = str(get(r, "Screening_Category") or "").strip().lower()
+            if cat in ("duplicate", "out of scope", "review"):
+                continue
+            reasons = []
+            if str(get(r, "Processing_Status") or "").strip().upper() == "PARTIAL":
+                reasons.append(f"incomplete ({int(_num(get(r, 'Records_Extracted')))} of "
+                               f"{int(_num(get(r, 'Records_Identified')))} records)")
+            verified, not_verified = _num(get(r, "Verified_in_Text")), _num(get(r, "Not_Verified"))
+            if not_verified >= WEAK_MIN_NOT_VERIFIED and not_verified >= WEAK_NOT_VERIFIED_SHARE * (verified + not_verified):
+                reasons.append(f"{int(not_verified)} Evidence value(s) not found in the article")
+            numeric, with_ev = _num(get(r, "Numeric_Values")), _num(get(r, "With_Evidence"))
+            if numeric >= WEAK_MIN_NUMERIC and with_ev < WEAK_MIN_EVIDENCE_SHARE * numeric:
+                reasons.append(f"only {int(with_ev)} of {int(numeric)} numeric values with Evidence")
+            if reasons:
+                out[fn] = "; ".join(reasons)
+    finally:
+        wb.close()
+    return out
