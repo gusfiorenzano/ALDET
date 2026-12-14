@@ -21,6 +21,7 @@ from PySide6.QtWidgets import (
 
 import article_finder as af
 import launcher
+import list_import as li
 
 SETTINGS_FILE_NAME = "article_finder.json"
 LAST_SEARCH_FILE_NAME = "last_article_search.json"
@@ -70,6 +71,22 @@ class _SearchThread(QThread):
             self.done.emit(None, None, e)
 
 
+class _ImportThread(QThread):
+    progress = Signal(str)
+    done = Signal(object, object, object)  # articles, per-file summary, error
+
+    def __init__(self, paths: List[Path], only_included: bool, openalex_key: str) -> None:
+        super().__init__()
+        self.paths, self.only_included, self.key = paths, only_included, openalex_key
+
+    def run(self) -> None:
+        try:
+            arts, summ = li.import_files(self.paths, self.only_included, self.key, progress=self.progress.emit)
+            self.done.emit(arts, summ, None)
+        except Exception as e:
+            self.done.emit(None, None, e)
+
+
 class _DownloadThread(QThread):
     progress = Signal(str)
     one_done = Signal(str, object)  # article key, result dict
@@ -107,6 +124,9 @@ class ArticleSearchDialog(QDialog):
         self.articles: List[af.Article] = []
         self.registry: Dict[str, Any] = af.load_registry(launcher.STATE_DIR)
         self._search_thread: Optional[_SearchThread] = None
+        self._import_thread: Optional[_ImportThread] = None
+        self._import_add = False
+        self._import_only_included = False
         self._dl_thread: Optional[_DownloadThread] = None
         self.changed_files = False
         # CAPES mode
@@ -163,6 +183,13 @@ class ArticleSearchDialog(QDialog):
         self.btn_search.setObjectName("PrimaryBtn")
         self.btn_search.clicked.connect(self.action_search)
         row.addWidget(self.btn_search)
+        self.btn_import = QPushButton("Import List...")
+        self.btn_import.setToolTip(
+            "Bring in the results exported from Scopus, Web of Science, PubMed, Embase... or the articles "
+            "included in Rayyan (RIS, BibTeX, CSV, PubMed/MEDLINE, Web of Science text). Several files at once "
+            "are merged and duplicates removed; then Download Open Access and the CAPES flow work on them.")
+        self.btn_import.clicked.connect(self.action_import)
+        row.addWidget(self.btn_import)
         self.btn_opts = QPushButton("Access Settings ▾")
         self.btn_opts.setCheckable(True)
         self.btn_opts.toggled.connect(lambda on: self.opts.setVisible(on))
@@ -445,6 +472,7 @@ class ArticleSearchDialog(QDialog):
 
     def _busy(self) -> bool:
         return bool((self._search_thread and self._search_thread.isRunning()) or
+                    (self._import_thread and self._import_thread.isRunning()) or
                     (self._dl_thread and self._dl_thread.isRunning()) or self.capes_current)
 
     def _update_buttons(self) -> None:
@@ -452,6 +480,7 @@ class ArticleSearchDialog(QDialog):
         todo = [a for a in self._ticked() if not self._in_project(a)]
         capes_todo = [a for a in todo if self.registry.get(a.key(), {}).get("status") in ("not_open_access", "skipped")]
         self.btn_search.setEnabled(not busy)
+        self.btn_import.setEnabled(not busy)
         self.btn_download.setEnabled(not busy and bool(todo))
         self.btn_download.setText(f"Download Open Access ({len(todo)})" if todo else "Download Open Access")
         self.btn_capes_start.setEnabled(not busy and bool(capes_todo))
@@ -509,6 +538,96 @@ class ArticleSearchDialog(QDialog):
         if any(s["retrieved"] < s["total"] and not s["error"] for s in summary.values()):
             self.lbl_status.setText(self.lbl_status.text() + "  Only the first results of each database were "
                                     "retrieved: raise 'Max per database' or narrow the search.")
+
+    # ------------------------------------------------------------------ import a list
+    def action_import(self) -> None:
+        if self._busy():
+            return
+        start = self.settings.get("import_dir") or str(launcher.PROJECT_DIR / "Search")
+        files, _ = QFileDialog.getOpenFileNames(
+            self, "Import article list (exports from the databases or Rayyan)", start,
+            "Reference lists (*.ris *.bib *.csv *.tsv *.txt *.nbib *.medline);;All files (*)")
+        if not files:
+            return
+        paths = [Path(f) for f in files]
+        self.settings["import_dir"] = str(paths[0].parent)
+        decisions: Dict[str, int] = {}
+        for p in paths:
+            try:
+                for _a, d in li.read_file(p)[1]:
+                    if d:
+                        decisions[d] = decisions.get(d, 0) + 1
+            except Exception:
+                pass  # reported by the import itself
+        only_included = False
+        if decisions:
+            n_inc = decisions.get(li.DECISION_INCLUDED, 0)
+            others = ", ".join(f"{n} {d.lower()}" for d, n in decisions.items() if d != li.DECISION_INCLUDED)
+            ans = QMessageBox.question(
+                self, "Rayyan decisions found",
+                f"The file has Rayyan screening decisions: {n_inc} included" + (f", {others}" if others else "")
+                + ".\n\nImport only the included articles?\n(No = import every record, whatever the decision)",
+                QMessageBox.Yes | QMessageBox.No | QMessageBox.Cancel, QMessageBox.Yes)
+            if ans == QMessageBox.Cancel:
+                return
+            only_included = ans == QMessageBox.Yes
+        add = False
+        if self.articles:
+            box = QMessageBox(self)
+            box.setWindowTitle("Import List")
+            box.setText(f"The window already lists {len(self.articles)} article(s).")
+            b_add = box.addButton("Add to the List", QMessageBox.AcceptRole)
+            box.addButton("Replace the List", QMessageBox.DestructiveRole)
+            b_cancel = box.addButton(QMessageBox.Cancel)
+            box.exec()
+            if box.clickedButton() is b_cancel:
+                return
+            add = box.clickedButton() is b_add
+        self._save_settings()
+        self._import_add, self._import_only_included = add, only_included
+        self.lbl_status.setText("Importing...")
+        self._import_thread = _ImportThread(paths, only_included, self.ed_oa_key.text().strip())
+        self._import_thread.progress.connect(self.lbl_status.setText)
+        self._import_thread.done.connect(self._import_done)
+        self._import_thread.start()
+        self._update_buttons()
+
+    def _import_done(self, arts, summary, err) -> None:
+        self._import_thread = None
+        if err is not None:
+            self.lbl_status.setText(f"Import failed: {err}")
+            self._update_buttons()
+            return
+        before = len(self.articles) if self._import_add else 0
+        n_in = sum(s["imported"] for s in summary)
+        self.articles = af.merge([self.articles, arts]) if self._import_add else arts
+        parts = []
+        for s in summary:
+            if s["error"]:
+                parts.append(f"{s['file']}: <span style='color:#F87171;'>could not read ({s['error']})</span>")
+            elif not s["records"]:
+                parts.append(f"{s['file']}: <span style='color:#F87171;'>no articles found ({s['format']})</span>")
+            else:
+                kept = f"{s['imported']} of {s['records']} (Rayyan included)" if (
+                    self._import_only_included and s["decisions"]) else f"{s['records']}"
+                parts.append(f"{s['file']}: {kept} · {s['source'] or s['format']}")
+        n_open = sum(1 for a in self.articles if a.is_oa or a.pmcid or a.oa_pdf_url)
+        added = len(self.articles) - before
+        head = (f"<b>{len(self.articles)}</b> articles in the list ({added} added, " if self._import_add
+                else f"<b>{len(self.articles)}</b> unique articles imported (")
+        summary_html = (head + f"{n_in - added} duplicates removed; {n_open} with an open copy) · "
+                        + " · ".join(parts))
+        self.lbl_summary.setText(summary_html)
+        try:
+            log = li.write_import_records(launcher.PROJECT_DIR / "Search", summary, self.articles,
+                                          self._import_only_included)
+            self.lbl_status.setText(f"Import logged in Search/{log.name} and Search/import_log.csv. "
+                                    "Ticked every article not in the project yet: click Download Open Access.")
+        except OSError as e:
+            self.lbl_status.setText(f"Could not write the import log: {e}")
+        self._store_last_search(summary_html)
+        self._fill_table()
+        self._tick(lambda a: True)
 
     # ------------------------------------------------------------------ open access download
     def action_download(self) -> None:
@@ -736,6 +855,8 @@ class ArticleSearchDialog(QDialog):
             self._dl_thread.wait(60000)
         if self._search_thread and self._search_thread.isRunning():
             self._search_thread.wait(60000)
+        if self._import_thread and self._import_thread.isRunning():
+            self._import_thread.wait(60000)
         self.watch_timer.stop()
         self.auto_timer.stop()
         self._save_settings()
