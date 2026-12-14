@@ -539,6 +539,11 @@ class DownloadWatcher:
                 self._sizes[name] = size
         return ready
 
+    def busy(self) -> bool:
+        """True while a new file is still downloading or not handed over yet (a browser temp file,
+        or a finished file that poll() has not returned)."""
+        return any(n not in self._known and not n.startswith(".") for n in self._names())
+
 
 def file_kind(path: Path) -> str:
     """'pdf' | 'supplement' | 'unsupported'."""
