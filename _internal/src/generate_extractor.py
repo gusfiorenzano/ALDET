@@ -1111,6 +1111,9 @@ class RateLimiter:
         self.tpm_limit = tpm
         self.daily_limit = daily_limit
         self.state_file = state_file
+        # Set when the provider answers that the daily quota is used up. Kept in memory only:
+        # the request count saved for the day stays the real one.
+        self.quota_exhausted = False
         self.last_call_start = 0.0
         self.last_request_duration = 0.0
         self.last_call_tokens = 0
@@ -1165,7 +1168,7 @@ class RateLimiter:
                 self.state["requests_today"] = 0
                 self.state["tokens_today"] = 0
                 self.save_state()
-            return self.state["requests_today"] < self.daily_limit
+            return not self.quota_exhausted and self.state["requests_today"] < self.daily_limit
 
     def record_request(self, estimated_tokens: int = 0):
         with self._lock:
@@ -3101,6 +3104,7 @@ def wait_for_quota_reset(rate_limiter: "RateLimiter", provider: str) -> bool:
                 rl.state["date"] = datetime.date.today().isoformat()
                 rl.state["requests_today"] = 0
                 rl.state["tokens_today"] = 0
+                rl.quota_exhausted = False
                 rl.save_state()
         EXHAUSTED_MODELS.clear()
         _LAST_QUOTA_RESET[0] = time.time()
@@ -3136,8 +3140,7 @@ def process_batch(provider: str, api_key: str, gemini_client: Any, model: str, b
             return None
         if WAIT_FOR_QUOTA and not _stop_new_work() and wait_for_quota_reset(rate_limiter, provider):
             continue
-        rate_limiter.state["requests_today"] = max(int(rate_limiter.state.get("requests_today", 0)), rate_limiter.daily_limit)
-        rate_limiter.save_state()
+        rate_limiter.quota_exhausted = True
         return None
 
 
@@ -4893,8 +4896,21 @@ def main():
         return
 
     if args.reset_state and os.path.exists(args.state_file):
+        # A new spreadsheet starts with no article done, but the requests already sent today
+        # still count against the provider's daily quota: keep that count.
+        kept: Dict[str, Any] = {}
+        try:
+            with open(args.state_file, "r", encoding="utf-8") as f:
+                old = json.load(f)
+            if old.get("date") == datetime.date.today().isoformat():
+                kept = {k: old.get(k, 0) for k in ("date", "requests_today", "tokens_today")}
+        except Exception:
+            pass
         os.remove(args.state_file)
-        print(f"[Reset] Removed previous state file '{args.state_file}'.")
+        if kept:
+            with open(args.state_file, "w", encoding="utf-8") as f:
+                json.dump({**kept, "processed_files": {}}, f, indent=2)
+        print(f"[Reset] Started a new state file for '{args.state_file}' (today's request count kept).")
 
     if args.base_url and not validate_http_url(args.base_url):
         print("ERROR: --base-url must be a valid http:// or https:// URL.")

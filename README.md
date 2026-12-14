@@ -1,6 +1,6 @@
 # ALDET — Academic Literature Data Extractor
 
-![Version](https://img.shields.io/badge/Version-v2.6.1-0891B2?style=flat-square)
+![Version](https://img.shields.io/badge/Version-v2.6.2-0891B2?style=flat-square)
 ![Release Stage](https://img.shields.io/badge/Release_Stage-Beta-38BDF8?style=flat-square)
 ![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?style=flat-square)
 ![GUI](https://img.shields.io/badge/GUI-PySide6--Essentials-41CD52?style=flat-square)
@@ -12,6 +12,10 @@
 > **Development Note:** This project was **vibe-coded** — designed iteratively through human-in-the-loop research workflows, testing, and prompt/code refinement.
 
 ---
+
+## What's New in v2.6.2 (Beta)
+
+- **Real request count for the day** — when the provider answers that the daily quota is used up, ALDET stops as before but no longer marks the day's count as full (it showed e.g. 450/450 after a single request). Starting a new spreadsheet keeps the requests already sent today in the count, instead of starting again from zero.
 
 ## What's New in v2.6.1 (Beta)
 
