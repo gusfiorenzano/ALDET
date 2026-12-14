@@ -4137,6 +4137,19 @@ class MainWindow(QMainWindow):
         ctrl_h.addWidget(self.btn_start_ext)
         ctrl_h.addWidget(self.btn_pause_ext)
         ctrl_h.addStretch(1)
+        self.btn_ext_view_results = QPushButton("View Extraction Result")
+        self.btn_ext_view_results.setMinimumHeight(34)
+        self.btn_ext_view_results.setToolTip(
+            "Opens the Excel table of the selected prompt (saved after every article). "
+            "If it does not exist yet, opens the Results folder."
+        )
+        self.btn_ext_view_results.clicked.connect(self._open_extract_result)
+        self.btn_ext_open_prompts = QPushButton("Open Prompts Folder")
+        self.btn_ext_open_prompts.setMinimumHeight(34)
+        self.btn_ext_open_prompts.setToolTip("Opens the project's Prompts/ folder.")
+        self.btn_ext_open_prompts.clicked.connect(self._open_prompts_folder)
+        ctrl_h.addWidget(self.btn_ext_view_results)
+        ctrl_h.addWidget(self.btn_ext_open_prompts)
         lay.addLayout(ctrl_h)
 
         status_card = _make_card("AccentCard")
@@ -4208,6 +4221,21 @@ class MainWindow(QMainWindow):
     def _open_current_extract_log_file(self) -> None:
         if self._ext_log_file_path and self._ext_log_file_path.exists():
             _open_local_path(self._ext_log_file_path)
+
+    def _open_extract_result(self) -> None:
+        p_str = self.cmb_ext_prompt.currentData()
+        if p_str:
+            xlsx_n, _csv_n = launcher.get_expected_output_filenames(Path(p_str))
+            xlsx_p = launcher.RESULTS_DIR / xlsx_n
+            if xlsx_n and xlsx_p.is_file():
+                _open_local_path(xlsx_p)
+                return
+        launcher.RESULTS_DIR.mkdir(parents=True, exist_ok=True)
+        _open_local_path(launcher.RESULTS_DIR)
+
+    def _open_prompts_folder(self) -> None:
+        launcher.PROMPTS_DIR.mkdir(parents=True, exist_ok=True)
+        _open_local_path(launcher.PROMPTS_DIR)
 
     def _update_extract_output_preview(self) -> None:
         p_str = self.cmb_ext_prompt.currentData()
