@@ -151,6 +151,19 @@ def read_prompt_elements(prompt_path: Path) -> Tuple[List[Tuple[str, Any]], str]
 
 
 MD_SECOND_PASS_RE = re.compile(r"^pass\s*2\b", re.IGNORECASE)
+MD_SECOND_PASS_HEADING_RE = re.compile(r"^#+\s*pass\s*2\b.*$", re.IGNORECASE | re.MULTILINE)
+
+
+def read_evidence_guide(prompt_path: Path) -> str:
+    """Text of a Markdown prompt's second pass ("# PASS 2 — EVIDENCE"), without human-only comments.
+
+    The first request no longer carries it; ALDET sends it with the separate Evidence requests, so the
+    rules the user wrote for Evidence are still followed. Empty for prompts without that section."""
+    if prompt_path.suffix.lower() != ".md":
+        return ""
+    text = re.sub(r"<!--.*?-->", "", prompt_path.read_text(encoding="utf-8-sig"), flags=re.DOTALL)
+    m = MD_SECOND_PASS_HEADING_RE.search(text)
+    return text[m.start():].strip() if m else ""
 MD_TABLE_SEPARATOR_RE = re.compile(r"^\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)*\|?\s*$")
 
 
@@ -524,6 +537,8 @@ OUTPUT SIZE RULES (they override any other instruction about how the JSON is wri
    The application copies them to the other records of that article.
 4. NEVER merge, summarize or drop records to save space, and never pick a single "representative" record. If the response may not
    fit all records, write the records in the order of Records_List and stop cleanly: the application will request the remaining ones.
+5. EVIDENCE COMES LATER: return "Evidence": [] in this answer. The application asks for the Evidence of the extracted records in
+   separate, smaller requests, so the whole output budget here goes to Screening and Database.
 """
 
 
@@ -618,6 +633,13 @@ FALLBACK_OUTPUT_TOKENS = 32768
 # ALDET asks only for the missing records, RECORDS_PER_CONTINUATION at a time.
 RECORDS_PER_CONTINUATION = 8
 MAX_CONTINUATION_CALLS = 15
+# Completeness check: after the first answer, one short request asks the AI to re-read the article and
+# list tested formulations missing from its own Records_List (small models tend to stop counting early).
+VERIFY_RECORD_LIST = True
+# Evidence is requested apart from the extraction, a few records at a time: in the same answer it
+# competed with the records for the output budget and came back almost empty.
+EVIDENCE_PASS = True
+EVIDENCE_RECORDS_PER_CALL = 5
 # Articles extracted at the same time (--workers). 0 = automatic: about one article per 3
 # requests/min of the plan, so the RPM limit, not waiting for each answer, sets the pace.
 MAX_PARALLEL_ARTICLES = 8
@@ -963,6 +985,8 @@ _NONE_IS_VALUE = any(str(a).strip().lower() == "none" for vals in SCHEMA_ALLOWED
 CUSTOM_VALIDATION_RULES = __CUSTOM_VALIDATION_RULES_REPR__
 EMBEDDED_OPERATIONAL_PROMPT = __EMBEDDED_PROMPT_REPR__
 JSON_SCHEMA_INSTRUCTION = __JSON_SCHEMA_REPR__
+# Second-pass (Evidence) rules written in the prompt, sent with each Evidence request.
+EVIDENCE_GUIDE = __EVIDENCE_GUIDE_REPR__
 LOCAL_DICTIONARY_ROWS: List[Dict[str, str]] = __LOCAL_DICTIONARY_REPR__
 ARTICLE_LEVEL_COLUMN_KEYS = {
     "article_title", "authors", "year", "doi", "article_summary", "journal", "publication_year",
@@ -1300,7 +1324,7 @@ def salvage_truncated_json(text: str) -> Dict[str, Any]:
     text = _strip_json_wrappers(text)
     decoder = json.JSONDecoder()
     out: Dict[str, Any] = {}
-    for key in ("Screening", "Database", "Evidence", "Dictionary"):
+    for key in ("Screening", "Database", "Evidence", "Dictionary", "Missing_Records"):
         m = re.search(r'"' + key + r'"\s*:\s*\[', text)
         if not m:
             continue
@@ -1330,7 +1354,7 @@ def parse_model_output(text: str, truncated: bool) -> Optional[Dict[str, Any]]:
         except (json.JSONDecodeError, ValueError):
             pass
     salvaged = salvage_truncated_json(text)
-    if not salvaged.get("Screening") and not salvaged.get("Database"):
+    if not any(salvaged.get(k) for k in ("Screening", "Database", "Evidence", "Missing_Records")):
         return None
     salvaged["_truncated"] = True
     n_db = len(salvaged.get("Database", []))
@@ -3624,6 +3648,8 @@ def complete_missing_records(pdata: Dict[str, Any], main_path: Path, call_ai: An
             lx = str(x).strip()
             if lx and lx not in labels:
                 labels.append(lx)
+    if VERIFY_RECORD_LIST and not _stop_new_work():
+        labels = verify_record_list(scr, labels, db, call_ai)
     identified = max(_to_int(scr.get("Records_Identified")), len(labels))
     pdata["_identified"] = identified
 
@@ -3676,7 +3702,153 @@ def complete_missing_records(pdata: Dict[str, Any], main_path: Path, call_ai: An
             _log_ok(f"Record completion: {len(db)}/{identified} record(s) after {calls} follow-up call(s)")
         else:
             _log_warn(f"Record completion: {len(db)}/{identified} record(s)", f"Stopped after {calls} follow-up call(s); the article is marked PARTIAL.")
-    return repair_schema_errors(pdata, call_ai)
+    pdata = repair_schema_errors(pdata, call_ai)
+    if EVIDENCE_PASS:
+        pdata = collect_evidence(pdata, call_ai)
+    return pdata
+
+
+def verify_record_list(scr: Dict[str, Any], labels: List[str], db: List[Dict[str, Any]], call_ai: Any) -> List[str]:
+    """Asks the AI once to re-read the article and name tested formulations missing from its list.
+
+    The missing ones are appended to Records_List (and Records_Identified), so the continuation
+    requests below extract them. On any failure the list is kept as it was."""
+    known = list(labels) or [_record_label(r) or str(r.get("Original_Code") or r.get("Record_ID") or "") for r in db]
+    known = [k for k in known if k]
+    instruction = (
+        "\n\n================================================================================\n"
+        "COMPLETENESS CHECK FOR THIS ARTICLE (do not extract values now):\n"
+        f"Your previous answer identified {len(known)} record(s):\n"
+        + "\n".join(f"- {k}" for k in known)
+        + "\n\nRe-read the WHOLE article and every supplementary file: all tables, figure panels, figure captions and "
+        "methods. Following the record rules of the protocol (every change in composition, concentration, pH, oil, phase "
+        "ratio, particle/modification or processing is a separate record), list every tested record that is NOT in the list "
+        "above. Do not repeat records already listed, and do not split a listed record into parts.\n"
+        "Answer ONLY with a JSON object {\"Missing_Records\": [\"short unique label\", ...]} "
+        "(an empty list if nothing is missing): no Screening, no Database, no Evidence.\n"
+    )
+    _log_step("Checking records", f"{len(known)} identified · asking the AI for any it missed")
+    res = call_ai(instruction)
+    if not isinstance(res, dict):
+        return labels
+    raw = res.get("Missing_Records")
+    if not isinstance(raw, list):
+        return labels
+    seen = {k.strip().lower() for k in known}
+    extra: List[str] = []
+    for x in raw:
+        lx = str(x.get("Record_Label") or x.get("label") or "") if isinstance(x, dict) else str(x)
+        lx = lx.strip()
+        if lx and lx.lower() not in seen:
+            seen.add(lx.lower())
+            extra.append(lx)
+    if not extra:
+        _log_ok(f"Record check: no missing records ({len(known)} identified)")
+        return labels
+    new_labels = known + extra
+    scr["Records_List"] = new_labels
+    scr["Records_Identified"] = len(new_labels)
+    _log_ok(f"Record check: {len(extra)} more record(s) found · {len(new_labels)} identified")
+    return new_labels
+
+
+EVIDENCE_SKIP_KEYS = {"record_label", "record_id", "article_id", "notes", "pending_issues", "formulation_description",
+                      "verification_status", "source_file", "supplements_consulted", "extraction_model"}
+
+
+def _evidence_view(rec: Dict[str, Any]) -> Dict[str, Any]:
+    """The record as shown in an Evidence request: its id and the values that need a source."""
+    out = {"Record_ID": rec.get("Record_ID")}
+    for k, v in rec.items():
+        if str(k).lower() in EVIDENCE_SKIP_KEYS or str(k).lower() in ARTICLE_LEVEL_COLUMN_KEYS or is_missing_val(v):
+            continue
+        out[k] = v
+    label = _record_label(rec)
+    if label:
+        out["Record_Label"] = label
+    return out
+
+
+def collect_evidence(pdata: Dict[str, Any], call_ai: Any) -> Dict[str, Any]:
+    """Requests the Evidence of the extracted records, EVIDENCE_RECORDS_PER_CALL records per request.
+
+    Records first get unique Record_IDs, so each Evidence entry links to its record when the
+    workbook is written. Evidence a request returns replaces whatever the first answer gave for the
+    same records; records whose request fails keep the first answer's Evidence."""
+    db = _as_dict_list(pdata.get("Database"))
+    if not db:
+        return pdata
+    used: set = set()
+    for i, rec in enumerate(db, 1):
+        rid = str(rec.get("Record_ID") or "").strip()
+        if not rid or rid in used or is_missing_val(rid):
+            rid = f"R{i:03d}"
+            while rid in used:
+                rid += "b"
+            rec["Record_ID"] = rid
+        used.add(rid)
+
+    guide = ("\nEvidence rules from the protocol:\n" + EVIDENCE_GUIDE + "\n") if EVIDENCE_GUIDE else ""
+    new_evidence: List[Dict[str, Any]] = []
+    covered: set = set()
+    calls = 0
+
+    def ask(group: List[Dict[str, Any]]) -> None:
+        nonlocal calls
+        if not group or _stop_new_work():
+            return
+        views = [_evidence_view(r) for r in group]
+        instruction = (
+            "\n\n================================================================================\n"
+            "EVIDENCE REQUEST FOR THIS ARTICLE (records and Screening are already done):\n"
+            "These are records you extracted from this article:\n"
+            + json.dumps(views, ensure_ascii=False)
+            + "\n\nFor EACH of these records, write one Evidence entry for every value shown (Column_Name = the key exactly "
+            "as written, Record_ID = the record's Record_ID exactly as given), and one entry with Missing_Reason for each "
+            "value of the protocol you left null because of a conflict, range, inequality or censored value. Locate every "
+            "value in the files (filename, page, section, table or figure) and copy a short excerpt. Never change the "
+            "record values here: if the article does not support a value, say so in Pending_Issue.\n"
+            + guide
+            + "Answer ONLY with a JSON object {\"Evidence\": [...]} using the Evidence fields of the output format: "
+            "no Screening, no Database, no other records.\n"
+        )
+        calls += 1
+        _log_step("Collecting evidence", f"{len(covered) + len(group)}/{len(db)} record(s) · request {calls}")
+        res = call_ai(instruction)
+        if not isinstance(res, dict):
+            return
+        if res.get("_truncated") and len(group) > 1:
+            half = (len(group) + 1) // 2
+            ask(group[:half])
+            ask(group[half:])
+            return
+        ids = {str(r["Record_ID"]) for r in group}
+        by_label = {_record_label(r): str(r["Record_ID"]) for r in group if _record_label(r)}
+        got = []
+        for e in _as_dict_list(res.get("Evidence")):
+            rid = str(e.get("Record_ID", "")).strip()
+            if rid not in ids and rid in by_label:
+                e["Record_ID"] = rid = by_label[rid]
+            if rid in ids:
+                got.append(e)
+        if not got and len(group) == 1:
+            got = [dict(e, Record_ID=group[0]["Record_ID"]) for e in _as_dict_list(res.get("Evidence"))]
+        if got:
+            new_evidence.extend(got)
+            covered.update(str(e.get("Record_ID", "")).strip() for e in got)
+
+    for start in range(0, len(db), EVIDENCE_RECORDS_PER_CALL):
+        ask(db[start:start + EVIDENCE_RECORDS_PER_CALL])
+
+    old = [e for e in _as_dict_list(pdata.get("Evidence")) if str(e.get("Record_ID", "")).strip() not in covered]
+    pdata["Evidence"] = old + new_evidence
+    if calls:
+        msg = f"Evidence: {len(new_evidence)} entr(ies) for {len(covered)}/{len(db)} record(s) in {calls} request(s)"
+        if len(covered) < len(db):
+            _log_warn(msg, "Records without Evidence keep what the first answer gave, if anything.")
+        else:
+            _log_ok(msg)
+    return pdata
 
 
 def main():
@@ -4150,6 +4322,7 @@ def render_extractor_script(
         "__CUSTOM_VALIDATION_RULES_REPR__": rules_formatted,
         "__EMBEDDED_PROMPT_REPR__": repr(meta["operational_text"]),
         "__JSON_SCHEMA_REPR__": repr(json_schema),
+        "__EVIDENCE_GUIDE_REPR__": repr(meta.get("evidence_guide", "")),
         "__LOCAL_DICTIONARY_REPR__": repr(build_local_dictionary(meta)),
         "__SCHEMA_MODE__": repr(meta.get("schema_mode", False)),
         "__SCHEMA_KEYS_REPR__": repr(meta.get("schema_keys", {})),
@@ -4177,6 +4350,7 @@ def write_extractor_script(
     """Reads a prompt, writes its extraction script to out_path and returns the prompt metadata."""
     op_elements, operational_text = read_prompt_elements(Path(prompt_path))
     meta = parse_prompt_metadata(op_elements, operational_text, Path(prompt_path))
+    meta["evidence_guide"] = read_evidence_guide(Path(prompt_path))
     script_code = render_extractor_script(
         meta,
         excel_override=excel_override,
