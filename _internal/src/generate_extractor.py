@@ -581,6 +581,10 @@ import requests
 from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
 from openpyxl.utils import get_column_letter
 from pypdf import PdfReader, PdfWriter
+import logging
+
+# pypdf warns once per font when the optional fontTools is missing; the text is still read.
+logging.getLogger("pypdf").setLevel(logging.ERROR)
 
 from aldet_shared import ALL_AUDIT_COLUMNS, add_audit_sheet, is_supplement_name, read_docx_xml_safely, redact_secrets, validate_http_url, weak_articles_in_report
 
@@ -700,6 +704,19 @@ def print(*args, **kwargs) -> None:  # noqa: A001 - shadows the builtin for this
     with _PRINT_LOCK:
         builtins.print(*args, **kwargs)
 EXHAUSTED_MODELS: set = set()
+ACTIVE_FALLBACK_MODELS: List[str] = []
+
+
+def _daily_quota_note(model: str, err_text: str = "") -> str:
+    """What happens after a daily quota error, plus the quota the provider names."""
+    m = re.search(r"quota_?id['\"]?\s*[:=]\s*['\"]?([A-Za-z0-9_\-]+)", err_text or "", re.I)
+    v = re.search(r"quota_?value['\"]?\s*[:=]\s*['\"]?(\d+)", err_text or "", re.I)
+    quota = f"Provider quota: {m.group(1)}" + (f" (limit {v.group(1)})" if v else "") + ". " if m else ""
+    nxt = [f for f in ACTIVE_FALLBACK_MODELS if f != model and f not in EXHAUSTED_MODELS]
+    if nxt:
+        return quota + f"Trying the backup model '{nxt[0]}'."
+    return quota + ("No backup model is set, so the run stops here. Resume after the daily reset, "
+                    "or pick 'When: Start NOW and continue day after day' to wait for it automatically.")
 _ANSI_STRIP_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 
 
@@ -2833,7 +2850,7 @@ def process_batch_with_gemini(client: Any, model: str, batch: List[Tuple[Path, L
                     continue
                 if any(k in err_msg for k in ["Generate Content API requests per day", "PerDay", "requests_per_day"]):
                     EXHAUSTED_MODELS.add(model)
-                    _log_warn(f"Daily Quota Reached for '{model}'", "This model hit its daily limit. ALDET will try your next backup model if configured.")
+                    _log_warn(f"Daily Quota Reached for '{model}'", _daily_quota_note(model, err_msg))
                     return None
                 if not retry_after_api_error(err_msg, attempt, max_retries):
                     return None
@@ -3013,7 +3030,7 @@ def process_batch_with_openai(api_key: str, model: str, batch: List[Tuple[Path, 
                     cat, detail = describe_api_error(f"HTTP {resp.status_code}")
                     _TS.last_api_error = f"{cat}: {detail}"
                     EXHAUSTED_MODELS.add(model)
-                    _log_warn(f"Daily Quota Reached for '{model}'", "Rolling over to backup model if configured.")
+                    _log_warn(f"Daily Quota Reached for '{model}'", _daily_quota_note(model, resp.text))
                     return None
                 if retry_after_api_error(f"HTTP {resp.status_code}", attempt, max_retries, resp.text, resp.headers.get("retry-after")):
                     continue
@@ -4917,6 +4934,7 @@ def main():
     fallback_list = [m.strip() for m in (args.fallback_models or "").split(",") if m.strip()]
     if WAIT_FOR_QUOTA:
         fallback_list = []  # same model every day: no backup model
+    ACTIVE_FALLBACK_MODELS[:] = fallback_list
     plan_model = (args.plan_model or "").strip()
     plan_limiter: Optional[RateLimiter] = None
     if plan_model and plan_model != args.model:

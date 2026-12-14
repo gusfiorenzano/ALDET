@@ -1,6 +1,6 @@
 # ALDET — Academic Literature Data Extractor
 
-![Version](https://img.shields.io/badge/Version-v2.6.0-0891B2?style=flat-square)
+![Version](https://img.shields.io/badge/Version-v2.6.1-0891B2?style=flat-square)
 ![Release Stage](https://img.shields.io/badge/Release_Stage-Beta-38BDF8?style=flat-square)
 ![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?style=flat-square)
 ![GUI](https://img.shields.io/badge/GUI-PySide6--Essentials-41CD52?style=flat-square)
@@ -12,6 +12,11 @@
 > **Development Note:** This project was **vibe-coded** — designed iteratively through human-in-the-loop research workflows, testing, and prompt/code refinement.
 
 ---
+
+## What's New in v2.6.1 (Beta)
+
+- **Clearer daily quota message** — when a model reaches its daily limit, the log shows the quota the provider names (e.g. its limit per day) and says what happens next: the backup model it moves to, or, with no backup model, that the run stops and how to have it wait for the reset.
+- **Cleaner extraction log** — the repeated *fontTools is required…* lines from the PDF reader no longer fill the log (the text is read the same way).
 
 ## What's New in v2.6.0 (Beta)
 
@@ -73,7 +78,7 @@ Download the program for your operating system (a single `.exe` on Windows, a `.
 ### Windows
 Works on Windows 10 (version 1809 or newer) and Windows 11. ALDET stays on Qt 6.12, the last Qt release that supports Windows 10.
 
-1. Download **`ALDET_v2.6.0_Beta_Windows.exe`** (you can rename it to `ALDET.exe`) and put it anywhere, e.g. your Desktop.
+1. Download **`ALDET_v2.6.1_Beta_Windows.exe`** (you can rename it to `ALDET.exe`) and put it anywhere, e.g. your Desktop.
 2. Double-click it. The first start of each session takes a few seconds while the program unpacks itself.
    - Windows SmartScreen may warn about an unrecognized app the first time: click **"More info" → "Run anyway"**.
    - Opening it again while it is running brings the existing window forward.
