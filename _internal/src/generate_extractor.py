@@ -24,7 +24,6 @@ The generated script:
 """
 
 import argparse
-import ast
 import json
 import os
 import re
@@ -632,7 +631,18 @@ FALLBACK_OUTPUT_TOKENS = 32768
 # Completeness: when an article has more records identified than returned (output limit hit),
 # ALDET asks only for the missing records, RECORDS_PER_CONTINUATION at a time.
 RECORDS_PER_CONTINUATION = 8
-MAX_CONTINUATION_CALLS = 15
+MAX_CONTINUATION_CALLS = 30
+# Record list first: the first request for an article asks only for Screening and the list of every
+# record (label per record); the records are then requested a few at a time. Any prompt benefits:
+# the AI commits to the full list before spending its output budget on values.
+ENUMERATE_FIRST = True
+# What to do with an article that is already in the spreadsheet (same file, DOI or title):
+# skip (default) | replace (the old rows are removed) | version (kept as a new article)
+ON_DUPLICATE = "skip"
+# Review_Flags sheet: values a person should look at (no Evidence, possible unit error, value
+# removed by the schema, Evidence that does not support the value, incomplete article).
+OUTLIER_FACTOR = 100.0
+OUTLIER_MIN_VALUES = 8
 # Completeness check: after the first answer, one short request asks the AI to re-read the article and
 # list tested formulations missing from its own Records_List (small models tend to stop counting early).
 VERIFY_RECORD_LIST = True
@@ -671,6 +681,8 @@ class _ThreadState(threading.local):
         self.last_used_model = ""
         self.tag = ""  # e.g. "[#3]": marks the lines a parallel worker prints
         self.finishing = False  # this thread's article was started before a pause: finish it
+        self.req_count = 0  # AI answers received for the current article (Quality_Report)
+        self.tok_count = 0  # tokens reported by the provider for the current article
 
 
 _TS = _ThreadState()
@@ -1000,6 +1012,8 @@ SHEET_THEMES = {
     "Screening":  ("3B5998", "3B5998"),
     "Evidence":   ("375623", "375623"),
     "Audit":      ("833C0C", "833C0C"),
+    "Review_Flags": ("BF8F00", "BF8F00"),
+    "Quality_Report": ("7030A0", "7030A0"),
 }
 
 CANONICAL_HEADERS_DATABASE = __CANONICAL_HEADERS_REPR__
@@ -1141,6 +1155,7 @@ class RateLimiter:
             self.save_state()
 
     def update_actual_tokens(self, actual_tokens: int, estimated_tokens: int):
+        _TS.tok_count += max(0, int(actual_tokens or 0))
         with self._lock:
             effective_tok = max(actual_tokens, estimated_tokens)
             self.last_call_tokens = effective_tok
@@ -1723,7 +1738,7 @@ def _compute_file_sha256(file_path: Path) -> str:
 # it instead of asking the AI again. Only complete extractions are kept: a PARTIAL article is
 # always extracted again.
 ARTICLE_CACHE_DIR = Path("_internal/state/.article_cache")
-ARTICLE_CACHE_VERSION = "v1"
+ARTICLE_CACHE_VERSION = "v2"  # v2: record list first, completeness check, separate Evidence
 USE_ARTICLE_CACHE = True
 
 
@@ -2873,6 +2888,7 @@ def process_batch(provider: str, api_key: str, gemini_client: Any, model: str, b
             result = process_batch_with_openai(api_key, current_model, batch, system_prompt, rate_limiter, base_url=url, timeout_sec=timeout_sec, prefer_text_pdf=(provider in ("deepseek", "custom")), extra_instruction=extra_instruction)
         if result is not None:
             _TS.last_used_model = f"{provider} / {current_model}"
+            _TS.req_count += 1
             return result
     if all(m in EXHAUSTED_MODELS for m in models_to_try):
         rate_limiter.state["requests_today"] = rate_limiter.daily_limit
@@ -3245,6 +3261,13 @@ def update_summary_sheet(wb: openpyxl.Workbook) -> None:
                 audit_divergent += 1
 
     models_summary = ", ".join(f"{m} ({cnt})" for m, cnt in sorted(model_counts.items(), key=lambda x: -x[1])) if model_counts else "Not recorded"
+    flag_counts: Dict[str, int] = {}
+    if "Review_Flags" in wb.sheetnames:
+        fh = [c.value for c in wb["Review_Flags"][1]]
+        if "Check" in fh:
+            for fr in wb["Review_Flags"].iter_rows(min_row=2, values_only=True):
+                k = str(fr[fh.index("Check")] or "")
+                flag_counts[k] = flag_counts.get(k, 0) + 1
     ws_sum.append(["Metric", "Value", "Notes", "Details"])
     for row in [
         ["Last Updated", datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"), "Automatic timestamp", ""],
@@ -3256,6 +3279,8 @@ def update_summary_sheet(wb: openpyxl.Workbook) -> None:
         ["Excluded - Out of Scope", cat_counts["Out of scope"], "Outside protocol scope", "PRISMA Excluded"],
         ["Pending Articles", cat_counts["Pending"], "Requires human eligibility review", "Screening sheet"],
         ["Total Records Extracted", n_records, "Total rows in Database", "Database sheet"],
+        ["Values Flagged for Review", sum(flag_counts.values()),
+         " | ".join(f"{k}: {v}" for k, v in sorted(flag_counts.items())) or "None", "Review_Flags sheet"],
         ["Human Audit Sample", audit_total, f"Verified: {audit_verified} | Divergent: {audit_divergent} | Pending: {max(0, audit_total - audit_verified - audit_divergent)}", "Audit sheet"],
         ["", "", "", ""],
         ["Column_Name", "Filled_Rows", "Missing_NaN_Rows", "Completeness (%)"],
@@ -3371,6 +3396,388 @@ def ensure_local_dictionary(wb: openpyxl.Workbook, database_headers: List[Any]) 
         existing.add(col)
 
 
+def existing_article_files(wb: openpyxl.Workbook) -> Dict[str, str]:
+    """{main article filename: Article_ID} for the articles already written (duplicates excluded)."""
+    out: Dict[str, str] = {}
+    if "Screening" not in wb.sheetnames:
+        return out
+    ws = wb["Screening"]
+    headers = [c.value for c in ws[1]]
+    try:
+        f_i, a_i = headers.index("Filename"), headers.index("Article_ID")
+    except ValueError:
+        return out
+    t_i = headers.index("Document_Type") if "Document_Type" in headers else None
+    c_i = headers.index("Screening_Category") if "Screening_Category" in headers else None
+    for row in ws.iter_rows(min_row=2, values_only=True):
+        if t_i is not None and "supplementary" in str(row[t_i] or "").lower():
+            continue
+        if c_i is not None and str(row[c_i] or "").strip().lower() == "duplicate":
+            continue
+        fn, aid = str(row[f_i] or "").strip(), str(row[a_i] or "").strip()
+        if fn and aid and fn not in out:
+            out[fn] = aid
+    return out
+
+
+HEADERS_REVIEW_FLAGS = ["Flag_ID", "Article_ID", "Record_ID", "Column_Name", "Value", "Check", "Detail", "Reviewer_Decision"]
+SCHEMA_NOTE_RE = re.compile(r"(?:^|;\s*)([^;:]+?):\s*('([^']*)'\s*is not an allowed value|non-numeric value '([^']*)' removed)")
+
+
+def _as_float(val: Any) -> Optional[float]:
+    if isinstance(val, bool) or is_missing_val(val):
+        return None
+    try:
+        return float(str(val).strip().replace(",", "."))
+    except ValueError:
+        return None
+
+
+def rebuild_review_flags(wb: openpyxl.Workbook) -> None:
+    """Rewrites the Review_Flags sheet from Database, Evidence and Screening.
+
+    One row per value a person should check, so the review starts from a short list instead of
+    every cell. Works for any prompt: numeric columns are the ones whose values are numbers.
+      NO_EVIDENCE      numeric value without an Evidence entry for its record and column
+      POSSIBLE_UNIT    value 100x above/below the column's median (wrong unit or decimal point?)
+      SCHEMA_REMOVED   value outside the allowed vocabulary/type, removed and noted by ALDET
+      EVIDENCE_ISSUE   the Evidence entry reports a conflict or does not support the value
+      INCOMPLETE       article marked PARTIAL (fewer records extracted than identified)
+    The Reviewer_Decision column is kept for flags that are still present."""
+    if "Database" not in wb.sheetnames:
+        return
+    ws_db = wb["Database"]
+    hdr = [c.value for c in ws_db[1]]
+    if "Record_ID" not in hdr:
+        return
+    rid_i = hdr.index("Record_ID")
+    aid_i = hdr.index("Article_ID") if "Article_ID" in hdr else None
+    skip_cols = {"Record_ID", "Article_ID", "Year", "Extraction_Model", "Verification_Status"}
+    skip_cols |= {c for c in hdr if c and (str(c).lower() in ARTICLE_LEVEL_COLUMN_KEYS or str(c).endswith("_ID"))}
+    notes_cols = [i for i, c in enumerate(hdr) if c in (header_for("Pending_Issues"), header_for("Notes"), "Pending_Issues", "Notes")]
+    rows = [r for r in ws_db.iter_rows(min_row=2, values_only=True) if r and r[rid_i]]
+
+    numeric_cols: Dict[int, List[float]] = {}
+    for i, c in enumerate(hdr):
+        if not c or c in skip_cols or i in notes_cols:
+            continue
+        if SCHEMA_MODE and c in SCHEMA_COLUMN_TYPES:
+            if SCHEMA_COLUMN_TYPES[c] not in ("number", "integer") or SCHEMA_ALLOWED_VALUES.get(c):
+                continue
+        vals = [_as_float(r[i]) for r in rows if not is_missing_val(r[i])]
+        if vals and all(v is not None for v in vals):
+            numeric_cols[i] = [v for v in vals if v is not None]
+
+    evidence_keys: set = set()
+    ev_issues: List[Tuple[str, str, str, str, str]] = []
+    auto_flags: List[Tuple[str, str, str, str, str, str]] = []
+    if "Evidence" in wb.sheetnames:
+        ws_ev = wb["Evidence"]
+        eh = [c.value for c in ws_ev[1]]
+        gi = lambda name: eh.index(name) if name in eh else None
+        e_r, e_c, e_a = gi("Record_ID"), gi("Column_Name"), gi("Article_ID")
+        e_p, e_m, e_v = gi("Pending_Issue"), gi("Missing_Reason"), gi("Original_Value")
+        e_k, e_kd = gi("Auto_Check"), gi("Auto_Check_Detail")
+        for er in ws_ev.iter_rows(min_row=2, values_only=True):
+            if e_r is None or e_c is None:
+                break
+            rid, col = str(er[e_r] or "").strip(), str(er[e_c] or "").strip()
+            evidence_keys.add((rid, col))
+            chk = str(er[e_k] or "") if e_k is not None else ""
+            if chk in UNVERIFIED_CHECKS or chk == "FIGURE_REVIEW":
+                auto_flags.append((str(er[e_a] or "") if e_a is not None else "", rid, col,
+                                   str(er[e_v] or "") if e_v is not None else "",
+                                   "FIGURE_REVIEW" if chk == "FIGURE_REVIEW" else "UNVERIFIED",
+                                   (f"{chk}: " if chk != "FIGURE_REVIEW" else "") + (str(er[e_kd] or "") if e_kd is not None else "")))
+            issue = er[e_p] if e_p is not None else None
+            reason = str(er[e_m] or "").strip().upper() if e_m is not None else ""
+            if not is_missing_val(issue) or reason == "CONFLICT":
+                detail = str(issue) if not is_missing_val(issue) else "Evidence reports a CONFLICT"
+                ev_issues.append((str(er[e_a] or "") if e_a is not None else "", rid, col,
+                                  str(er[e_v] or "") if e_v is not None else "", detail[:300]))
+
+    medians: Dict[int, float] = {}
+    for i, vals in numeric_cols.items():
+        nz = sorted(abs(v) for v in vals if v)
+        if len(nz) >= OUTLIER_MIN_VALUES:
+            medians[i] = nz[len(nz) // 2]
+
+    flags: List[List[Any]] = []
+    for r in rows:
+        rid = str(r[rid_i]).strip()
+        aid = str(r[aid_i]).strip() if aid_i is not None else (rid.split("_")[0] if "_" in rid else "")
+        for i, vals in numeric_cols.items():
+            v = r[i]
+            if is_missing_val(v):
+                continue
+            col = hdr[i]
+            if evidence_keys and (rid, col) not in evidence_keys:
+                flags.append([aid, rid, col, v, "NO_EVIDENCE", "Numeric value without an Evidence entry"])
+            med = medians.get(i)
+            fv = _as_float(v)
+            if med and fv and (abs(fv) > med * OUTLIER_FACTOR or abs(fv) < med / OUTLIER_FACTOR):
+                flags.append([aid, rid, col, v, "POSSIBLE_UNIT",
+                              f"{OUTLIER_FACTOR:g}x away from the column median ({med:g}): check unit or decimal point"])
+        for ni in notes_cols:
+            for m in SCHEMA_NOTE_RE.finditer(str(r[ni] or "")):
+                flags.append([aid, rid, m.group(1).strip(), m.group(3) if m.group(3) is not None else m.group(4),
+                              "SCHEMA_REMOVED", m.group(2)[:200]])
+    for aid, rid, col, val, detail in ev_issues:
+        flags.append([aid, rid, col, val, "EVIDENCE_ISSUE", detail])
+    for aid, rid, col, val, check, detail in auto_flags:
+        flags.append([aid, rid, col, val, check, detail[:300]])
+    if "Screening" in wb.sheetnames:
+        ws_s = wb["Screening"]
+        sh = [c.value for c in ws_s[1]]
+        if all(k in sh for k in ("Article_ID", "Processing_Status")):
+            for sr in ws_s.iter_rows(min_row=2, values_only=True):
+                if str(sr[sh.index("Processing_Status")] or "").upper() == "PARTIAL":
+                    if "Document_Type" in sh and "supplementary" in str(sr[sh.index("Document_Type")] or "").lower():
+                        continue
+                    pend = sr[sh.index("Pending_Issues")] if "Pending_Issues" in sh else ""
+                    flags.append([sr[sh.index("Article_ID")], "NaN", "NaN", "NaN", "INCOMPLETE",
+                                  str(pend or "Fewer records extracted than identified")[:300]])
+
+    decisions: Dict[Tuple[str, str, str, str], Any] = {}
+    if "Review_Flags" in wb.sheetnames:
+        old = wb["Review_Flags"]
+        oh = [c.value for c in old[1]]
+        if all(k in oh for k in ("Record_ID", "Column_Name", "Check", "Reviewer_Decision")):
+            for orow in old.iter_rows(min_row=2, values_only=True):
+                dec = orow[oh.index("Reviewer_Decision")]
+                if not is_missing_val(dec):
+                    decisions[(str(orow[oh.index("Record_ID")]), str(orow[oh.index("Column_Name")]),
+                               str(orow[oh.index("Check")]), str(orow[oh.index("Article_ID")] if "Article_ID" in oh else ""))] = dec
+        del wb["Review_Flags"]
+    ws_f = wb.create_sheet("Review_Flags")
+    ws_f.append(HEADERS_REVIEW_FLAGS)
+    for n, (aid, rid, col, val, check, detail) in enumerate(flags, 1):
+        dec = decisions.get((str(rid), str(col), check, str(aid)), "NaN")
+        ws_f.append([f"FLAG-{n:04d}", aid, rid, col, sanitize_spreadsheet_cell(val if not is_missing_val(val) else "NaN"),
+                     check, sanitize_spreadsheet_cell(detail), dec])
+
+
+# ---------------------------------------------------------------------------
+# Evidence check against the article text (no AI request): is the excerpt in the
+# file, does the value appear in it, and where in the article is it?
+# ---------------------------------------------------------------------------
+
+_NUM_TOKEN_RE = re.compile(r"[-\u2212\u2013]?\d[\d\u2009\u202f\u00a0 .,]*\d|[-\u2212\u2013]?\d")
+_INTRO_RE = re.compile(r"(?im)^\s*(?:\d+\.?\s+)?introduction\s*$")
+_METHODS_RE = re.compile(r"(?im)^\s*(?:\d+(?:\.\d+)?\.?\s+)?(?:materials?\s+and\s+methods|experimental(?:\s+section)?|methods|materials|methodology)\s*$")
+_PAGE_MARK_RE = re.compile(r"---\s*PDF\s+Page\s+(\d+)\s*---", re.IGNORECASE)
+UNIT_FACTORS = (1e3, 1e-3, 1e2, 1e-2, 1e4, 1e-4, 1e6, 1e-6, 60.0, 1 / 60.0, 3600.0, 1 / 3600.0, 24.0, 1 / 24.0)
+FIGURE_SOURCES = {"FIGURE", "FIGURE_LABEL", "DIGITIZED", "SUPPLEMENT_FIGURE"}
+
+
+def number_readings(token: str) -> Tuple[List[float], bool]:
+    """Every value a printed number can mean, and whether its format is ambiguous.
+
+    "2 000" / "2\u202f000" -> 2000; "2,5" -> 2.5; "1,234.5" -> 1234.5; "2,000" and "2.000" -> 2000 or 2
+    (ambiguous: thousands separator in one convention, decimal in the other)."""
+    t = token.strip().replace("\u2212", "-").replace("\u2013", "-")
+    t = re.sub(r"(?<=\d)[\u2009\u202f\u00a0 ](?=\d{3}(?:\D|$))", "", t)
+    t = re.sub(r"\s+", "", t).strip(".,")
+    if not t or t == "-":
+        return [], False
+    try:
+        if "," in t and "." in t:
+            dec = "," if t.rfind(",") > t.rfind(".") else "."
+            other = "." if dec == "," else ","
+            return [float(t.replace(other, "").replace(dec, "."))], False
+        for sep in (",", "."):
+            if sep in t:
+                if re.fullmatch(r"-?\d{1,3}(?:" + re.escape(sep) + r"\d{3})+", t):
+                    as_thousands = float(t.replace(sep, ""))
+                    as_decimal = float(t.replace(sep, ".")) if t.count(sep) == 1 else None
+                    return ([as_thousands] + ([as_decimal] if as_decimal is not None else [])), as_decimal is not None
+                if t.count(sep) == 1:
+                    return [float(t.replace(sep, "."))], False
+                return [], False
+        return [float(t)], False
+    except ValueError:
+        return [], False
+
+
+def value_in_text(value: Any, text: str) -> str:
+    """'' if the number is not in the text, else VERIFIED / VERIFIED_AMBIGUOUS_FORMAT / VERIFIED_UNIT_CONVERSION."""
+    target = _as_float(value)
+    if target is None:
+        sval = str(value or "").strip().lower()
+        return "VERIFIED" if sval and sval in text.lower() else ""
+    best = ""
+    for m in _NUM_TOKEN_RE.finditer(text):
+        readings, ambiguous = number_readings(m.group(0))
+        for r in readings:
+            for cand in (r, -r):
+                if abs(cand - target) <= 0.005 * max(abs(target), 1e-12):
+                    if not ambiguous:
+                        return "VERIFIED"
+                    best = "VERIFIED_AMBIGUOUS_FORMAT"
+                elif not best and target and any(abs(cand * f - target) <= 0.005 * abs(target) for f in UNIT_FACTORS):
+                    best = "VERIFIED_UNIT_CONVERSION"
+    return best
+
+
+def _compact_with_index(text: str) -> Tuple[str, List[int]]:
+    """Lower-case letters and digits only (line-break hyphens joined), with each char's original position."""
+    text = re.sub(r"(?<=[a-z])-\s*\n\s*(?=[a-z])", lambda m: " " * len(m.group(0)), text)
+    chars, idx = [], []
+    for i, ch in enumerate(text.lower()):
+        if ch.isalnum():
+            chars.append(ch)
+            idx.append(i)
+    return "".join(chars), idx
+
+
+class ArticleTexts:
+    """Full text (references included) of an article's files, for the Evidence check."""
+
+    def __init__(self, main_path: Path, supplement_paths: List[Path]):
+        self.docs: Dict[str, Tuple[str, str, List[int], int, int, int]] = {}
+        for i, p in enumerate([main_path] + list(supplement_paths)):
+            try:
+                if p.suffix.lower() == ".pdf":
+                    txt = extract_text_from_pdf(p, max_chars=10 ** 8, trim_references=False)
+                else:
+                    txt = extract_text_from_non_pdf(p, max_chars=10 ** 8)
+            except Exception:
+                continue
+            if not txt or txt.startswith("[Could not") or txt.startswith("[Image file"):
+                continue
+            compact, idx = _compact_with_index(txt)
+            ref_start = len(txt) + 1
+            if i == 0:
+                min_pos = int(len(txt) * 0.45)
+                ref_start = next((m.start() for m in _TRAILING_SECTION_RE.finditer(txt) if m.start() >= min_pos), ref_start)
+            intro = _INTRO_RE.search(txt) if i == 0 else None
+            meth = _METHODS_RE.search(txt, intro.end()) if intro else None
+            intro_span = (intro.end(), meth.start()) if (intro and meth) else (-1, -1)
+            self.docs[p.name] = (txt, compact, idx, ref_start, intro_span[0], intro_span[1])
+
+    def _ordered(self, filename: Any) -> List[str]:
+        names = list(self.docs)
+        fn = normalize_text_for_matching(str(filename or ""))
+        if fn:
+            hit = [n for n in names if normalize_text_for_matching(n) == fn or fn in normalize_text_for_matching(n)
+                   or normalize_text_for_matching(Path(n).stem) in fn]
+            return hit + [n for n in names if n not in hit]
+        return names
+
+    def check(self, ev: Dict[str, Any], value: Any) -> Tuple[str, str]:
+        """(Auto_Check, detail) for one Evidence entry and the value recorded in the Database."""
+        excerpt = str(ev.get("Short_Excerpt") or "")
+        source = str(ev.get("Value_Source") or "").upper().split(" ")[0]
+        fig = str(ev.get("Table_Figure") or "")
+        is_fig = source in FIGURE_SOURCES or fig.strip().lower().startswith(("fig", "scheme", "graph"))
+        where = f"{fig if not is_missing_val(fig) else 'figure'}, page {ev.get('PDF_Page') or '?'}, {ev.get('Filename') or ''}".strip(", ")
+        if is_missing_val(excerpt) or len(re.sub(r"\W", "", excerpt)) < 4:
+            if is_fig:
+                return "FIGURE_REVIEW", where
+            return "NO_EXCERPT", "Evidence has no excerpt to look for"
+        if not self.docs:
+            return "NOT_CHECKED", "Article text not available"
+        ex_compact, _ = _compact_with_index(excerpt)
+        for name in self._ordered(ev.get("Filename")):
+            txt, compact, idx, ref_start, i0, i1 = self.docs[name]
+            pos = compact.find(ex_compact)
+            if pos < 0 and len(ex_compact) >= 40:
+                chunks = [ex_compact[k:k + 20] for k in range(0, len(ex_compact) - 19, 20)]
+                hits = [compact.find(c) for c in chunks]
+                found = [h for h in hits if h >= 0]
+                if chunks and len(found) / len(chunks) >= 0.6:
+                    pos = found[0]
+            if pos < 0:
+                continue
+            orig = idx[pos]
+            page = None
+            for pm in _PAGE_MARK_RE.finditer(txt, 0, orig):
+                page = pm.group(1)
+            loc = f"{name}" + (f", PDF page {page}" if page else "")
+            if orig >= ref_start:
+                return "FROM_REFERENCES", f"Excerpt found in the reference list ({loc}): probably another study"
+            if i0 <= orig < i1:
+                return "FROM_INTRODUCTION", f"Excerpt found in the Introduction ({loc}): check it is this study's value"
+            if is_missing_val(value):
+                return "TEXT_FOUND", loc
+            res = value_in_text(value, excerpt)
+            if res:
+                return res, loc
+            if source == "CALCULATED":
+                return "TEXT_FOUND_CALCULATED", f"Excerpt found ({loc}); value is a calculation"
+            return "VALUE_NOT_IN_EXCERPT", f"Excerpt found ({loc}) but {value} is not in it"
+        if is_fig:
+            return "FIGURE_REVIEW", where
+        return "NOT_FOUND", "Excerpt not found in the article or its supplements"
+
+
+UNVERIFIED_CHECKS = {"NOT_FOUND", "VALUE_NOT_IN_EXCERPT", "FROM_REFERENCES", "FROM_INTRODUCTION"}
+VERIFIED_CHECKS = {"VERIFIED", "VERIFIED_AMBIGUOUS_FORMAT", "VERIFIED_UNIT_CONVERSION", "TEXT_FOUND", "TEXT_FOUND_CALCULATED"}
+HEADERS_QUALITY = [
+    "Article_ID", "Filename", "Screening_Category", "Processing_Status", "Records_Identified", "Records_Extracted",
+    "Missing_Records", "Filled_Cells_pct", "Empty_Columns_n", "Empty_Columns", "Numeric_Values", "With_Evidence",
+    "Verified_in_Text", "Not_Verified", "Figure_Review", "Review_Flags", "AI_Requests", "AI_Tokens", "Extraction_Model",
+]
+
+
+QUALITY_SKIP_COLUMNS = {"record_id", "article_id", "source_file", "supplements_consulted", "extraction_model",
+                        "verification_status", "pending_issues", "notes", "original_code", "original_sample_code",
+                        "record_category", "formulation_description"}
+
+
+def append_quality_row(wb: openpyxl.Workbook, article_id: str, filename: str, category: str, status: str,
+                       identified: int, records: List[Dict[str, Any]], missing_labels: List[str],
+                       cost: Any, model_label: str) -> None:
+    """One Quality_Report row per article: completeness, fill rate, Evidence checked in the text, flags, cost."""
+    if "Quality_Report" not in wb.sheetnames:
+        wb.create_sheet("Quality_Report").append(HEADERS_QUALITY)
+    ws = wb["Quality_Report"]
+    data_cols = [c for c in [x.value for x in wb["Database"][1]]
+                 if c and str(c).lower() not in QUALITY_SKIP_COLUMNS and str(c).lower() not in ARTICLE_LEVEL_COLUMN_KEYS
+                 and not str(c).endswith("_ID")]
+    filled = sum(1 for r in records for c in data_cols if not is_missing_val(r.get(c)))
+    total = len(records) * len(data_cols)
+    empty = [c for c in data_cols if records and all(is_missing_val(r.get(c)) for r in records)]
+    numeric = sum(1 for r in records for c in data_cols if _as_float(r.get(c)) is not None)
+
+    ids = {str(r.get("Record_ID")) for r in records}
+    with_ev, verified, unverified, figure = set(), 0, 0, 0
+    if "Evidence" in wb.sheetnames:
+        eh = [c.value for c in wb["Evidence"][1]]
+        if "Record_ID" in eh and "Column_Name" in eh:
+            ri, ci = eh.index("Record_ID"), eh.index("Column_Name")
+            ki = eh.index("Auto_Check") if "Auto_Check" in eh else None
+            for er in wb["Evidence"].iter_rows(min_row=2, values_only=True):
+                if str(er[ri]) not in ids:
+                    continue
+                with_ev.add((str(er[ri]), str(er[ci])))
+                chk = str(er[ki] or "") if ki is not None else ""
+                verified += chk in VERIFIED_CHECKS
+                unverified += chk in UNVERIFIED_CHECKS
+                figure += chk == "FIGURE_REVIEW"
+    numeric_with_ev = sum(1 for r in records for c in data_cols
+                          if _as_float(r.get(c)) is not None and (str(r.get("Record_ID")), c) in with_ev)
+    n_flags = 0
+    if "Review_Flags" in wb.sheetnames:
+        fh = [c.value for c in wb["Review_Flags"][1]]
+        if "Article_ID" in fh:
+            n_flags = sum(1 for fr in wb["Review_Flags"].iter_rows(min_row=2, values_only=True)
+                          if str(fr[fh.index("Article_ID")] or "") == article_id)
+    if "(cache)" in str(model_label):
+        req, tok = "0 (cache)", 0
+    elif isinstance(cost, dict):
+        req, tok = cost.get("requests", "NaN"), cost.get("tokens") or "NaN"
+    else:
+        req, tok = "NaN", "NaN"
+    ws.append([
+        article_id, sanitize_spreadsheet_cell(filename), category, status, identified, len(records),
+        sanitize_spreadsheet_cell("; ".join(missing_labels)[:1000]) if missing_labels else "None",
+        round(100.0 * filled / total, 1) if total else "NaN", len(empty),
+        sanitize_spreadsheet_cell(", ".join(empty)[:1000]) if empty else "None",
+        numeric, numeric_with_ev, verified, unverified, figure, n_flags, req, tok, sanitize_spreadsheet_cell(model_label),
+    ])
+
+
 class ExcelManager:
     def __init__(self, excel_path: str = EXCEL_OUTPUT):
         self.excel_path = Path(excel_path)
@@ -3440,6 +3847,27 @@ class ExcelManager:
                     return ex_id
         return None
 
+    def _find_article_by_file(self, wb: openpyxl.Workbook, filename: str) -> Optional[str]:
+        """Article_ID of the main article already written from this same file, if any."""
+        return existing_article_files(wb).get(filename)
+
+    def _remove_article(self, wb: openpyxl.Workbook, article_id: str) -> None:
+        """Deletes every row of an article (Database, Screening, Evidence, Review_Flags)."""
+        for name in ("Database", "Screening", "Evidence", "Review_Flags", "Quality_Report"):
+            if name not in wb.sheetnames:
+                continue
+            ws = wb[name]
+            headers = [c.value for c in ws[1]]
+            if "Article_ID" in headers:
+                col, match = headers.index("Article_ID") + 1, (lambda v: v == article_id)
+            elif "Record_ID" in headers:  # schema prompts: Database has no Article_ID, Record_ID = ART-xxx_FORM-yyy
+                col, match = headers.index("Record_ID") + 1, (lambda v: v.startswith(article_id + "_") or v == article_id)
+            else:
+                continue
+            for r in range(ws.max_row, 1, -1):
+                if match(str(ws.cell(r, col).value or "").strip()):
+                    ws.delete_rows(r)
+
     def append_data(self, extraction_result: Dict[str, Any], main_path: Path, supplement_paths: List[Path], model_used: str = ""):
         wb = openpyxl.load_workbook(self.excel_path)
         model_label = model_used or _TS.last_used_model or f"{DEFAULT_PROVIDER} / {DEFAULT_MODEL}"
@@ -3457,8 +3885,18 @@ class ExcelManager:
             default_doi = first_rec.get("DOI") or main_scr.get("DOI") or "NaN"
             supp_str = "; ".join([s.name for s in supplement_paths]) if supplement_paths else "NaN"
 
-            duplicate_of_id = self._find_duplicate_article(wb, str(default_doi), str(default_title))
-            canonical_article_id = self._get_next_article_id(wb)
+            duplicate_of_id = (self._find_article_by_file(wb, main_path.name)
+                               or self._find_duplicate_article(wb, str(default_doi), str(default_title)))
+            version_note = ""
+            if duplicate_of_id and ON_DUPLICATE == "replace":
+                self._remove_article(wb, duplicate_of_id)
+                canonical_article_id, duplicate_of_id = duplicate_of_id, None
+                version_note = "Replaced the earlier extraction of this article"
+            else:
+                canonical_article_id = self._get_next_article_id(wb)
+                if duplicate_of_id and ON_DUPLICATE == "version":
+                    version_note = f"New version of {duplicate_of_id} (same article extracted again)"
+                    duplicate_of_id = None
             scr_cat = str(main_scr.get("Screening_Category") or "Included").strip()
 
             if duplicate_of_id:
@@ -3474,6 +3912,9 @@ class ExcelManager:
                     for c, v in first_vals.items():
                         if is_missing_val(raw_r.get(c)):
                             raw_r[c] = v
+            got_labels = {_record_label(r) for r in raw_records if _record_label(r)}
+            listed = main_scr.get("Records_List") if isinstance(main_scr.get("Records_List"), list) else []
+            missing_labels = [str(x).strip() for x in listed if str(x).strip() and str(x).strip() not in got_labels]
             for raw_r in raw_records:
                 if "Record_Label" not in CANONICAL_HEADERS_DATABASE:
                     raw_r.pop("Record_Label", None)
@@ -3492,6 +3933,8 @@ class ExcelManager:
             is_partial = not excluded and (len(records) < identified or (bool(extraction_result.get("_truncated")) and identified == 0))
             processing_status = "PARTIAL" if is_partial else "COMPLETE"
             pending_issues = main_scr.get("Pending_Issues") or "None"
+            if version_note:
+                pending_issues = version_note if str(pending_issues).strip() in ("", "None", "NaN") else f"{pending_issues}; {version_note}"
             if is_partial:
                 note = (f"Only {len(records)} of {identified} identified records were extracted (AI output limit)"
                         if identified else "AI response was cut by the output limit; records may be missing")
@@ -3589,6 +4032,17 @@ class ExcelManager:
             ws_evid = wb["Evidence"]
             headers_evid = [c.value for c in ws_evid[1]]
             evid_entries = extraction_result.get("Evidence", [])
+            for extra_h in ("Auto_Check", "Auto_Check_Detail"):
+                if extra_h not in headers_evid:
+                    headers_evid.append(extra_h)
+                    ws_evid.cell(row=1, column=len(headers_evid), value=extra_h)
+            rec_by_id = {str(r.get("Record_ID")): r for r in records}
+            texts: Optional[ArticleTexts] = None
+            if isinstance(evid_entries, list) and evid_entries and not duplicate_of_id:
+                try:
+                    texts = ArticleTexts(main_path, supplement_paths)
+                except Exception:
+                    texts = None
             if isinstance(evid_entries, list) and not duplicate_of_id:
                 next_ev = ws_evid.max_row
                 for ev in [normalize_evidence_entry(e) for e in evid_entries if isinstance(e, dict)]:
@@ -3602,8 +4056,27 @@ class ExcelManager:
                         ev["Column_Name"] = header_for(str(ev["Column_Name"]).strip())
                     if is_missing_val(ev.get("Filename")):
                         ev["Filename"] = main_path.name
+                    rec_val = rec_by_id.get(str(ev.get("Record_ID")), {}).get(str(ev.get("Column_Name")))
+                    if is_missing_val(rec_val):
+                        rec_val = ev.get("Recorded_Value")
+                    if texts is not None:
+                        try:
+                            ev["Auto_Check"], ev["Auto_Check_Detail"] = texts.check(ev, rec_val)
+                        except Exception:
+                            ev["Auto_Check"], ev["Auto_Check_Detail"] = "NOT_CHECKED", "Check failed"
                     ws_evid.append([sanitize_spreadsheet_cell(ev.get(h, "NaN")) if not is_missing_val(ev.get(h)) else "NaN" for h in headers_evid])
 
+            try:
+                rebuild_review_flags(wb)
+            except Exception as flag_err:  # the flags are a help for review: never lose an article over them
+                _log_warn("Review flags not updated", str(flag_err)[:160])
+            if duplicate_of_id or scr_cat.lower() in ("out of scope", "review", "duplicate"):
+                missing_labels = []
+            try:
+                append_quality_row(wb, canonical_article_id, main_path.name, scr_cat, processing_status,
+                                   records_identified, records, missing_labels, extraction_result.get("_cost"), model_label)
+            except Exception as q_err:
+                _log_warn("Quality report not updated", str(q_err)[:160])
             update_summary_sheet(wb)
             style_workbook(wb)
             safe_save_workbook(wb, self.excel_path)
@@ -3730,6 +4203,18 @@ def _to_int(val: Any) -> int:
         return 0
 
 
+PLAN_INSTRUCTION = (
+    "\n\n================================================================================\n"
+    "FIRST STEP FOR THIS ARTICLE: SCREENING AND RECORD LIST ONLY (values are requested next, a few records at a time).\n"
+    "Answer with the JSON object of the output format, with \"Database\": [] and \"Evidence\": [].\n"
+    "Read the whole article and every supplementary file (text, tables, figure panels, captions). In the main-article "
+    "Screening entry, put in \"Records_List\" one short unique label for EVERY record the protocol asks for (original "
+    "sample code plus the condition that distinguishes it), in the order they appear, and set \"Records_Identified\" "
+    "to the length of that list. Apply the protocol's inclusion rules to decide what is a record. Fill the other "
+    "Screening fields as usual.\n"
+)
+
+
 def complete_missing_records(pdata: Dict[str, Any], main_path: Path, call_ai: Any) -> Dict[str, Any]:
     """Requests, in small groups, the records the AI identified but did not return (output limit).
 
@@ -3753,6 +4238,23 @@ def complete_missing_records(pdata: Dict[str, Any], main_path: Path, call_ai: An
                 labels.append(lx)
     if VERIFY_RECORD_LIST and not _stop_new_work():
         labels = verify_record_list(scr, labels, db, call_ai)
+    if not db and not labels and not _stop_new_work():
+        # Nothing listed (e.g. the AI ignored the record-list step): one full extraction, as before.
+        _log_step("Extracting", "no record list came back · asking for the full extraction")
+        full = call_ai("")
+        if isinstance(full, dict):
+            db.extend(_as_dict_list(full.get("Database")))
+            evidence.extend(_as_dict_list(full.get("Evidence")))
+            if full.get("_truncated"):
+                pdata["_truncated"] = True
+            fscr = next((e for e in _as_dict_list(full.get("Screening")) if e.get("Records_List")), None)
+            if fscr:
+                for x in fscr.get("Records_List") or []:
+                    lx = str(x).strip()
+                    if lx and lx not in labels:
+                        labels.append(lx)
+                scr["Records_List"] = labels
+                scr["Records_Identified"] = max(_to_int(fscr.get("Records_Identified")), len(labels))
     identified = max(_to_int(scr.get("Records_Identified")), len(labels))
     pdata["_identified"] = identified
 
@@ -3776,12 +4278,13 @@ def complete_missing_records(pdata: Dict[str, Any], main_path: Path, call_ai: An
             )
         instruction = (
             "\n\n================================================================================\n"
-            "CONTINUATION REQUEST FOR THIS ARTICLE (the previous answer stopped at the output limit):\n"
+            "RECORD REQUEST FOR THIS ARTICLE:\n"
             f"Screening is already done: {identified} records identified, {len(db)} already extracted.\n"
             "Answer ONLY with a JSON object {\"Database\": [...], \"Evidence\": [...]}: no Screening, no Dictionary, no other records.\n"
             f"{wanted}\n"
             f"Number \"Record_ID\" continuing from {RECORD_ID_PREFIX}-{len(db) + 1:03d}. Apply the OUTPUT SIZE RULES "
-            "(omit NaN columns; article-level columns are not needed in these records).\n"
+            + ("(omit NaN columns; write the article-level columns in the first record of this answer).\n" if not db
+               else "(omit NaN columns; article-level columns are not needed in these records).\n")
         )
         calls += 1
         _log_step("Completing records", f"{len(db)}/{identified} extracted · requesting {len(target) or 'next'} more (call {calls})")
@@ -3990,11 +4493,14 @@ def main():
     parser.add_argument("--single-file", type=str, default=None)
     parser.add_argument("--trim-references", dest="trim_references", action="store_true", default=True)
     parser.add_argument("--no-trim-references", dest="trim_references", action="store_false")
+    parser.add_argument("--on-duplicate", choices=["skip", "replace", "version"], default="skip",
+                        help="Article already in the spreadsheet: skip it, replace its rows, or keep both")
     parser.add_argument("--no-article-cache", dest="article_cache", action="store_false", default=True,
                         help="Ask the AI again even for articles this project has already read with this prompt")
     args = parser.parse_args()
 
-    global TRIM_PDF_REFERENCES, USE_ARTICLE_CACHE
+    global TRIM_PDF_REFERENCES, USE_ARTICLE_CACHE, ON_DUPLICATE
+    ON_DUPLICATE = args.on_duplicate
     TRIM_PDF_REFERENCES = bool(args.trim_references)
     USE_ARTICLE_CACHE = bool(args.article_cache)
 
@@ -4071,6 +4577,24 @@ def main():
             continue
         else:
             pending_papers.append(mp)
+    if ON_DUPLICATE == "skip" and pending_papers and excel_manager.excel_path.exists():
+        # Same file already written to this spreadsheet: skip it before any AI request.
+        try:
+            _wb_chk = openpyxl.load_workbook(excel_manager.excel_path, read_only=True)
+            try:
+                in_sheet = existing_article_files(_wb_chk)
+            finally:
+                _wb_chk.close()
+        except Exception:
+            in_sheet = {}
+        skipped_dup = [mp for mp in pending_papers if mp.name in in_sheet]
+        if skipped_dup:
+            pending_papers = [mp for mp in pending_papers if mp.name not in in_sheet]
+            for mp in skipped_dup:
+                rate_limiter.mark_processed(mp.name)
+            already_done += len(skipped_dup)
+            print(f"[Notice] {len(skipped_dup)} article(s) already in this spreadsheet were skipped "
+                  f"(choose Replace or Keep both to extract them again).")
     if args.max_articles and args.max_articles > 0:
         pending_papers = pending_papers[:args.max_articles]
 
@@ -4154,8 +4678,10 @@ def main():
         _TS.last_api_error = ""
         _TS.last_used_model = ""
         _TS.finishing = not PAUSE_REQUESTED
+        _TS.req_count, _TS.tok_count = 0, 0
         try:
-            batch_ext = process_batch(args.provider, api_key, gemini_client, args.model, batch, system_prompt, rate_limiter, args.base_url, args.timeout_sec, fallback_list)
+            plan = PLAN_INSTRUCTION if (ENUMERATE_FIRST and len(batch) == 1) else ""
+            batch_ext = process_batch(args.provider, api_key, gemini_client, args.model, batch, system_prompt, rate_limiter, args.base_url, args.timeout_sec, fallback_list, extra_instruction=plan)
             if not batch_ext:
                 return None, _TS.last_api_error or "AI provider returned an empty or failed response", ""
             per_paper = split_batch_extraction_by_paper(batch_ext, batch)
@@ -4165,7 +4691,9 @@ def main():
                 if not pdata.get("Screening") and not pdata.get("Database") and len(batch) > 1:
                     papers.append((main_path, supps, None))  # retried on its own later
                     continue
-                papers.append((main_path, supps, complete_missing_records(pdata, main_path, _ai_for(main_path, supps))))
+                done_pdata = complete_missing_records(pdata, main_path, _ai_for(main_path, supps))
+                done_pdata["_cost"] = {"requests": _TS.req_count, "tokens": _TS.tok_count}
+                papers.append((main_path, supps, done_pdata))
             return papers, "", _TS.last_used_model
         finally:
             release_uploads(gemini_client, [fp for m, sp in batch for fp in [m] + list(sp)])
@@ -4265,9 +4793,12 @@ def main():
         _TS.finishing = True
         try:
             try:
-                single_ext = process_batch(args.provider, api_key, gemini_client, args.model, [(main_path, supps)], system_prompt, rate_limiter, args.base_url, args.timeout_sec, fallback_list)
+                _TS.req_count, _TS.tok_count = 0, 0
+                single_ext = process_batch(args.provider, api_key, gemini_client, args.model, [(main_path, supps)], system_prompt, rate_limiter, args.base_url, args.timeout_sec, fallback_list,
+                                           extra_instruction=PLAN_INSTRUCTION if ENUMERATE_FIRST else "")
                 if single_ext:
                     single_ext = complete_missing_records(single_ext, main_path, _ai_for(main_path, supps))
+                    single_ext["_cost"] = {"requests": _TS.req_count, "tokens": _TS.tok_count}
             finally:
                 _TS.finishing = False
                 release_uploads(gemini_client, [main_path] + list(supps))
@@ -4498,7 +5029,7 @@ def write_extractor_script(
         tpm=tpm,
         daily_limit=daily_limit,
     )
-    ast.parse(script_code)
+    compile(script_code, str(out_path), "exec")  # also catches errors ast.parse misses (e.g. global order)
     out_path = Path(out_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = out_path.with_name(out_path.name + ".tmp")
