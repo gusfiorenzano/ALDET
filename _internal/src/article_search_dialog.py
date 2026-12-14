@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from PySide6.QtCore import QStandardPaths, Qt, QThread, QTimer, QUrl, Signal
-from PySide6.QtGui import QDesktopServices
+from PySide6.QtGui import QDesktopServices, QGuiApplication
 from PySide6.QtWidgets import (
     QAbstractItemView, QCheckBox, QDialog, QFileDialog, QFormLayout, QFrame, QHBoxLayout, QHeaderView,
     QLabel, QLineEdit, QMessageBox, QPushButton, QSpinBox, QTableWidget, QTableWidgetItem, QVBoxLayout,
@@ -100,7 +100,8 @@ class ArticleSearchDialog(QDialog):
     def __init__(self, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
         self.setWindowTitle("Find Articles Online")
-        self.resize(1250, 780)
+        self.setSizeGripEnabled(True)
+        self._fit_to_screen(parent)
         self.settings = load_finder_settings()
         self.articles: List[af.Article] = []
         self.registry: Dict[str, Any] = af.load_registry(launcher.STATE_DIR)
@@ -294,6 +295,19 @@ class ArticleSearchDialog(QDialog):
         self._update_buttons()
 
     # ------------------------------------------------------------------ helpers
+    def _fit_to_screen(self, parent: Optional[QWidget]) -> None:
+        """Opens at a comfortable size that never exceeds the screen it opens on, so the
+        bottom row (Download Open Access, CAPES, Close) is always visible."""
+        screen = (parent.screen() if parent is not None else None) or QGuiApplication.primaryScreen()
+        if screen is None:
+            self.resize(1100, 680)
+            return
+        avail = screen.availableGeometry()
+        w = min(1250, int(avail.width() * 0.94))
+        h = min(780, int(avail.height() * 0.9))
+        self.resize(w, h)
+        self.move(avail.x() + (avail.width() - w) // 2, avail.y() + max(0, (avail.height() - h) // 2))
+
     def _save_settings(self) -> None:
         self.settings.update(
             email=self.ed_email.text().strip(),
