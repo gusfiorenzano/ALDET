@@ -4155,7 +4155,12 @@ class MainWindow(QMainWindow):
             "Extract ALL remaining articles",
             "Pilot Test (first N articles)",
             "Retry ONLY previously failed articles",
+            "Re-extract ONLY incomplete or poorly verified articles",
         ])
+        self.cmb_ext_scope.setItemData(
+            3, "Reads the Quality_Report of the current spreadsheet and extracts again only the articles marked "
+               "PARTIAL, with many Evidence values not found in the article text, or with few values backed by "
+               "Evidence. Their rows are replaced; every other article stays as it is.", Qt.ToolTipRole)
         self.spn_pilot_n = QSpinBox()
         self.spn_pilot_n.setRange(1, 50)
         self.spn_pilot_n.setValue(2)
@@ -4170,7 +4175,12 @@ class MainWindow(QMainWindow):
             "Start automatically at next Best / Off-Peak API hour",
             "Run OVERNIGHT (23:00 -> 06:00)",
             "Start at next Free-Tier Quota Reset (+5m)",
+            "Start NOW and continue day after day (waits for each quota reset)",
         ])
+        self.cmb_ext_sched.setItemData(
+            6, "When the daily quota runs out, ALDET waits for the provider's reset (midnight Pacific Time for "
+               "Gemini) and goes on with the same model, without switching to a backup model. Keep the computer "
+               "on and ALDET open; Pause stops it with everything saved.", Qt.ToolTipRole)
         self.spn_sched_hrs = QDoubleSpinBox()
         self.spn_sched_hrs.setRange(0.5, 48.0)
         self.spn_sched_hrs.setSingleStep(0.5)
@@ -4211,10 +4221,13 @@ class MainWindow(QMainWindow):
         grid.addLayout(sched_h, 3, 1, 1, 3)
 
         self.chk_trim_refs = QCheckBox(
-            "Skip reference lists (recommended)"
+            "Skip reference and acknowledgment pages (recommended)"
         )
-        self.chk_trim_refs.setToolTip("Removes the References, Bibliography and Acknowledgments at the end of PDFs "
-                                      "before sending them to the AI. Saves tokens without losing data.")
+        self.chk_trim_refs.setToolTip(
+            "Leaves out the References, Bibliography, Acknowledgments and similar end sections of PDFs. PDFs read "
+            "as text lose those sections; PDFs sent whole (Gemini, Claude, OpenAI) are sent without the pages after "
+            "the reference list starts, keeping any later page that has a figure, table or appendix. Page numbers do "
+            "not change, and the Evidence check still reads the whole original PDF. Saves tokens without losing data.")
         self.chk_trim_refs.setChecked(True)
         self.chk_article_cache = QCheckBox("Reuse articles already read in this project (no AI cost)")
         self.chk_article_cache.setToolTip(
@@ -4538,6 +4551,8 @@ class MainWindow(QMainWindow):
         scope_idx = self.cmb_ext_scope.currentIndex()
         if scope_idx == 2:
             return launcher.get_failed_count(launcher.get_prompt_failed_file(Path(self.cmb_ext_prompt.currentData())))
+        if scope_idx == 3:
+            return len(self._weak_articles(Path(self.cmb_ext_prompt.currentData())))
         n = max(0, len(mains) - done_already)
         return min(n, self.spn_pilot_n.value()) if scope_idx == 1 else n
 
@@ -4573,25 +4588,74 @@ class MainWindow(QMainWindow):
         info.setWordWrap(True)
         info.setTextFormat(Qt.RichText)
         v.addWidget(info)
+        plan_h = QHBoxLayout()
+        plan_lbl = QLabel("Record list and completeness check with:")
+        cmb_plan = QComboBox()
+        cmb_plan.addItem("The same model (one model for everything)", "")
+        for m in models:
+            cmb_plan.addItem(m, m)
+        cmb_plan.setToolTip(
+            "A stronger model can list the article's records (and check that none is missing) while the model "
+            "picked below fills the values and the Evidence. Each model has its own daily quota, so on a free plan "
+            "the stronger model is used only for these 2 requests per article.")
+        plan_h.addWidget(plan_lbl)
+        plan_h.addWidget(cmb_plan, 1)
+        v.addLayout(plan_h)
         tbl = QTableWidget(len(rows), 4)
-        tbl.setHorizontalHeaderLabels(["Model", "Daily quota (requests)", "Days needed", "Minimum time at your RPM/TPM"])
+        tbl.setHorizontalHeaderLabels(["Model for values and Evidence", "Daily quota (requests)", "Days needed",
+                                       "Minimum time at your RPM/TPM"])
         tbl.setSelectionBehavior(QAbstractItemView.SelectRows)
         tbl.setSelectionMode(QAbstractItemView.SingleSelection)
         tbl.setEditTriggers(QAbstractItemView.NoEditTriggers)
         tbl.verticalHeader().setVisible(False)
-        for i, r in enumerate(rows):
-            rpd = settings.get("rpd") if (custom_plan and r["model"] == settings["model"]) else r["rpd"]
-            days = r["days"] if not custom_plan else max(1, -(-r["requests"] // max(1, int(rpd or 1))))
-            mins = r["minutes"]
-            label = r["model"] + ("  (current)" if r["model"] == settings["model"] else "")
-            for j, val in enumerate([label, f"{rpd:,}", str(days) + (" (today)" if days == 1 else ""),
-                                     f"{mins // 60} h {mins % 60:02d} min" if mins >= 60 else f"{mins} min"]):
-                tbl.setItem(i, j, QTableWidgetItem(val))
-            if r["model"] == settings["model"]:
-                tbl.selectRow(i)
+        days_note = QLabel("")
+        days_note.setWordWrap(True)
+        days_note.setObjectName("Muted")
+        days_note.setMinimumHeight(36)
+
+        row_days: List[int] = []
+
+        def update_note() -> None:
+            sel_rows = tbl.selectionModel().selectedRows()
+            i = sel_rows[0].row() if sel_rows else 0
+            plan_m = cmb_plan.currentData() or ""
+            split = rows[i]["plan_requests"] if rows and plan_m else 0
+            days_note.setText(
+                (f"{plan_m} answers {split:,} of the requests (2 per article) from its own daily quota; the days "
+                 f"needed are those of the slower of the two models. " if split else "")
+                + (("More than one day: ALDET waits for each quota reset and goes on by itself (When: continue day "
+                    "after day)." if self.cmb_ext_sched.currentIndex() == 6 else
+                    "More than one day: choose \"continue day after day\" under When, and ALDET waits for each "
+                    "quota reset and goes on by itself.") if row_days and row_days[i] > 1 else ""))
+
+        def fill_table() -> None:
+            nonlocal rows
+            plan_m = cmb_plan.currentData() or ""
+            rows = launcher.estimate_extraction_cost(provider, plan, models, articles, avg,
+                                                     usage.get("requests_today", 0), plan_model=plan_m)
+            sel_rows = tbl.selectionModel().selectedRows() if tbl.selectionModel() else []
+            keep = sel_rows[0].row() if sel_rows else next(
+                (i for i, r in enumerate(rows) if r["model"] == settings["model"]), 0)
+            row_days.clear()
+            for i, r in enumerate(rows):
+                rpd = settings.get("rpd") if (custom_plan and r["model"] == settings["model"]) else r["rpd"]
+                days = r["days"] if not custom_plan else max(1, -(-r["main_requests"] // max(1, int(rpd or 1))))
+                row_days.append(days)
+                mins = r["minutes"]
+                label = r["model"] + ("  (current)" if r["model"] == settings["model"] else "")
+                for j, val in enumerate([label, f"{rpd:,}", str(days) + (" (today)" if days == 1 else ""),
+                                         f"{mins // 60} h {mins % 60:02d} min" if mins >= 60 else f"{mins} min"]):
+                    tbl.setItem(i, j, QTableWidgetItem(val))
+            tbl.selectRow(keep)
+            update_note()
+
+        fill_table()
+        tbl.itemSelectionChanged.connect(update_note)
+        cmb_plan.currentIndexChanged.connect(lambda _i: fill_table())
         tbl.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
         tbl.horizontalHeader().setStretchLastSection(True)
         v.addWidget(tbl)
+        v.addWidget(days_note)
         note = QLabel("Stronger models extract more records and values but usually have smaller free quotas. "
                       "The model you pick is used for this run only; the AI & API Key step keeps your default.")
         note.setWordWrap(True)
@@ -4607,7 +4671,7 @@ class MainWindow(QMainWindow):
         btns.addWidget(b_cancel)
         btns.addWidget(b_ok)
         v.addLayout(btns)
-        dlg.resize(760, 420)
+        dlg.resize(800, 540)
         if dlg.exec() != QDialog.Accepted:
             return None
         sel = tbl.selectionModel().selectedRows()
@@ -4618,7 +4682,18 @@ class MainWindow(QMainWindow):
             run_settings["fallback_models"] = [m for m in settings.get("fallback_models", []) if m != chosen["model"]]
             if not custom_plan:
                 run_settings.update(chosen["rates"])
+        plan_m = cmb_plan.currentData() or ""
+        if plan_m and plan_m != run_settings["model"]:
+            run_settings["plan_model"] = plan_m
+            run_settings["plan_rates"] = launcher.plan_rates(provider, plan, plan_m) if not custom_plan else {
+                "rpm": int(settings.get("rpm") or 5), "tpm": int(settings.get("tpm") or 180000),
+                "rpd": int(settings.get("rpd") or 250)}
         return run_settings
+
+    def _weak_articles(self, prompt_path: Path) -> Dict[str, str]:
+        """Articles of the prompt's current spreadsheet that the Quality_Report marks for re-extraction."""
+        xlsx_n = launcher.get_current_output_filenames(prompt_path)[0]
+        return aldet_shared.weak_articles_in_report(launcher.RESULTS_DIR / xlsx_n) if xlsx_n else {}
 
     def _ask_about_duplicates(self, prompt_path: Path, state_file: Path) -> bool:
         """Resuming a spreadsheet that already holds some of the articles still to extract: ask what to do.
@@ -4698,8 +4773,19 @@ class MainWindow(QMainWindow):
                 return
 
             state_file0 = launcher.get_prompt_state_file(prompt_path)
+            redo_weak = self.cmb_ext_scope.currentIndex() == 3
+            if redo_weak:
+                weak = self._weak_articles(prompt_path)
+                if not weak:
+                    QMessageBox.information(
+                        self, "Nothing to Re-extract",
+                        "The Quality_Report of the current spreadsheet marks no article as incomplete or poorly "
+                        "verified (or the spreadsheet has no Quality_Report yet).")
+                    return
+                self.cmb_ext_mode.setCurrentIndex(0)  # same spreadsheet: only these articles' rows are replaced
             done0 = 0 if self.cmb_ext_mode.currentIndex() == 1 else launcher.get_resume_count(state_file0)
-            if self.cmb_ext_mode.currentIndex() == 0 and done0 > 0 and not self._ask_about_duplicates(prompt_path, state_file0):
+            if (not redo_weak and self.cmb_ext_mode.currentIndex() == 0 and done0 > 0
+                    and not self._ask_about_duplicates(prompt_path, state_file0)):
                 return
             run_settings = self._confirm_model_and_cost(settings, self._pending_article_count(state_file0, done0))
             if run_settings is None:
@@ -4763,6 +4849,11 @@ class MainWindow(QMainWindow):
                 args.append("--no-article-cache")
             args.extend(["--workers", str(self.spn_parallel.value())])
             args.extend(["--on-duplicate", str(self.cmb_ext_dup.currentData() or "skip")])
+            if settings.get("plan_model") and settings["plan_model"] != settings["model"]:
+                args.extend(["--plan-model", str(settings["plan_model"]),
+                             "--plan-rpm", str(settings["plan_rates"]["rpm"]),
+                             "--plan-tpm", str(settings["plan_rates"]["tpm"]),
+                             "--plan-daily-limit", str(settings["plan_rates"]["rpd"])])
             if self.cmb_ext_mode.currentIndex() == 1:
                 args.append("--reset-state")
             scope_idx = self.cmb_ext_scope.currentIndex()
@@ -4770,6 +4861,8 @@ class MainWindow(QMainWindow):
                 args.extend(["--max-articles", str(self.spn_pilot_n.value())])
             elif scope_idx == 2:
                 args.append("--retry-failed-only")
+            elif scope_idx == 3:
+                args.append("--redo-weak")
 
             sched_idx = self.cmb_ext_sched.currentIndex()
             now = datetime.datetime.now()
@@ -4794,6 +4887,8 @@ class MainWindow(QMainWindow):
                 r_dt, _ = launcher._next_quota_reset_local(settings["provider"])
                 r_start = (r_dt + datetime.timedelta(minutes=5)).replace(tzinfo=None)
                 args.extend(["--start-at", r_start.strftime("%Y-%m-%d %H:%M")])
+            elif sched_idx == 6:
+                args.append("--wait-for-quota")
 
             launcher.load_env_file()
             self.proc = QProcess(self)

@@ -580,9 +580,9 @@ import openpyxl
 import requests
 from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
 from openpyxl.utils import get_column_letter
-from pypdf import PdfReader
+from pypdf import PdfReader, PdfWriter
 
-from aldet_shared import ALL_AUDIT_COLUMNS, add_audit_sheet, is_supplement_name, read_docx_xml_safely, redact_secrets, validate_http_url
+from aldet_shared import ALL_AUDIT_COLUMNS, add_audit_sheet, is_supplement_name, read_docx_xml_safely, redact_secrets, validate_http_url, weak_articles_in_report
 
 genai = None
 types = None
@@ -683,6 +683,7 @@ class _ThreadState(threading.local):
         self.finishing = False  # this thread's article was started before a pause: finish it
         self.req_count = 0  # AI answers received for the current article (Quality_Report)
         self.tok_count = 0  # tokens reported by the provider for the current article
+        self.plan_model_used = ""  # --plan-model, when it answered for the current article
 
 
 _TS = _ThreadState()
@@ -1082,6 +1083,9 @@ def compute_backoff_seconds(
     return min(max_delay, base_delay * (2 ** attempt) + random.uniform(0.5, 2.5))
 
 
+_ALL_LIMITERS: List[Any] = []
+
+
 class RateLimiter:
     """Integrated RPM, 60s sliding-window TPM, and RPD rate controller."""
     def __init__(self, rpm: int = FREE_TIER_RPM, tpm: int = FREE_TIER_TPM, daily_limit: int = FREE_TIER_DAILY_LIMIT, state_file: str = STATE_FILE):
@@ -1100,6 +1104,7 @@ class RateLimiter:
         self._lock = threading.RLock()
         self._slot_lock = threading.Lock()
         self.state = self.load_state()
+        _ALL_LIMITERS.append(self)
 
     def load_state(self) -> Dict[str, Any]:
         today_str = datetime.date.today().isoformat()
@@ -1509,6 +1514,7 @@ def _registry_entry(file_path: Path) -> Optional[Dict[str, Any]]:
 
 
 def is_uploaded(file_path: Path) -> bool:
+    file_path = pdf_for_upload(file_path)
     with _UPLOAD_LOCK:
         if _upload_key(file_path) in _UPLOAD_CACHE:
             return True
@@ -1547,6 +1553,7 @@ def _register_upload(file_path: Path, up: Any) -> None:
 
 
 def upload_cached(client: Any, file_path: Path) -> Any:
+    file_path = pdf_for_upload(file_path)
     key = _upload_key(file_path)
     with _UPLOAD_LOCK:
         up = _UPLOAD_CACHE.get(key)
@@ -1564,8 +1571,12 @@ def release_uploads(client: Any, paths: List[Path]) -> None:
     """Forgets the article's uploads for this run only. The files stay on the server, recorded in
     UPLOAD_REGISTRY_FILE, for the project's other runs and prompts; Gemini deletes them after 48 h."""
     for fp in paths:
+        with _TRIM_LOCK:
+            sent = _TRIMMED_PDFS.get(_upload_key(fp), fp)
         with _UPLOAD_LOCK:
             _UPLOAD_CACHE.pop(_upload_key(fp), None)
+            _UPLOAD_CACHE.pop(_upload_key(sent), None)
+    release_article_caches(client, paths)
 
 
 def match_item_to_paper(item: Dict[str, Any], batch: List[Tuple[Path, List[Path]]]) -> Optional[str]:
@@ -1636,7 +1647,7 @@ PDF_CACHE_DIR = Path("_internal/state/.pdf_cache")
 TRIM_PDF_REFERENCES = True
 
 _TRAILING_SECTION_RE = re.compile(
-    r"(?im)^(?:---\s*PDF\s+Page\s+\d+\s*---\s*\n+)?\s*(?:\d+(?:\.\d+)?\.?\s+)?"
+    r"(?im)^(?:---\s*PDF\s+Page\s+\d+\s*---\s*\n+)?\s*(?:[■□▪●•◆]\s*)?(?:\d+(?:\.\d+)?\.?\s+)?"
     r"(?:references|bibliography|works\s+cited|literature\s+cited|acknowledg(?:e)?ments?|"
     r"funding\s+acknowledg(?:e)?ments?|author\s+contributions|competing\s+interests|"
     r"conflict(?:s)?\s+of\s+interest)\s*:?\s*$"
@@ -1716,6 +1727,84 @@ def trim_trailing_pdf_sections(text: str) -> str:
             heading = m.group(0).strip().splitlines()[-1].strip()
             return text[:m.start()].rstrip() + f"\n\n[Trimmed trailing section: {heading}]"
     return text
+
+
+# Figure / table captions on a page after the reference list: author manuscripts and some journals
+# put their figures, tables or appendices there, so those pages are kept.
+_CAPTION_LINE_RE = re.compile(r"(?im)^\s*(?:fig(?:ure)?s?\.?|table|scheme|appendix)\s*[A-Z]?S?\d+")
+_TRIMMED_PDFS: Dict[str, Path] = {}
+_TRIM_LOCK = threading.Lock()
+
+
+def pages_before_trailing_sections(page_texts: List[str], page_has_images: Optional[List[bool]] = None) -> int:
+    """How many leading pages to keep: up to the page where the References / Acknowledgments start
+    (in the second half of the text), plus any later page that still has a figure, table or appendix."""
+    total = sum(len(t) for t in page_texts)
+    if not total:
+        return len(page_texts)
+    min_pos, pos, start_page = int(total * 0.45), 0, None
+    for i, t in enumerate(page_texts):
+        if any(pos + m.start() >= min_pos for m in _TRAILING_SECTION_RE.finditer(t)):
+            start_page = i
+            break
+        pos += len(t)
+    if start_page is None:
+        return len(page_texts)
+    keep = start_page + 1
+    for j in range(len(page_texts) - 1, start_page, -1):
+        if _CAPTION_LINE_RE.search(page_texts[j]) or (page_has_images and page_has_images[j]):
+            keep = j + 1
+            break
+    return keep
+
+
+def pdf_for_upload(file_path: Path) -> Path:
+    """The PDF sent whole to the AI. With "Skip reference and acknowledgment pages" on, a copy without
+    the pages after the reference list starts (same file name, page numbers unchanged); the original
+    otherwise, or whenever nothing can be cut. The Evidence check always reads the original."""
+    if not TRIM_PDF_REFERENCES or file_path.suffix.lower() != ".pdf":
+        return file_path
+    key = _upload_key(file_path)
+    with _TRIM_LOCK:
+        if key in _TRIMMED_PDFS:
+            return _TRIMMED_PDFS[key]
+    result = file_path
+    try:
+        digest = _file_hash(file_path)[:20]
+        out_dir = PDF_CACHE_DIR / "trimmed" / digest
+        out = out_dir / file_path.name
+        full_marker = out_dir / ".nothing_to_trim"
+        if out.is_file() and out.stat().st_size > 0:
+            result = out
+        elif not full_marker.exists():
+            reader = PdfReader(str(file_path))
+            texts = [(p.extract_text() or "") for p in reader.pages]
+            images: List[bool] = []
+            for p in reader.pages:
+                try:
+                    images.append(len(p.images) > 0)
+                except Exception:
+                    images.append(False)
+            keep = pages_before_trailing_sections(texts, images)
+            out_dir.mkdir(parents=True, exist_ok=True)
+            if 0 < keep < len(texts):
+                writer = PdfWriter()
+                for i in range(keep):
+                    writer.add_page(reader.pages[i])
+                tmp = out_dir / (file_path.name + ".tmp")
+                with open(tmp, "wb") as fh:
+                    writer.write(fh)
+                os.replace(tmp, out)
+                _log_step("Step 1/3 · Trimming", f"{sanitize_filename_for_upload(file_path.name)}: "
+                          f"sending pages 1-{keep} of {len(texts)} (reference/acknowledgment pages left out)")
+                result = out
+            else:
+                full_marker.write_text("", encoding="utf-8")
+    except Exception:
+        result = file_path
+    with _TRIM_LOCK:
+        _TRIMMED_PDFS[key] = result
+    return result
 
 
 def _compute_file_sha256(file_path: Path) -> str:
@@ -2508,6 +2597,72 @@ def _create_gemini_prompt_cache(client: Any, model: str, system_prompt: str, cac
         return None
 
 
+# Explicit context cache of one article (prompt + PDF + supplements), reused by every request about
+# that article: record list, completeness check, record groups and Evidence groups. Only where the
+# plan allows explicit caching for the model; otherwise the requests go as before and Gemini's
+# implicit caching (automatic, same prefix: protocol first, then the documents) still applies.
+ARTICLE_CONTEXT_CACHE = True
+ARTICLE_CACHE_TTL = "1800s"
+_ARTICLE_CTX: Dict[Tuple[str, str], Optional[str]] = {}
+_NO_EXPLICIT_CACHE: set = set()
+_ARTICLE_CTX_LOCK = threading.Lock()
+
+
+def _article_context_cache(client: Any, model: str, system_prompt: str, main_path: Path, content_parts: List[Any]) -> Optional[str]:
+    if not ARTICLE_CONTEXT_CACHE or model in _NO_EXPLICIT_CACHE:
+        return None
+    key = (model, _upload_key(main_path))
+    with _ARTICLE_CTX_LOCK:
+        if key in _ARTICLE_CTX:
+            return _ARTICLE_CTX[key]
+    name = None
+    try:
+        cached = client.caches.create(
+            model=model,
+            config=types.CreateCachedContentConfig(
+                system_instruction=system_prompt, contents=content_parts, ttl=ARTICLE_CACHE_TTL,
+            ),
+        )
+        name = getattr(cached, "name", None)
+        if name:
+            _log_ok(f"Article cached on the server for its follow-up requests ({model})")
+    except Exception as e:
+        msg = str(e).lower()
+        if not any(k in msg for k in ("minimum", "too small", "min_total_token", "token count")):
+            # Free plans of some models have no explicit caching: stop trying for this model.
+            with _ARTICLE_CTX_LOCK:
+                first = model not in _NO_EXPLICIT_CACHE
+                _NO_EXPLICIT_CACHE.add(model)
+            if first:
+                _log_step("Context cache", f"not available for {model} on this plan · requests go as usual "
+                          "(Gemini's automatic caching still applies)")
+    with _ARTICLE_CTX_LOCK:
+        _ARTICLE_CTX[key] = name
+    return name
+
+
+def _drop_article_context_cache(model: str, main_path: Path) -> None:
+    with _ARTICLE_CTX_LOCK:
+        _ARTICLE_CTX[(model, _upload_key(main_path))] = None
+
+
+def release_article_caches(client: Any, paths: List[Path]) -> None:
+    """Deletes the article's explicit caches once the article is done (they also expire by themselves)."""
+    if client is None:
+        return
+    keys = {_upload_key(p) for p in paths}
+    with _ARTICLE_CTX_LOCK:
+        gone = [(k, n) for k, n in _ARTICLE_CTX.items() if k[1] in keys]
+        for k, _n in gone:
+            _ARTICLE_CTX.pop(k, None)
+    for _k, name in gone:
+        if name:
+            try:
+                client.caches.delete(name=name)
+            except Exception:
+                pass
+
+
 def _gemini_add_document(client: Any, fpath: Path, content_parts: List[Any], uploaded_files: List[Any]) -> None:
     """Adds a Word/Excel/text document as text, followed by its embedded figures as uploaded images."""
     doc_text, figures = document_parts_with_figures(fpath)
@@ -2581,7 +2736,14 @@ def process_batch_with_gemini(client: Any, model: str, batch: List[Tuple[Path, L
         call_contents = content_parts + [batch_instruction]
         out_tokens = MAX_OUTPUT_TOKENS
         est_tokens = estimate_batch_tokens(batch, system_prompt + "\n" + batch_instruction)
-        cache_name = _get_gemini_prompt_cache_name(client, model, system_prompt)
+        article_cache = None
+        if len(batch) == 1 and not uploaded_files:
+            article_cache = _article_context_cache(client, model, system_prompt, batch[0][0], content_parts)
+        if article_cache:
+            cache_name = article_cache
+            call_contents = [batch_instruction]
+        else:
+            cache_name = _get_gemini_prompt_cache_name(client, model, system_prompt)
 
         for attempt in range(max_retries):
             if _stop_new_work() or not rate_limiter.can_make_request():
@@ -2644,6 +2806,9 @@ def process_batch_with_gemini(client: Any, model: str, batch: List[Tuple[Path, L
                     raise ValueError(f"Unterminated/invalid JSON response (finish_reason={finish_reason or 'unknown'})")
                 thoughts = getattr(last_usage, "thoughts_token_count", 0) if last_usage else 0
                 think_note = f" · thinking: {thoughts:,} tok" if thoughts else ""
+                cached_tok = getattr(last_usage, "cached_content_token_count", 0) if last_usage else 0
+                if cached_tok:
+                    think_note += f" · from cache: {cached_tok:,} tok"
                 _log_ok(f"AI response received ({chars_received / 1024.0:.1f} KB in {elapsed_gen:.1f}s{think_note})")
                 return parsed
             except APIError as e:
@@ -2652,6 +2817,10 @@ def process_batch_with_gemini(client: Any, model: str, batch: List[Tuple[Path, L
                 cat, detail = describe_api_error(err_msg)
                 _TS.last_api_error = f"{cat}: {detail}"
                 if cache_name and ("cachedcontent" in err_msg.lower() or "cached_content" in err_msg.lower() or "not found" in err_msg.lower()):
+                    if article_cache and cache_name == article_cache:
+                        _drop_article_context_cache(model, batch[0][0])
+                        article_cache = None
+                        call_contents = content_parts + [batch_instruction]
                     cache_name = None
                     _GEMINI_PROMPT_CACHE.pop(
                         (model, hashlib.sha256(system_prompt.encode("utf-8", errors="ignore")).hexdigest()[:16]),
@@ -2697,7 +2866,7 @@ def iter_document_parts(batch: List[Tuple[Path, List[Path]]], text_only: bool = 
             if text_only:
                 yield ("text", document_as_text_part(fpath))
             elif ext == ".pdf":
-                yield ("pdf", f"[Attached PDF: {fpath.name}]", fpath.name, base64.b64encode(fpath.read_bytes()).decode("ascii"))
+                yield ("pdf", f"[Attached PDF: {fpath.name}]", fpath.name, base64.b64encode(pdf_for_upload(fpath).read_bytes()).decode("ascii"))
             elif ext in (".png", ".jpg", ".jpeg"):
                 yield ("image", f"[Attached Image: {fpath.name}]", SUPPORTED_EXTENSIONS[ext], base64.b64encode(fpath.read_bytes()).decode("ascii"))
             else:
@@ -2867,33 +3036,92 @@ def process_batch_with_openai(api_key: str, model: str, batch: List[Tuple[Path, 
     return None
 
 
+# --wait-for-quota: when a model's daily quota runs out, wait for the provider's daily reset and go on
+# with the same model (no backup model), so a long extraction spreads over several days on its own.
+WAIT_FOR_QUOTA = False
+RUN_STOP_AT: Optional[datetime.datetime] = None
+_QUOTA_WAIT_LOCK = threading.Lock()
+_LAST_QUOTA_RESET = [0.0]
+
+
+def next_quota_reset(provider: str) -> datetime.datetime:
+    """Local time of the next daily quota reset: midnight Pacific Time for Gemini, midnight UTC for
+    OpenRouter, local midnight otherwise (a few minutes later, to be safe)."""
+    now = datetime.datetime.now().astimezone()
+    tz: Any = None
+    if provider == "gemini":
+        try:
+            from zoneinfo import ZoneInfo
+            tz = ZoneInfo("America/Los_Angeles")
+        except Exception:
+            tz = datetime.timezone(datetime.timedelta(hours=-8))
+    elif provider == "openrouter":
+        tz = datetime.timezone.utc
+    base = now.astimezone(tz) if tz is not None else now
+    nxt = (base + datetime.timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+    return (nxt + datetime.timedelta(minutes=3)).astimezone(now.tzinfo).replace(tzinfo=None)
+
+
+def wait_for_quota_reset(rate_limiter: "RateLimiter", provider: str) -> bool:
+    """Sleeps until the next daily reset, then clears the daily counters. False if the run was paused
+    or reached its stop time meanwhile. Workers that hit the limit together wait once."""
+    asked_at = time.time()
+    with _QUOTA_WAIT_LOCK:
+        if _LAST_QUOTA_RESET[0] > asked_at - 5:
+            return True  # another worker has just waited for this reset
+        reset_at = next_quota_reset(provider)
+        if RUN_STOP_AT and reset_at >= RUN_STOP_AT:
+            return False
+        _log_warn(f"Daily quota used up · waiting until {reset_at.strftime('%d/%m %H:%M')} (quota reset)",
+                  "The extraction goes on by itself with the same model. Keep the computer on; "
+                  "Pause stops it, with everything done so far saved.")
+        while datetime.datetime.now() < reset_at:
+            if PAUSE_REQUESTED:
+                return False
+            time.sleep(1.0)
+        for rl in list(_ALL_LIMITERS):
+            with rl._lock:
+                rl.state["date"] = datetime.date.today().isoformat()
+                rl.state["requests_today"] = 0
+                rl.state["tokens_today"] = 0
+                rl.save_state()
+        EXHAUSTED_MODELS.clear()
+        _LAST_QUOTA_RESET[0] = time.time()
+        _log_ok("New day of quota · continuing the extraction")
+        return True
+
+
 def process_batch(provider: str, api_key: str, gemini_client: Any, model: str, batch: List[Tuple[Path, List[Path]]], system_prompt: str, rate_limiter: RateLimiter, base_url: str = "", timeout_sec: int = 300, fallback_models: Optional[List[str]] = None, extra_instruction: str = "") -> Optional[Dict[str, Any]]:
     models_to_try = [model] + [m for m in (fallback_models or []) if m and m != model]
-    active_models = [m for m in models_to_try if m not in EXHAUSTED_MODELS]
-    if not active_models:
-        rate_limiter.state["requests_today"] = rate_limiter.daily_limit
+    while True:
+        active_models = [m for m in models_to_try if m not in EXHAUSTED_MODELS]
+        if active_models and rate_limiter.can_make_request():
+            for idx, current_model in enumerate(active_models):
+                if _stop_new_work():
+                    return None
+                if idx > 0 or current_model != model:
+                    _log_warn(f"Using Backup Model '{current_model}'", "Rolling over to a backup model with separate quota/capacity.")
+                if provider == "gemini":
+                    result = process_batch_with_gemini(gemini_client, current_model, batch, system_prompt, rate_limiter, extra_instruction=extra_instruction)
+                elif provider == "claude":
+                    result = process_batch_with_claude(api_key, current_model, batch, system_prompt, rate_limiter, timeout_sec=timeout_sec, extra_instruction=extra_instruction)
+                else:
+                    url = base_url or PROVIDER_DEFAULT_URLS.get(provider, "https://api.openai.com/v1")
+                    result = process_batch_with_openai(api_key, current_model, batch, system_prompt, rate_limiter, base_url=url, timeout_sec=timeout_sec, prefer_text_pdf=(provider in ("deepseek", "custom")), extra_instruction=extra_instruction)
+                if result is not None:
+                    _TS.last_used_model = f"{provider} / {current_model}"
+                    _TS.req_count += 1
+                    return result
+                if not rate_limiter.can_make_request():
+                    break
+        quota_out = all(m in EXHAUSTED_MODELS for m in models_to_try) or not rate_limiter.can_make_request()
+        if not quota_out:
+            return None
+        if WAIT_FOR_QUOTA and not _stop_new_work() and wait_for_quota_reset(rate_limiter, provider):
+            continue
+        rate_limiter.state["requests_today"] = max(int(rate_limiter.state.get("requests_today", 0)), rate_limiter.daily_limit)
         rate_limiter.save_state()
         return None
-    for idx, current_model in enumerate(active_models):
-        if _stop_new_work():
-            return None
-        if idx > 0 or current_model != model:
-            _log_warn(f"Using Backup Model '{current_model}'", "Rolling over to a backup model with separate quota/capacity.")
-        if provider == "gemini":
-            result = process_batch_with_gemini(gemini_client, current_model, batch, system_prompt, rate_limiter, extra_instruction=extra_instruction)
-        elif provider == "claude":
-            result = process_batch_with_claude(api_key, current_model, batch, system_prompt, rate_limiter, timeout_sec=timeout_sec, extra_instruction=extra_instruction)
-        else:
-            url = base_url or PROVIDER_DEFAULT_URLS.get(provider, "https://api.openai.com/v1")
-            result = process_batch_with_openai(api_key, current_model, batch, system_prompt, rate_limiter, base_url=url, timeout_sec=timeout_sec, prefer_text_pdf=(provider in ("deepseek", "custom")), extra_instruction=extra_instruction)
-        if result is not None:
-            _TS.last_used_model = f"{provider} / {current_model}"
-            _TS.req_count += 1
-            return result
-    if all(m in EXHAUSTED_MODELS for m in models_to_try):
-        rate_limiter.state["requests_today"] = rate_limiter.daily_limit
-        rate_limiter.save_state()
-    return None
 
 
 def is_missing_val(val: Any) -> bool:
@@ -4344,7 +4572,7 @@ PLAN_INSTRUCTION = (
 )
 
 
-def complete_missing_records(pdata: Dict[str, Any], main_path: Path, call_ai: Any) -> Dict[str, Any]:
+def complete_missing_records(pdata: Dict[str, Any], main_path: Path, call_ai: Any, plan_ai: Any = None) -> Dict[str, Any]:
     """Requests, in small groups, the records the AI identified but did not return (output limit).
 
     Articles with few records finish in the first call and cost nothing extra; only articles whose
@@ -4366,7 +4594,7 @@ def complete_missing_records(pdata: Dict[str, Any], main_path: Path, call_ai: An
             if lx and lx not in labels:
                 labels.append(lx)
     if VERIFY_RECORD_LIST and not _stop_new_work():
-        labels = verify_record_list(scr, labels, db, call_ai)
+        labels = verify_record_list(scr, labels, db, plan_ai or call_ai)
     if not db and not labels and not _stop_new_work():
         # Nothing listed (e.g. the AI ignored the record-list step): one full extraction, as before.
         _log_step("Extracting", "no record list came back · asking for the full extraction")
@@ -4626,10 +4854,20 @@ def main():
                         help="Article already in the spreadsheet: skip it, replace its rows, or keep both")
     parser.add_argument("--no-article-cache", dest="article_cache", action="store_false", default=True,
                         help="Ask the AI again even for articles this project has already read with this prompt")
+    parser.add_argument("--plan-model", type=str, default="",
+                        help="Model for the record list and the completeness check (default: --model)")
+    parser.add_argument("--plan-rpm", type=int, default=0)
+    parser.add_argument("--plan-tpm", type=int, default=0)
+    parser.add_argument("--plan-daily-limit", type=int, default=0)
+    parser.add_argument("--wait-for-quota", action="store_true",
+                        help="When the daily quota runs out, wait for the reset and go on with the same model")
+    parser.add_argument("--redo-weak", action="store_true",
+                        help="Extract again only the articles the Quality_Report marks as incomplete or poorly verified")
     args = parser.parse_args()
 
-    global TRIM_PDF_REFERENCES, USE_ARTICLE_CACHE, ON_DUPLICATE
-    ON_DUPLICATE = args.on_duplicate
+    global TRIM_PDF_REFERENCES, USE_ARTICLE_CACHE, ON_DUPLICATE, WAIT_FOR_QUOTA, RUN_STOP_AT
+    ON_DUPLICATE = "replace" if args.redo_weak else args.on_duplicate
+    WAIT_FOR_QUOTA = bool(args.wait_for_quota)
     TRIM_PDF_REFERENCES = bool(args.trim_references)
     USE_ARTICLE_CACHE = bool(args.article_cache)
 
@@ -4655,6 +4893,7 @@ def main():
 
     start_dt = parse_schedule_time(args.start_at) if args.start_at else None
     stop_dt = parse_schedule_time(args.stop_at, reference=start_dt or datetime.datetime.now()) if args.stop_at else None
+    RUN_STOP_AT = stop_dt
     if start_dt and not wait_until_start_time(start_dt):
         return
 
@@ -4676,6 +4915,17 @@ def main():
     excel_manager = ExcelManager(args.output)
     system_prompt = EMBEDDED_OPERATIONAL_PROMPT
     fallback_list = [m.strip() for m in (args.fallback_models or "").split(",") if m.strip()]
+    if WAIT_FOR_QUOTA:
+        fallback_list = []  # same model every day: no backup model
+    plan_model = (args.plan_model or "").strip()
+    plan_limiter: Optional[RateLimiter] = None
+    if plan_model and plan_model != args.model:
+        # Separate daily quota per model: the record-list model gets its own counters.
+        plan_limiter = RateLimiter(rpm=args.plan_rpm or args.rpm, tpm=args.plan_tpm or args.tpm,
+                                   daily_limit=args.plan_daily_limit or args.daily_limit,
+                                   state_file=str(Path(args.state_file).with_suffix("")) + ".plan_model.json")
+    else:
+        plan_model = ""
 
     input_dir = Path(args.input_dir)
     if not args.single_file:
@@ -4699,8 +4949,23 @@ def main():
 
     failed_map = load_failed_log(args.failed_file)
     pending_papers, already_done = [], 0
+    weak: Dict[str, str] = {}
+    if args.redo_weak:
+        weak = weak_articles_in_report(excel_manager.excel_path)
+        if not weak:
+            print("[Notice] The Quality_Report of this spreadsheet marks no article as incomplete or poorly verified: nothing to extract again.")
+            return
+        USE_ARTICLE_CACHE = False  # the saved extraction is the weak one
+        print(f"[Notice] Extracting again {len(weak)} article(s) marked in the Quality_Report (their rows are replaced):")
+        for fn_w, why in sorted(weak.items()):
+            print(f"    - {fn_w}: {why}")
     for mp in main_papers:
-        if mp.name in rate_limiter.state["processed_files"]:
+        if args.redo_weak:
+            if mp.name in weak:
+                pending_papers.append(mp)
+            else:
+                already_done += 1
+        elif mp.name in rate_limiter.state["processed_files"]:
             already_done += 1
         elif args.retry_failed_only and mp.name not in failed_map:
             continue
@@ -4750,6 +5015,10 @@ def main():
     )
     print()
     print(f"    {_dim('AI Engine   ')} {_bold(args.provider.upper())} {_dim('→')} {_brand(args.model)}   {_dim('(Fallback: ' + (', '.join(fallback_list) if fallback_list else 'Disabled') + ')')}")
+    if plan_model:
+        print(f"    {_dim('Record list ')} {_brand(plan_model)}  {_dim('(record list and completeness check; ' + args.model + ' fills the values and Evidence)')}")
+    if WAIT_FOR_QUOTA:
+        print(f"    {_dim('Quota       ')} {_bold('waits for the daily reset and continues')}  {_dim('(same model, no backup model)')}")
     print(f"    {_dim('Queue       ')} {_ok(f'{already_done} done')}  {_dim('·')}  {_bold(f'{len(pending_papers)} queued')}  {_dim(f'({len(batches)} batch(es))')}"
           + (f"  {_dim('·')}  {_ok(f'{len(cached_hits)} already read (cache)')}" if cached_hits else ""))
     print(f"    {_dim('Output      ')} {args.output}  {_dim('(+ .csv copy)')}")
@@ -4800,6 +5069,32 @@ def main():
             args.provider, api_key, gemini_client, args.model, [(main_path, supps)], system_prompt, rate_limiter,
             args.base_url, args.timeout_sec, fallback_list, extra_instruction=extra)
 
+    def _plan_ai_for(main_path: Path, supps: List[Path]) -> Any:
+        """Record list and completeness check: the --plan-model when set, else the extraction model.
+        If the plan model fails or its quota is used up (and the run does not wait), the extraction model answers."""
+        main_ai = _ai_for(main_path, supps)
+        if not plan_model or plan_limiter is None:
+            return main_ai
+
+        def _call(extra: str) -> Any:
+            if not _stop_new_work() and (plan_limiter.can_make_request() or WAIT_FOR_QUOTA):
+                res = process_batch(args.provider, api_key, gemini_client, plan_model, [(main_path, supps)], system_prompt,
+                                    plan_limiter, args.base_url, args.timeout_sec, [], extra_instruction=extra)
+                if res is not None:
+                    _TS.plan_model_used = plan_model
+                    return res
+                if _stop_new_work():
+                    return None
+                _log_warn(f"Record-list model '{plan_model}' did not answer", f"Using {args.model} for this step.")
+            return main_ai(extra)
+        return _call
+
+    def _model_label() -> str:
+        used = _TS.last_used_model or f"{args.provider} / {args.model}"
+        if getattr(_TS, "plan_model_used", ""):
+            used += f" (record list: {_TS.plan_model_used})"
+        return used
+
     def _run_batch(b_idx: int, batch: List[Tuple[Path, List[Path]]]) -> Tuple[Optional[List[Tuple[Path, List[Path], Optional[Dict[str, Any]]]]], str, str]:
         """Worker thread: asks the AI for one batch and completes its records. Returns
         (papers, failure reason, model used); the main thread writes Excel and the state."""
@@ -4808,9 +5103,12 @@ def main():
         _TS.last_used_model = ""
         _TS.finishing = not PAUSE_REQUESTED
         _TS.req_count, _TS.tok_count = 0, 0
+        _TS.plan_model_used = ""
         try:
-            plan = PLAN_INSTRUCTION if (ENUMERATE_FIRST and len(batch) == 1) else ""
-            batch_ext = process_batch(args.provider, api_key, gemini_client, args.model, batch, system_prompt, rate_limiter, args.base_url, args.timeout_sec, fallback_list, extra_instruction=plan)
+            if ENUMERATE_FIRST and len(batch) == 1:
+                batch_ext = _plan_ai_for(*batch[0])(PLAN_INSTRUCTION)
+            else:
+                batch_ext = process_batch(args.provider, api_key, gemini_client, args.model, batch, system_prompt, rate_limiter, args.base_url, args.timeout_sec, fallback_list)
             if not batch_ext:
                 return None, _TS.last_api_error or "AI provider returned an empty or failed response", ""
             per_paper = split_batch_extraction_by_paper(batch_ext, batch)
@@ -4820,16 +5118,17 @@ def main():
                 if not pdata.get("Screening") and not pdata.get("Database") and len(batch) > 1:
                     papers.append((main_path, supps, None))  # retried on its own later
                     continue
-                done_pdata = complete_missing_records(pdata, main_path, _ai_for(main_path, supps))
+                done_pdata = complete_missing_records(pdata, main_path, _ai_for(main_path, supps), _plan_ai_for(main_path, supps))
                 done_pdata["_cost"] = {"requests": _TS.req_count, "tokens": _TS.tok_count}
                 papers.append((main_path, supps, done_pdata))
-            return papers, "", _TS.last_used_model
+            return papers, "", _model_label()
         finally:
             release_uploads(gemini_client, [fp for m, sp in batch for fp in [m] + list(sp)])
             _TS.tag = ""
             _TS.finishing = False
 
-    batch_queue = iter(enumerate(batches, 1))
+    batch_queue = list(enumerate(batches, 1))
+    batch_queue.reverse()  # pop() takes the next batch
     stop_announced = False
     in_flight: Dict[Any, Tuple[int, List[Tuple[Path, List[Path]]]]] = {}
     pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="aldet-article")
@@ -4844,13 +5143,19 @@ def main():
                 if stop_dt and datetime.datetime.now() >= stop_dt:
                     stop_reason = "scheduled_stop"
                     break
+                if not batch_queue:
+                    break
                 if not rate_limiter.can_make_request():
+                    if WAIT_FOR_QUOTA:
+                        if in_flight:
+                            break  # the articles in progress wait for the reset themselves
+                        if wait_for_quota_reset(rate_limiter, args.provider):
+                            continue
+                        stop_reason = "paused" if PAUSE_REQUESTED else "daily_limit"
+                        break
                     stop_reason = "daily_limit"
                     break
-                nxt = next(batch_queue, None)
-                if nxt is None:
-                    break
-                b_idx, batch = nxt
+                b_idx, batch = batch_queue.pop()
                 print()
                 print(f"  {_bold(f'BATCH {b_idx}/{total_batches}')}   {_overall_progress_line(batches_completed)}")
                 for p_idx, (m_path, s_paths) in enumerate(batch, 1):
@@ -4923,10 +5228,10 @@ def main():
         try:
             try:
                 _TS.req_count, _TS.tok_count = 0, 0
-                single_ext = process_batch(args.provider, api_key, gemini_client, args.model, [(main_path, supps)], system_prompt, rate_limiter, args.base_url, args.timeout_sec, fallback_list,
-                                           extra_instruction=PLAN_INSTRUCTION if ENUMERATE_FIRST else "")
+                _TS.plan_model_used = ""
+                single_ext = _plan_ai_for(main_path, supps)(PLAN_INSTRUCTION if ENUMERATE_FIRST else "")
                 if single_ext:
-                    single_ext = complete_missing_records(single_ext, main_path, _ai_for(main_path, supps))
+                    single_ext = complete_missing_records(single_ext, main_path, _ai_for(main_path, supps), _plan_ai_for(main_path, supps))
                     single_ext["_cost"] = {"requests": _TS.req_count, "tokens": _TS.tok_count}
             finally:
                 _TS.finishing = False
@@ -4938,8 +5243,8 @@ def main():
         if not single_ext:
             return False
         _log_step("Step 3/3 · Saving", f"Writing '{sanitize_filename_for_upload(fn)}' to Excel & CSV...")
-        save_cached_article(main_path, supps, system_prompt, json.loads(json.dumps(single_ext, default=str)), _TS.last_used_model or f"{args.provider} / {args.model}")
-        excel_manager.append_data(single_ext, main_path, supps, model_used=_TS.last_used_model or f"{args.provider} / {args.model}")
+        save_cached_article(main_path, supps, system_prompt, json.loads(json.dumps(single_ext, default=str)), _model_label())
+        excel_manager.append_data(single_ext, main_path, supps, model_used=_model_label())
         rate_limiter.mark_processed(fn)
         clear_failed_file(args.failed_file, fn)
         n_rec = len(single_ext.get("Database", []))

@@ -477,22 +477,43 @@ def average_records_per_article() -> Tuple[float, int]:
     return ((total / n) if n else float(EST_DEFAULT_RECORDS)), n
 
 
+EST_PLAN_REQUESTS = 2  # record list + completeness check (the requests a --plan-model answers)
+
+
+def _days_for(requests: int, rpd: int, left_today: int) -> int:
+    import math
+    if requests <= 0:
+        return 0
+    return 1 if requests <= left_today else 1 + math.ceil((requests - left_today) / max(1, rpd))
+
+
 def estimate_extraction_cost(provider: str, plan: str, models: List[str], articles: int,
-                             avg_records: float, used_today: int = 0) -> List[Dict[str, Any]]:
-    """Requests, tokens and time an extraction needs with each model (estimates, shown before a run)."""
+                             avg_records: float, used_today: int = 0, plan_model: str = "") -> List[Dict[str, Any]]:
+    """Requests, tokens and time an extraction needs with each model (estimates, shown before a run).
+    With plan_model, that model answers the record list and completeness check of every article
+    (its own daily quota) and each listed model the rest; days are those of the slower of the two."""
     import math
     r = max(1.0, float(avg_records))
     per_article = 2 + math.ceil(r / EST_RECORDS_PER_CALL) + math.ceil(r / EST_EVIDENCE_PER_CALL) + 0.3
-    requests = int(math.ceil(per_article * max(0, articles)))
+    n = max(0, articles)
+    requests = int(math.ceil(per_article * n))
     tokens = requests * EST_TOKENS_PER_ARTICLE
     out = []
     for m in models:
         rt = plan_rates(provider, plan, m)
         left_today = max(0, rt["rpd"] - int(used_today))
-        days = 1 if requests <= left_today else 1 + math.ceil((requests - left_today) / max(1, rt["rpd"]))
-        minutes = max(requests / max(1, rt["rpm"]), tokens / max(1, rt["tpm"]))
+        split = bool(plan_model) and plan_model != m
+        plan_req = EST_PLAN_REQUESTS * n if split else 0
+        main_req = requests - plan_req
+        days = _days_for(main_req, rt["rpd"], left_today)
+        minutes = max(main_req / max(1, rt["rpm"]), main_req * EST_TOKENS_PER_ARTICLE / max(1, rt["tpm"]))
+        if split:
+            pr = plan_rates(provider, plan, plan_model)
+            days = max(days, _days_for(plan_req, pr["rpd"], pr["rpd"]))
+            minutes = max(minutes, plan_req / max(1, pr["rpm"]))
         out.append({"model": m, "requests": requests, "tokens": tokens, "per_article": round(per_article, 1),
-                    "rpd": rt["rpd"], "rpm": rt["rpm"], "days": days, "minutes": int(math.ceil(minutes)), "rates": rt})
+                    "rpd": rt["rpd"], "rpm": rt["rpm"], "days": max(1, days), "minutes": int(math.ceil(minutes)),
+                    "rates": rt, "plan_requests": plan_req, "main_requests": main_req})
     return out
 
 
