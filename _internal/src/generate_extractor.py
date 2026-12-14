@@ -3347,13 +3347,14 @@ def style_workbook(wb: openpyxl.Workbook) -> None:
                 if val_str == "NaN" or val is None:
                     cell.font = nan_font
                     cell.alignment = Alignment(horizontal="center", vertical="center")
-                elif val_up in ("INCLUDED", "COMPLETE", "VERIFIED", "YES"):
+                elif val_up in ("INCLUDED", "COMPLETE", "VERIFIED", "YES", "TEXT_FOUND", "VERIFIED_UNIT_CONVERSION", "TEXT_FOUND_CALCULATED"):
                     cell.fill, cell.font = fill_green, green_font
                     cell.alignment = Alignment(horizontal="center", vertical="center")
-                elif val_up in ("PENDING", "PENDING_HUMAN", "PARTIAL", "NOT_DEFINED"):
+                elif val_up in ("PENDING", "PENDING_HUMAN", "PARTIAL", "NOT_DEFINED", "VERIFIED_NOT_VERBATIM", "TEXT_NOT_VERBATIM",
+                                "VERIFIED_AMBIGUOUS_FORMAT", "FROM_INTRODUCTION", "FIGURE_REVIEW"):
                     cell.fill, cell.font = fill_amber, amber_font
                     cell.alignment = Alignment(horizontal="center", vertical="center")
-                elif val_up in ("DUPLICATE", "OUT OF SCOPE", "FAILED", "DIVERGENT", "CONFLICT"):
+                elif val_up in ("DUPLICATE", "OUT OF SCOPE", "FAILED", "DIVERGENT", "CONFLICT", "NOT_FOUND", "VALUE_NOT_IN_EXCERPT", "FROM_REFERENCES"):
                     cell.fill, cell.font = fill_rose, rose_font
                     cell.alignment = Alignment(horizontal="center", vertical="center")
                 elif hdr_low.endswith("_id") or hdr_low == "database_row":
@@ -3599,15 +3600,32 @@ def number_readings(token: str) -> Tuple[List[float], bool]:
         return [], False
 
 
+def _token_pieces(token: str) -> List[str]:
+    """A number token and, when it holds plain spaces, each part on its own: in a table row "4.01 128"
+    is two numbers, while "2 000" may be one (both readings are kept)."""
+    parts = token.split()
+    return [token] + (parts if len(parts) > 1 else [])
+
+
 def value_in_text(value: Any, text: str) -> str:
     """'' if the number is not in the text, else VERIFIED / VERIFIED_AMBIGUOUS_FORMAT / VERIFIED_UNIT_CONVERSION."""
     target = _as_float(value)
     if target is None:
-        sval = str(value or "").strip().lower()
-        return "VERIFIED" if sval and sval in text.lower() else ""
+        sval = str(value or "").strip()
+        if not sval:
+            return ""
+        compact_val = _compact_with_index(sval)[0]
+        if sval.lower() in text.lower() or (len(compact_val) >= 2 and compact_val in _compact_with_index(text)[0]):
+            return "VERIFIED"
+        # "18.9 ± 0.4", "2.37 to 2.46 mm": every number of the value must be in the text
+        nums = [r[0] for r in (number_readings(m.group(0))[0] for m in _NUM_TOKEN_RE.finditer(sval)) if r]
+        found = [value_in_text(n, text) for n in nums]
+        if nums and all(found):
+            return "VERIFIED" if all(f == "VERIFIED" for f in found) else next(f for f in found if f != "VERIFIED")
+        return ""
     best = ""
-    for m in _NUM_TOKEN_RE.finditer(text):
-        readings, ambiguous = number_readings(m.group(0))
+    for piece in (p for m in _NUM_TOKEN_RE.finditer(text) for p in _token_pieces(m.group(0))):
+        readings, ambiguous = number_readings(piece)
         for r in readings:
             for cand in (r, -r):
                 if abs(cand - target) <= 0.005 * max(abs(target), 1e-12):
@@ -3628,6 +3646,41 @@ def _compact_with_index(text: str) -> Tuple[str, List[int]]:
             chars.append(ch)
             idx.append(i)
     return "".join(chars), idx
+
+
+CLOSE_MATCH_MIN = 0.8        # share of the excerpt's 3-word sequences on one page: a close match
+NOT_VERBATIM_MIN_WORDS = 0.85  # share of its words on one page (with every number): not word for word
+
+
+def _plain_words(text: str) -> List[str]:
+    return re.findall(r"[^\W_]+", unicodedata.normalize("NFKC", text).lower())
+
+
+def _number_set(text: str) -> set:
+    out = set()
+    for m in _NUM_TOKEN_RE.finditer(text):
+        for piece in _token_pieces(m.group(0)):
+            out.update(round(abs(r), 6) for r in number_readings(piece)[0])
+    return out
+
+
+def _numbers_missing(excerpt: str, numbers: set) -> List[str]:
+    """Numbers printed in the excerpt that are not in the set (a token counts if read whole or part by part)."""
+    def present(tok: str) -> bool:
+        readings = number_readings(tok)[0]
+        return not readings or any(round(abs(r), 6) in numbers for r in readings)
+    missing: List[str] = []
+    for m in _NUM_TOKEN_RE.finditer(excerpt):
+        pieces = _token_pieces(m.group(0))
+        if present(pieces[0]) or (len(pieces) > 1 and all(present(p) for p in pieces[1:])):
+            continue
+        missing += [p for p in (pieces[1:] or pieces) if not present(p)]
+    return missing
+
+
+def _numbers_all_in(excerpt: str, numbers: set) -> bool:
+    """True when every number printed in the excerpt (in any of its readings) is in the set."""
+    return not _numbers_missing(excerpt, numbers)
 
 
 class ArticleTexts:
@@ -3664,6 +3717,83 @@ class ArticleTexts:
             return hit + [n for n in names if n not in hit]
         return names
 
+    def _pages(self, name: str) -> List[Dict[str, Any]]:
+        """Per page of a file (built on first use): its span in the text, 3-word sequences, words and numbers.
+        Each page also appears joined to the next, for an excerpt that runs over a page break."""
+        cache = self.__dict__.setdefault("_page_cache", {})
+        if name not in cache:
+            txt = self.docs[name][0]
+            marks = list(_PAGE_MARK_RE.finditer(txt))
+            spans = [(int(m.group(1)), m.end(), marks[k + 1].start() if k + 1 < len(marks) else len(txt))
+                     for k, m in enumerate(marks)] or [(0, 0, len(txt))]
+            pages = []
+            for no, a, b in spans:
+                w = _plain_words(txt[a:b])
+                pages.append({"page": no, "span": (a, b), "words": set(w), "numbers": _number_set(txt[a:b]),
+                              "grams": {tuple(w[i:i + 3]) for i in range(len(w) - 2)}})
+            joined = [{"page": x["page"], "span": (x["span"][0], y["span"][1]), "words": x["words"] | y["words"],
+                       "numbers": x["numbers"] | y["numbers"], "grams": x["grams"] | y["grams"]}
+                      for x, y in zip(pages, pages[1:])]
+            cache[name] = pages + joined
+        return cache[name]
+
+    def _near_match(self, name: str, excerpt: str) -> Tuple[Optional[int], float, bool]:
+        """(position in the text, share matched, word for word?) of an excerpt that is not found as written:
+        a close match (most of its 3-word sequences on one page), or its words and every number on one page."""
+        import bisect
+        _, compact, idx, _, _, _ = self.docs[name]
+
+        def where(pg: Dict[str, Any], pieces: List[str]) -> int:
+            """Position in the text of the first piece found inside the page (the page start otherwise)."""
+            a, b = bisect.bisect_left(idx, pg["span"][0]), bisect.bisect_left(idx, pg["span"][1])
+            for piece in pieces:
+                k = compact.find(_compact_with_index(piece)[0], a, b)
+                if k >= 0:
+                    return idx[k]
+            return pg["span"][0]
+
+        words = _plain_words(excerpt)
+        grams = [tuple(words[i:i + 3]) for i in range(len(words) - 2)]
+        best_pg, best = None, 0.0
+        if len(grams) >= 2:
+            for pg in self._pages(name):
+                cov = sum(g in pg["grams"] for g in grams) / len(grams)
+                if cov >= CLOSE_MATCH_MIN and cov > best:
+                    best_pg, best = pg, cov
+            if best_pg is not None:
+                return where(best_pg, ["".join(g) for g in grams if g in best_pg["grams"]][:5]), best, True
+        bag = set(words)
+        if len(bag) >= 2:
+            for pg in self._pages(name):
+                cov = len(bag & pg["words"]) / len(bag)
+                if cov >= NOT_VERBATIM_MIN_WORDS and _numbers_all_in(excerpt, pg["numbers"]):
+                    return where(pg, sorted((w for w in bag & pg["words"] if len(w) >= 4), key=len, reverse=True)[:5]), cov, False
+        return None, 0.0, False
+
+    def _verdict(self, ev: Dict[str, Any], value: Any, name: str, orig: int, note: str, verbatim: bool) -> Tuple[str, str]:
+        txt, _, _, ref_start, i0, i1 = self.docs[name]
+        page = None
+        for pm in _PAGE_MARK_RE.finditer(txt, 0, orig + 1):
+            page = pm.group(1)
+        loc = f"{name}" + (f", PDF page {page}" if page else "")
+        stated = re.search(r"\d+", str(ev.get("PDF_Page") or ""))
+        if page and stated and stated.group(0) != page:
+            loc += f" - Evidence says page {stated.group(0)}"
+        if note:
+            loc += f"; {note}"
+        if orig >= ref_start:
+            return "FROM_REFERENCES", f"Excerpt found in the reference list ({loc}): probably another study"
+        if i0 <= orig < i1:
+            return "FROM_INTRODUCTION", f"Excerpt found in the Introduction ({loc}): check it is this study's value"
+        if is_missing_val(value):
+            return ("TEXT_FOUND" if verbatim else "TEXT_NOT_VERBATIM"), loc
+        res = value_in_text(value, str(ev.get("Short_Excerpt") or ""))
+        if res:
+            return (res if verbatim else "VERIFIED_NOT_VERBATIM"), loc
+        if str(ev.get("Value_Source") or "").upper().split(" ")[0] == "CALCULATED":
+            return "TEXT_FOUND_CALCULATED", f"Excerpt found ({loc}); value is a calculation"
+        return "VALUE_NOT_IN_EXCERPT", f"Excerpt found ({loc}) but {value} is not in it"
+
     def check(self, ev: Dict[str, Any], value: Any) -> Tuple[str, str]:
         """(Auto_Check, detail) for one Evidence entry and the value recorded in the Database."""
         excerpt = str(ev.get("Short_Excerpt") or "")
@@ -3678,8 +3808,9 @@ class ArticleTexts:
         if not self.docs:
             return "NOT_CHECKED", "Article text not available"
         ex_compact, _ = _compact_with_index(excerpt)
-        for name in self._ordered(ev.get("Filename")):
-            txt, compact, idx, ref_start, i0, i1 = self.docs[name]
+        names = self._ordered(ev.get("Filename"))
+        for name in names:
+            _, compact, idx, _, _, _ = self.docs[name]
             pos = compact.find(ex_compact)
             if pos < 0 and len(ex_compact) >= 40:
                 chunks = [ex_compact[k:k + 20] for k in range(0, len(ex_compact) - 19, 20)]
@@ -3687,32 +3818,30 @@ class ArticleTexts:
                 found = [h for h in hits if h >= 0]
                 if chunks and len(found) / len(chunks) >= 0.6:
                     pos = found[0]
-            if pos < 0:
-                continue
-            orig = idx[pos]
-            page = None
-            for pm in _PAGE_MARK_RE.finditer(txt, 0, orig):
-                page = pm.group(1)
-            loc = f"{name}" + (f", PDF page {page}" if page else "")
-            if orig >= ref_start:
-                return "FROM_REFERENCES", f"Excerpt found in the reference list ({loc}): probably another study"
-            if i0 <= orig < i1:
-                return "FROM_INTRODUCTION", f"Excerpt found in the Introduction ({loc}): check it is this study's value"
-            if is_missing_val(value):
-                return "TEXT_FOUND", loc
-            res = value_in_text(value, excerpt)
-            if res:
-                return res, loc
-            if source == "CALCULATED":
-                return "TEXT_FOUND_CALCULATED", f"Excerpt found ({loc}); value is a calculation"
-            return "VALUE_NOT_IN_EXCERPT", f"Excerpt found ({loc}) but {value} is not in it"
+            if pos >= 0:
+                return self._verdict(ev, value, name, idx[pos], "", True)
+        # not found as written: a close match, or a table header joined to a cell / a reworded sentence
+        for name in names:
+            orig, cov, verbatim = self._near_match(name, excerpt)
+            if orig is not None:
+                note = f"close match ({cov:.0%})" if verbatim else f"not word for word: {cov:.0%} of its words and every number on this page"
+                return self._verdict(ev, value, name, orig, note, verbatim)
         if is_fig:
             return "FIGURE_REVIEW", where
-        return "NOT_FOUND", "Excerpt not found in the article or its supplements"
+        everywhere: set = set()
+        for name in names:
+            for pg in self._pages(name):
+                everywhere |= pg["numbers"]
+        absent = _numbers_missing(excerpt, everywhere)
+        detail = "Excerpt not found in the article or its supplements"
+        if absent:
+            detail += "; these numbers appear nowhere in the files: " + ", ".join(dict.fromkeys(absent[:6]))
+        return "NOT_FOUND", detail
 
 
 UNVERIFIED_CHECKS = {"NOT_FOUND", "VALUE_NOT_IN_EXCERPT", "FROM_REFERENCES", "FROM_INTRODUCTION"}
-VERIFIED_CHECKS = {"VERIFIED", "VERIFIED_AMBIGUOUS_FORMAT", "VERIFIED_UNIT_CONVERSION", "TEXT_FOUND", "TEXT_FOUND_CALCULATED"}
+VERIFIED_CHECKS = {"VERIFIED", "VERIFIED_AMBIGUOUS_FORMAT", "VERIFIED_UNIT_CONVERSION", "VERIFIED_NOT_VERBATIM",
+                   "TEXT_FOUND", "TEXT_NOT_VERBATIM", "TEXT_FOUND_CALCULATED"}
 HEADERS_QUALITY = [
     "Article_ID", "Filename", "Screening_Category", "Processing_Status", "Records_Identified", "Records_Extracted",
     "Missing_Records", "Filled_Cells_pct", "Empty_Columns_n", "Empty_Columns", "Numeric_Values", "With_Evidence",
