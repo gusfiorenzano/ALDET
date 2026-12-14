@@ -1879,6 +1879,21 @@ class MainWindow(QMainWindow):
         sl.addWidget(self.btn_unmark_supp)
         lay.addWidget(card_supp)
 
+        card_prisma = _make_card()
+        pl = QHBoxLayout(card_prisma)
+        pl.setContentsMargins(18, 12, 18, 12)
+        pl.setSpacing(12)
+        self.lbl_prisma_status = QLabel("")
+        self.lbl_prisma_status.setTextFormat(Qt.RichText)
+        self.lbl_prisma_status.setWordWrap(True)
+        btn_prisma = QPushButton("PRISMA Records...")
+        btn_prisma.setToolTip("Searches, imported lists and full texts retrieved, with the numbers for the PRISMA "
+                              "flow diagram. Saved in the project's Search folder.")
+        btn_prisma.clicked.connect(self.action_prisma_records)
+        pl.addWidget(self.lbl_prisma_status, 1)
+        pl.addWidget(btn_prisma)
+        lay.addWidget(card_prisma)
+
         self.lbl_articles_count = QLabel("")
         self.lbl_articles_count.setObjectName("SectionLabel")
         lay.addWidget(self.lbl_articles_count)
@@ -1907,10 +1922,33 @@ class MainWindow(QMainWindow):
         dlg = ArticleSearchDialog(self)
         self._polish_interaction(dlg)
         dlg.exec()
-        if dlg.changed_files:
-            self.refresh_articles_page()
+        self.refresh_articles_page()
+
+    def action_prisma_records(self) -> None:
+        from prisma_dialog import PrismaRecordsDialog
+        dlg = PrismaRecordsDialog(self)
+        self._polish_interaction(dlg)
+        dlg.exec()
+
+    def _refresh_prisma_card(self) -> None:
+        import prisma_records
+        d = prisma_records.collect(launcher.PROJECT_DIR, launcher.STATE_DIR)
+        n_s = sum(1 for e in d["entries"] if e["kind"] == "Online search")
+        n_i = len(d["entries"]) - n_s
+        r = d["retrieval"]
+        if d["entries"] or r["sought"]:
+            self.lbl_prisma_status.setText(
+                f"<b>4 · PRISMA records</b><br><span style='color:#94A3B8;'>{n_s} database search(es) and {n_i} "
+                f"imported file(s) logged · {r['retrieved']} of {r['sought']} full texts retrieved. ALDET records "
+                "them for the PRISMA flow diagram in the project's <b>Search</b> folder.</span>")
+        else:
+            self.lbl_prisma_status.setText(
+                "<b>4 · PRISMA records</b><br><span style='color:#94A3B8;'>Searches and imported lists made in "
+                "<b>Find Articles Online</b> are logged automatically, with the records per database and the full "
+                "texts retrieved, for the PRISMA flow diagram.</span>")
 
     def refresh_articles_page(self) -> None:
+        self._refresh_prisma_card()
         files = sorted(launcher._list_input_article_files(launcher.ARTICLES_DIR), key=lambda p: p.name.lower())
         unsafe = {old for old, _ in filenames.plan_renames(launcher.ARTICLES_DIR)}
         links = filenames.match_supplements([p.name for p in files])

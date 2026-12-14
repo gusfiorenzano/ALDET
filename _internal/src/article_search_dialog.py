@@ -272,6 +272,11 @@ class ArticleSearchDialog(QDialog):
         hint.setObjectName("Muted")
         sel.addWidget(hint)
         sel.addStretch(1)
+        self.btn_prisma = QPushButton("PRISMA Records...")
+        self.btn_prisma.setToolTip("Every search and imported list, with the numbers of records per source and of "
+                                   "full texts retrieved, for the PRISMA flow diagram.")
+        self.btn_prisma.clicked.connect(self.action_prisma)
+        sel.addWidget(self.btn_prisma)
         self.btn_export = QPushButton("Export List (CSV)...")
         self.btn_export.clicked.connect(self.action_export)
         sel.addWidget(self.btn_export)
@@ -530,7 +535,7 @@ class ArticleSearchDialog(QDialog):
         self.lbl_summary.setText(summary_html)
         try:
             log = af.write_search_records(launcher.PROJECT_DIR / "Search", self.ed_query.text().strip(), summary, arts)
-            self.lbl_status.setText(f"Search logged in Search/{log.name} and Search/search_log.csv.")
+            self.lbl_status.setText(f"Search logged for PRISMA (Search/{log.name}): see PRISMA Records.")
         except OSError as e:
             self.lbl_status.setText(f"Could not write the search log: {e}")
         self._store_last_search(summary_html)
@@ -621,7 +626,7 @@ class ArticleSearchDialog(QDialog):
         try:
             log = li.write_import_records(launcher.PROJECT_DIR / "Search", summary, self.articles,
                                           self._import_only_included)
-            self.lbl_status.setText(f"Import logged in Search/{log.name} and Search/import_log.csv. "
+            self.lbl_status.setText(f"Import logged for PRISMA (Search/{log.name}): see PRISMA Records. "
                                     "Ticked every article not in the project yet: click Download Open Access.")
         except OSError as e:
             self.lbl_status.setText(f"Could not write the import log: {e}")
@@ -833,7 +838,11 @@ class ArticleSearchDialog(QDialog):
             self.lbl_status.setText(f"Moved {path.name} into the project.")
             self._capes_label()
 
-    # ------------------------------------------------------------------ export / close
+    # ------------------------------------------------------------------ PRISMA / export / close
+    def action_prisma(self) -> None:
+        from prisma_dialog import PrismaRecordsDialog
+        PrismaRecordsDialog(self).exec()
+
     def action_export(self) -> None:
         if not self.articles:
             return
