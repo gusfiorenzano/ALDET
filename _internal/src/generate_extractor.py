@@ -720,6 +720,20 @@ def _daily_quota_note(model: str, err_text: str = "") -> str:
 _ANSI_STRIP_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 
 
+def _force_utf8_streams() -> None:
+    """Write UTF-8 even when stdout is a pipe on Windows (it then defaults to cp1252,
+    which cannot encode the box-drawing banner and stops the run with UnicodeEncodeError)."""
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            if stream is not None and (stream.encoding or "").lower().replace("-", "") != "utf8":
+                stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+
+
+_force_utf8_streams()
+
+
 def _detect_ansi() -> bool:
     if os.environ.get("NO_COLOR") or not sys.stdout.isatty():
         return False

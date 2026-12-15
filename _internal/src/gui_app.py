@@ -2381,6 +2381,9 @@ class MainWindow(QMainWindow):
 
         self.pip_proc = QProcess(self)
         self.pip_proc.setWorkingDirectory(str(launcher.BASE_DIR))
+        pip_env = QProcessEnvironment.systemEnvironment()
+        pip_env.insert("PYTHONIOENCODING", "utf-8:replace")
+        self.pip_proc.setProcessEnvironment(pip_env)
         self.pip_proc.setProcessChannelMode(QProcess.MergedChannels)
         self.pip_proc.readyReadStandardOutput.connect(self._on_pip_output)
         self.pip_proc.finished.connect(self._on_pip_finished)
@@ -4899,6 +4902,8 @@ class MainWindow(QMainWindow):
             for k, v in os.environ.items():
                 env.insert(k, v)
             env.insert("PYTHONUNBUFFERED", "1")
+            # The output is read back as UTF-8: a piped stdout on Windows would otherwise be cp1252.
+            env.insert("PYTHONIOENCODING", "utf-8:replace")
             # The generated script imports aldet_shared from ALDET's source folder.
             env.insert("PYTHONPATH", os.pathsep.join(p for p in (str(app_paths.SRC_DIR), os.environ.get("PYTHONPATH", "")) if p))
             env.insert("ALDET_ERROR_LOG", str(diagnostics.ERROR_LOG_FILE))
