@@ -52,7 +52,7 @@ Settings that differ per job (provider, model, columns, schema, prompt text) are
 | `gui/page_manage.py` | Files & Error Logs tool, read cache, diagnostic report |
 
 Dialogs/windows opened from those pages: `location_dialog.py` (data folder), `article_search_dialog.py`
-(find articles online), `prisma_dialog.py`, `audit_review.py` + `pdf_viewer.py` (Review Audit),
+(find articles online), `prisma_dialog.py`, `audit_review.py` + `pdf_viewer.py` (Review Audit; the viewer converts office supplements to PDF with LibreOffice),
 `prompt_improve_dialog.py`.
 
 ## Back end (no Qt)

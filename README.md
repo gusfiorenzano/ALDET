@@ -1,6 +1,6 @@
 # ALDET — Academic Literature Data Extractor
 
-![Version](https://img.shields.io/badge/Version-v2.6.2-0891B2?style=flat-square)
+![Version](https://img.shields.io/badge/Version-v2.7.0-0891B2?style=flat-square)
 ![Release Stage](https://img.shields.io/badge/Release_Stage-Beta-38BDF8?style=flat-square)
 ![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?style=flat-square)
 ![GUI](https://img.shields.io/badge/GUI-PySide6--Essentials-41CD52?style=flat-square)
@@ -12,6 +12,15 @@
 > **Development Note:** This project was **vibe-coded** — designed iteratively through human-in-the-loop research workflows, testing, and prompt/code refinement.
 
 ---
+
+## What's New in v2.7.0 (Beta)
+
+- **Review Audit: where each value came from** — a *Found in* column shows, from the Evidence sheet, whether the AI read the value in the article or in a supplement, with the page and table (the excerpt is in its tooltip). Selecting a value opens that file at that page with the excerpt highlighted.
+- **Review Audit: selectable PDF text** — drag over the text to select it, double-click a word, Ctrl+C or right-click to copy it, search for it, or use it as the value of the selected column.
+- **Review Audit: supplements with their layout** — Word, Excel, PowerPoint and OpenDocument supplements are converted once to PDF with LibreOffice (if installed) and shown like the article, with tables and formatting; without LibreOffice, Word and Excel files are shown as formatted text and tables.
+- **Review Audit: smoother viewer** — pages render one at a time between scroll and zoom steps, so the window no longer freezes; Ctrl+mouse wheel (or a touchpad pinch) zooms around the pointer, Ctrl+0 fits the width.
+- **Review Audit: cleaner window** — one toolbar for the viewer, a short progress line (instructions in its tooltip), and **Hide Article** (F4) to give the values the whole window.
+- **Fix** — pressing Enter in the viewer's search box (or Esc) no longer closes the Review Audit window.
 
 ## What's New in v2.6.2 (Beta)
 
@@ -82,14 +91,14 @@ Download the program for your operating system (a single `.exe` on Windows, a `.
 ### Windows
 Works on Windows 10 (version 1809 or newer) and Windows 11. ALDET stays on Qt 6.12, the last Qt release that supports Windows 10.
 
-1. Download **`ALDET_v2.6.1_Beta_Windows.exe`** (you can rename it to `ALDET.exe`) and put it anywhere, e.g. your Desktop.
+1. Download **`ALDET_v2.7.0_Beta_Windows.exe`** (you can rename it to `ALDET.exe`) and put it anywhere, e.g. your Desktop.
 2. Double-click it. The first start of each session takes a few seconds while the program unpacks itself.
    - Windows SmartScreen may warn about an unrecognized app the first time: click **"More info" → "Run anyway"**.
    - Opening it again while it is running brings the existing window forward.
 3. Tip: right-click the file → **"Pin to Start"** or **"Send to → Desktop (create shortcut)"**.
 
 ### Linux (x86_64)
-1. Download **`ALDET_v2.6.0_Beta_Linux_x86_64.tar.gz`** and extract it (right-click → **"Extract Here"**, or `tar -xzf ALDET_v*_Linux_x86_64.tar.gz`). You get an **`ALDET`** folder with the program inside.
+1. Download **`ALDET_v2.7.0_Beta_Linux_x86_64.tar.gz`** and extract it (right-click → **"Extract Here"**, or `tar -xzf ALDET_v*_Linux_x86_64.tar.gz`). You get an **`ALDET`** folder with the program inside.
 2. Open the folder and double-click **`ALDET`** (or run `./ALDET/ALDET` from a terminal). On first start ALDET adds itself, with its icon, to your applications menu.
    - To update, extract the newer download in the same place: the program is replaced and your projects stay.
    - Built on Ubuntu 22.04: works on Ubuntu 22.04+, Debian 12+, Fedora 36+, Mint 21+ and similar. If the window does not open, install the Qt display library: `sudo apt install libxcb-cursor0`.
@@ -230,7 +239,7 @@ The **Home** page shows a checklist of the eight steps, marks what is done and o
 5. **05 · Prompt Designer** — six steps: **1 Topic and goal**, **2 Columns**, **3 Records** (one row, new-row rules, special cases), **4 Screening**, **5 Rules** and **6 Options and save**. **Columns** is a typed schema table. The **Key** is filled from the column name (grey) unless you type your own. Every box starts empty with a grey example; empty optional boxes keep a general default. Start from a blank form or one of your saved prompts (it opens on the Columns step). The file names in step 6 follow your topic until you type your own. **Previous / Next** only move between steps. **Save Prompt** and **Preview** sit at the top of the page, Save is highlighted on the last step, and a status label shows whether your answers are saved (leaving with unsaved changes asks first). The prompt is saved as Markdown (`.md`). After saving, choose **Run Extraction**, **Open in Prompt Editor** or stay. All extracted text is written in English, and the audit share is set in step 08.
 6. **06 · Prompt Editor** *(optional)* — Edit the prompt text with a live quality score and prioritized tips (critical / important / polish), each with why it matters, how to fix it, an example, and the exact columns concerned; section jump and Find/Replace; **Open in Word** edits the `.docx`, and the changes are loaded when you return to ALDET. Markdown (`.md`) prompts are edited as plain text, here or in any text editor, and saved as they are.
 7. **07 · Run Extraction** — Hash-cached PDF reading (Gemini uploads reused by every prompt of the project for up to 48 h), reference-page trimming (also for PDFs sent whole), per-article checkpoints (pause and resume any time), rate limiting, retries, progress + ETA and scheduling.
-8. **08 · Audit & Results** — Open the Excel workbook and add a random-sample **`Audit`** sheet to check the AI's work. **Review in ALDET:** **Review Audit** shows each sampled row beside its article and supplements (search, zoom, page jump); correct values, add column notes or a row observation, and **Mark Audited & Next**. **Or in Excel:** in the Audit sheet, correct each wrong cell directly in the row (or clear it when the article does not report the value), set `Audit_Status` to VERIFIED or DIVERGENT, save and close Excel, and click **Column Accuracy**. ALDET compares every reviewed row with the AI's original and reports, per column, the accuracy and the counts of wrong, missed and invented values, with error examples. The table is saved as a `Column_Accuracy` sheet. **Improve Prompt with AI** asks your AI for better rules for the weakest columns, from the errors and your review notes; you pick the ones to keep, and ALDET writes them into the prompt and rebuilds it. Then run a new pilot. Creating a new Audit sheet over reviewed rows asks first, because the reviews would be lost.
+8. **08 · Audit & Results** — Open the Excel workbook and add a random-sample **`Audit`** sheet to check the AI's work. **Review in ALDET:** **Review Audit** shows each sampled row beside its article and supplements (where each value was found, selectable text, search, zoom, page jump); correct values, add column notes or a row observation, and **Mark Audited & Next**. **Or in Excel:** in the Audit sheet, correct each wrong cell directly in the row (or clear it when the article does not report the value), set `Audit_Status` to VERIFIED or DIVERGENT, save and close Excel, and click **Column Accuracy**. ALDET compares every reviewed row with the AI's original and reports, per column, the accuracy and the counts of wrong, missed and invented values, with error examples. The table is saved as a `Column_Accuracy` sheet. **Improve Prompt with AI** asks your AI for better rules for the weakest columns, from the errors and your review notes; you pick the ones to keep, and ALDET writes them into the prompt and rebuilds it. Then run a new pilot. Creating a new Audit sheet over reviewed rows asks first, because the reviews would be lost.
 
 Tools: **Free API Schedule** (daily quota resets and off-peak hours on your local clock) and **Files & Error Logs** (clean up old runs, copy an error report).
 

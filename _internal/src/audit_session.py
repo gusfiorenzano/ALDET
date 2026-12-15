@@ -120,6 +120,7 @@ class AuditSession:
             return db_cache[n]
 
         comments = _read_sheet_comments(self.path, "Audit")
+        self.evidence = _evidence_index(xl)
 
         self.rows: List[AuditRow] = []
         for n in sorted(au_rows):
@@ -202,6 +203,14 @@ class AuditSession:
                 if present[s_name] not in out:
                     out.append(present[s_name])
         return out
+
+    def evidence_for(self, row: AuditRow, column: str) -> Optional[Dict[str, Any]]:
+        """The Evidence entry of one value (file, page, table, excerpt), if the extraction wrote one."""
+        if not self.evidence:
+            return None
+        art = _cell_text(row.original.get(self.article_col) or row.values.get(self.article_col)) if self.article_col else ""
+        rec = _cell_text(row.original.get(self.record_col) or row.values.get(self.record_col)) if self.record_col else ""
+        return self.evidence.get((art, rec, column.lower()))
 
     # ------------------------------------------------------------------ editing
     def set_value(self, row: AuditRow, column: str, text: str) -> None:
@@ -498,4 +507,26 @@ def review_notes(wb: Any) -> Dict[str, Any]:
             obs = _cell_text(ws.cell(r, i_obs).value)
             if obs:
                 out["observations"].append(f"{label}: {obs}")
+    return out
+
+
+def _evidence_index(xl: "_XlsxReader") -> Dict[tuple, Dict[str, Any]]:
+    """{(Article_ID, Record_ID, column name in lower case): Evidence entry} from the Evidence sheet.
+    Also keyed with an empty Article_ID, for Audit sheets without that column (Record_ID alone)."""
+    rows = xl.row_elements("Evidence")
+    if 1 not in rows:
+        return {}
+    headers = [_cell_text(v) for v in xl.values(rows[1])]
+    out: Dict[tuple, Dict[str, Any]] = {}
+    for n in sorted(rows):
+        if n < 2:
+            continue
+        vals = xl.values(rows[n])
+        ev = {h: (vals[i] if i < len(vals) else None) for i, h in enumerate(headers) if h}
+        col = _cell_text(ev.get("Column_Name")).lower()
+        rec = _cell_text(ev.get("Record_ID"))
+        if not col or not rec:
+            continue
+        out.setdefault((_cell_text(ev.get("Article_ID")), rec, col), ev)
+        out.setdefault(("", rec, col), ev)
     return out
