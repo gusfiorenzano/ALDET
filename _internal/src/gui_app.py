@@ -4240,6 +4240,16 @@ class MainWindow(QMainWindow):
         trim_h.addWidget(self.chk_trim_refs)
         trim_h.addSpacing(18)
         trim_h.addWidget(self.chk_article_cache)
+        trim_h.addSpacing(18)
+        self.chk_ext_review = QCheckBox("AI review of flagged values")
+        self.chk_ext_review.setToolTip(
+            "After each article, ALDET checks the values itself: is the value in the cited excerpt and page, is it a "
+            "number where a number is expected, is it plausible (pH 0-14, % 0-100, no negative sizes...), and do the "
+            "two models agree (double extraction). When something fails, ONE more request asks the AI to re-read the "
+            "article and confirm, correct or clear each flagged value. Articles with nothing flagged cost nothing "
+            "extra. Every decision is listed in the AI_Checks sheet; changed values go to Review_Flags for you to confirm.")
+        self.chk_ext_review.setChecked(True)
+        trim_h.addWidget(self.chk_ext_review)
         trim_h.addStretch(1)
         grid.addLayout(trim_h, 4, 0, 1, 4)
 
@@ -4601,6 +4611,18 @@ class MainWindow(QMainWindow):
         plan_h.addWidget(plan_lbl)
         plan_h.addWidget(cmb_plan, 1)
         v.addLayout(plan_h)
+        second_h = QHBoxLayout()
+        cmb_second = QComboBox()
+        cmb_second.addItem("Off (one model extracts)", "")
+        for m in models:
+            cmb_second.addItem(m, m)
+        cmb_second.setToolTip(
+            "Double extraction: a second model extracts the same records again, from its own daily quota, and ALDET "
+            "compares the two answers value by value. Disagreements go to the AI review (or to Review_Flags). It costs "
+            f"about one request of the second model per {launcher.EST_RECORDS_PER_CALL} records.")
+        second_h.addWidget(QLabel("Double extraction (check) with:"))
+        second_h.addWidget(cmb_second, 1)
+        v.addLayout(second_h)
         tbl = QTableWidget(len(rows), 4)
         tbl.setHorizontalHeaderLabels(["Model for values and Evidence", "Daily quota (requests)", "Days needed",
                                        "Minimum time at your RPM/TPM"])
@@ -4656,7 +4678,8 @@ class MainWindow(QMainWindow):
         tbl.horizontalHeader().setStretchLastSection(True)
         v.addWidget(tbl)
         v.addWidget(days_note)
-        note = QLabel("Stronger models extract more records and values but usually have smaller free quotas. "
+        note = QLabel("With the AI review on, an article whose values fail a check takes one more request (none when nothing "
+                      "is flagged). Stronger models extract more records and values but usually have smaller free quotas. "
                       "The model you pick is used for this run only; the AI & API Key step keeps your default.")
         note.setWordWrap(True)
         note.setObjectName("Muted")
@@ -4682,6 +4705,12 @@ class MainWindow(QMainWindow):
             run_settings["fallback_models"] = [m for m in settings.get("fallback_models", []) if m != chosen["model"]]
             if not custom_plan:
                 run_settings.update(chosen["rates"])
+        second_m = cmb_second.currentData() or ""
+        if second_m and second_m != run_settings["model"]:
+            run_settings["second_model"] = second_m
+            run_settings["second_rates"] = launcher.plan_rates(provider, plan, second_m) if not custom_plan else {
+                "rpm": int(settings.get("rpm") or 5), "tpm": int(settings.get("tpm") or 180000),
+                "rpd": int(settings.get("rpd") or 250)}
         plan_m = cmb_plan.currentData() or ""
         if plan_m and plan_m != run_settings["model"]:
             run_settings["plan_model"] = plan_m
@@ -4854,6 +4883,12 @@ class MainWindow(QMainWindow):
                              "--plan-rpm", str(settings["plan_rates"]["rpm"]),
                              "--plan-tpm", str(settings["plan_rates"]["tpm"]),
                              "--plan-daily-limit", str(settings["plan_rates"]["rpd"])])
+            if settings.get("second_model") and settings["second_model"] != settings["model"]:
+                args.extend(["--second-model", str(settings["second_model"]),
+                             "--second-rpm", str(settings["second_rates"]["rpm"]),
+                             "--second-daily-limit", str(settings["second_rates"]["rpd"])])
+            if not self.chk_ext_review.isChecked():
+                args.append("--no-review")
             if self.cmb_ext_mode.currentIndex() == 1:
                 args.append("--reset-state")
             scope_idx = self.cmb_ext_scope.currentIndex()

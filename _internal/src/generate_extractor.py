@@ -464,6 +464,11 @@ def build_json_schema_instruction(meta: Dict[str, Any]) -> str:
             'Essential rule: For missing numeric values or unavailable data, strictly use the string "NaN" '
             '(never use null, empty string "", or 0 for unreported data).'
         )
+        if meta.get("auto_create_new_columns"):
+            missing_rule += (
+                '\nA reported value that fits none of the columns above may go in a new column: list such values in the record\'s '
+                '"Extra_Columns" as {"Column_Name": "...", "Value": "..."} pairs (ALDET adds the columns).'
+            )
 
     return f"""
 MANDATORY OUTPUT FORMAT: VALID JSON ONLY.
@@ -539,6 +544,150 @@ OUTPUT SIZE RULES (they override any other instruction about how the JSON is wri
 5. EVIDENCE COMES LATER: return "Evidence": [] in this answer. The application asks for the Evidence of the extracted records in
    separate, smaller requests, so the whole output budget here goes to Screening and Database.
 """
+
+
+SCREENING_CATEGORIES = ["Included", "Review", "Duplicate", "Out of scope", "Pending"]
+VALUE_SOURCES = ["TEXT", "TABLE", "FIGURE", "FIGURE_LABEL", "DIGITIZED", "SUPPLEMENT_FIGURE", "CALCULATED"]
+MISSING_REASONS = ["NOT_REPORTED", "NOT_APPLICABLE", "NOT_VERIFIABLE", "CONFLICT", "CRITERION_UNDEFINED"]
+
+
+def column_kind(meta: Dict[str, Any], col: str) -> str:
+    """'number', 'yesno', 'choice' or 'text': drives the response schema and the local value rules."""
+    if meta.get("schema_mode"):
+        if meta.get("col_allowed", {}).get(col):
+            return "choice"
+        return "number" if meta.get("col_types", {}).get(col) in ("number", "integer") else "text"
+    jtype = infer_column_json_type(col, meta["col_descriptions"].get(col) or "")
+    if jtype.startswith("number"):
+        return "number"
+    if jtype.startswith("Yes"):
+        return "yesno"
+    return "text"
+
+
+def _obj(properties: Dict[str, Any], required: List[str]) -> Dict[str, Any]:
+    return {"type": "object", "properties": properties, "required": required, "additionalProperties": False}
+
+
+def _nullable(prop: Dict[str, Any]) -> Dict[str, Any]:
+    """The value, or null (a missing value in a closed schema)."""
+    desc = prop.pop("description", None)
+    out: Dict[str, Any] = {"anyOf": [prop, {"type": "null"}]}
+    if desc:
+        out["description"] = desc
+    return out
+
+
+def build_response_schemas(meta: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
+    """JSON Schemas the AI provider enforces on each kind of answer (structured output).
+
+    With them the provider returns valid JSON with the right keys, types and allowed values, so
+    fewer answers are lost to broken JSON or misnamed fields. Every request type has its own:
+      plan      Screening + Database + Evidence (first answer for an article; also the full extraction)
+      records   Database + Evidence (records requested by label)
+      missing   Missing_Records (completeness check)
+      repair    Database (schema corrections)
+      evidence  Evidence (Evidence requests)
+      review    Decisions (AI review of flagged values)
+    Records never require a column: the answer omits NaN columns (OUTPUT SIZE RULES)."""
+    string = {"type": "string"}
+    schema_mode = bool(meta.get("schema_mode"))
+    header_to_key = {h: k for k, h in meta.get("schema_keys", {}).items()}
+    db_props: Dict[str, Any] = {"Record_Label": {"type": "string", "description": "Exact label of this record in Screening.Records_List"}}
+    for col in meta["columns"]:
+        key = header_to_key.get(col, col)
+        if key in db_props:
+            continue
+        kind = column_kind(meta, col)
+        desc = (meta["col_descriptions"].get(col) or "").strip()
+        if col == "Record_ID":
+            prop: Dict[str, Any] = {"type": "string"}
+        elif col == "Year" and not schema_mode:
+            prop = {"anyOf": [{"type": "integer"}, {"type": "string"}]}
+        elif kind == "choice":
+            prop = {"type": "string", "enum": list(meta["col_allowed"][col])}
+        elif kind == "number":
+            prop = {"type": "integer"} if meta.get("col_types", {}).get(col) == "integer" else {"type": "number"}
+            if not schema_mode:
+                prop = {"anyOf": [prop, {"type": "string"}]}  # "NaN"
+        else:
+            prop = {"type": "string"}
+        if desc:
+            prop["description"] = desc[:200]
+        db_props[key] = _nullable(prop) if schema_mode and col != "Record_ID" else prop
+    if meta.get("auto_create_new_columns"):
+        db_props["Extra_Columns"] = {
+            "type": "array",
+            "description": "Values that fit no listed column (new columns): one {Column_Name, Value} per new column.",
+            "items": _obj({"Column_Name": string, "Value": string}, ["Column_Name", "Value"]),
+        }
+    database = {"type": "array", "items": _obj(db_props, ["Record_Label"])}
+
+    screening = {"type": "array", "items": _obj({
+        "Article_ID": string,
+        "Filename": string,
+        "Document_Type": {"type": "string", "enum": ["Main article", "Supplementary material"]},
+        "Title": string,
+        "DOI": string,
+        "Main_Document": string,
+        "Expected_Supplements": string,
+        "Available_Supplements": string,
+        "Screening_Category": {"type": "string", "enum": SCREENING_CATEGORIES},
+        "Justification": string,
+        "Processing_Status": {"type": "string", "enum": ["COMPLETE", "PARTIAL", "FAILED"]},
+        "Records_Identified": {"type": "integer"},
+        "Records_Extracted": {"type": "integer"},
+        "Records_List": {"type": "array", "items": string},
+        "Pending_Issues": string,
+    }, ["Filename", "Document_Type", "Screening_Category", "Records_Identified", "Records_List"])}
+
+    evidence = {"type": "array", "items": _obj({
+        "Record_ID": string,
+        "Column_Name": string,
+        "Original_Value": string,
+        "Original_Unit": string,
+        "Original_Basis": string,
+        "Recorded_Value": string,
+        "Value_Source": {"type": "string", "enum": VALUE_SOURCES},
+        "Filename": string,
+        "PDF_Page": string,
+        "Printed_Page": string,
+        "Section": string,
+        "Table_Figure": string,
+        "Sample_Series": string,
+        "Short_Excerpt": {"type": "string", "description": "Text copied word for word from the file (ALDET looks for it in the file)"},
+        "Conversion_Operation": string,
+        "Missing_Reason": {"type": "string", "enum": MISSING_REASONS},
+        "Pending_Issue": string,
+    }, ["Record_ID", "Column_Name"])}
+
+    decisions = {"type": "array", "items": _obj({
+        "Issue_ID": string,
+        "Action": {"type": "string", "enum": ["CONFIRMED", "CORRECTED", "SET_NAN"]},
+        "Final_Value": string,
+        "Justification": string,
+        "Filename": string,
+        "PDF_Page": string,
+        "Short_Excerpt": {"type": "string", "description": "Text copied word for word from the file that supports Final_Value"},
+    }, ["Issue_ID", "Action", "Final_Value", "Justification"])}
+
+    return {
+        "plan": _obj({"Screening": screening, "Database": database, "Evidence": evidence}, ["Screening", "Database", "Evidence"]),
+        "records": _obj({"Database": database, "Evidence": evidence}, ["Database"]),
+        "missing": _obj({"Missing_Records": {"type": "array", "items": string}}, ["Missing_Records"]),
+        "repair": _obj({"Database": database}, ["Database"]),
+        "evidence": _obj({"Evidence": evidence}, ["Evidence"]),
+        "review": _obj({"Decisions": decisions}, ["Decisions"]),
+    }
+
+
+def build_column_kinds(meta: Dict[str, Any]) -> Dict[str, str]:
+    """Kind of every column, by spreadsheet header and by JSON key (closed schemas)."""
+    kinds = {col: column_kind(meta, col) for col in meta["columns"]}
+    for key, header in meta.get("schema_keys", {}).items():
+        if header in kinds:
+            kinds[key] = kinds[header]
+    return kinds
 
 
 EXTRACTOR_TEMPLATE = r'''#!/usr/bin/env python3
@@ -1032,6 +1181,7 @@ SHEET_THEMES = {
     "Audit":      ("833C0C", "833C0C"),
     "Review_Flags": ("BF8F00", "BF8F00"),
     "Quality_Report": ("7030A0", "7030A0"),
+    "AI_Checks": ("2E75B6", "2E75B6"),
 }
 
 CANONICAL_HEADERS_DATABASE = __CANONICAL_HEADERS_REPR__
@@ -1055,6 +1205,10 @@ JSON_SCHEMA_INSTRUCTION = __JSON_SCHEMA_REPR__
 # Second-pass (Evidence) rules written in the prompt, sent with each Evidence request.
 EVIDENCE_GUIDE = __EVIDENCE_GUIDE_REPR__
 LOCAL_DICTIONARY_ROWS: List[Dict[str, str]] = __LOCAL_DICTIONARY_REPR__
+# JSON Schemas for structured output, one per request type (see the generator's build_response_schemas)
+RESPONSE_SCHEMAS: Dict[str, Dict[str, Any]] = __RESPONSE_SCHEMAS_REPR__
+# number | yesno | choice | text per column (header and JSON key): drives the local value rules
+COLUMN_KINDS: Dict[str, str] = __COLUMN_KINDS_REPR__
 ARTICLE_LEVEL_COLUMN_KEYS = {
     "article_title", "authors", "year", "doi", "article_summary", "journal", "publication_year",
 }
@@ -2718,7 +2872,61 @@ def retry_after_api_error(err: Any, attempt: int, max_retries: int, err_text: st
     return False
 
 
-def process_batch_with_gemini(client: Any, model: str, batch: List[Tuple[Path, List[Path]]], system_prompt: str, rate_limiter: RateLimiter, max_retries: int = 4, extra_instruction: str = "") -> Optional[Dict[str, Any]]:
+# Structured output: the provider enforces RESPONSE_SCHEMAS[...] on the answer. A model (or an old
+# google-genai package, "*") that rejects the schema falls back to plain JSON mode for the rest of the run.
+STRUCTURED_OUTPUT = True
+STRUCTURED_OUTPUT_OFF: set = set()
+_SCHEMA_OFF_LOCK = threading.Lock()
+
+
+def structured_output_allowed(model: str) -> bool:
+    return STRUCTURED_OUTPUT and "*" not in STRUCTURED_OUTPUT_OFF and model not in STRUCTURED_OUTPUT_OFF
+
+
+def disable_structured_output(model: str, reason: str) -> None:
+    with _SCHEMA_OFF_LOCK:
+        if model in STRUCTURED_OUTPUT_OFF:
+            return
+        STRUCTURED_OUTPUT_OFF.add(model)
+    _log_warn(f"'{model}' did not accept the response schema", f"Using plain JSON mode for this model ({str(reason)[:160]}).")
+
+
+def is_schema_rejection(err_text: str) -> bool:
+    low = (err_text or "").lower()
+    return any(k in low for k in ("response_json_schema", "response_schema", "json_schema", "output_config",
+                                  "schema", "response_format", "too many states", "anyof"))
+
+
+def gemini_schema(schema: Any) -> Any:
+    """Adds Gemini's propertyOrdering, so Screening (with Records_List) is written before Database."""
+    if isinstance(schema, dict):
+        out = {k: gemini_schema(v) for k, v in schema.items()}
+        if isinstance(schema.get("properties"), dict):
+            out["propertyOrdering"] = list(schema["properties"].keys())
+        return out
+    if isinstance(schema, list):
+        return [gemini_schema(v) for v in schema]
+    return schema
+
+
+def expand_extra_columns(result: Any) -> None:
+    """Turns each record's Extra_Columns list (new columns, structured output) into ordinary keys."""
+    if not isinstance(result, dict):
+        return
+    for rec in result.get("Database") or []:
+        if not isinstance(rec, dict):
+            continue
+        extra = rec.pop("Extra_Columns", None)
+        if not isinstance(extra, list):
+            continue
+        for item in extra:
+            if isinstance(item, dict):
+                name = str(item.get("Column_Name") or "").strip()
+                if name and name not in rec and not is_missing_val(item.get("Value")):
+                    rec[name] = item.get("Value")
+
+
+def process_batch_with_gemini(client: Any, model: str, batch: List[Tuple[Path, List[Path]]], system_prompt: str, rate_limiter: RateLimiter, max_retries: int = 4, extra_instruction: str = "", response_schema: Optional[Dict[str, Any]] = None) -> Optional[Dict[str, Any]]:
     uploaded_files = []
     content_parts: List[Any] = []
     try:
@@ -2765,6 +2973,7 @@ def process_batch_with_gemini(client: Any, model: str, batch: List[Tuple[Path, L
         else:
             cache_name = _get_gemini_prompt_cache_name(client, model, system_prompt)
 
+        use_schema = False
         for attempt in range(max_retries):
             if _stop_new_work() or not rate_limiter.can_make_request():
                 return None
@@ -2791,11 +3000,24 @@ def process_batch_with_gemini(client: Any, model: str, batch: List[Tuple[Path, L
                     gen_cfg_kwargs["cached_content"] = cache_name
                 else:
                     gen_cfg_kwargs["system_instruction"] = system_prompt
+                use_schema = bool(response_schema) and structured_output_allowed(model)
+                if use_schema:
+                    gen_cfg_kwargs["response_json_schema"] = gemini_schema(response_schema)
+                try:
+                    gen_cfg = types.GenerateContentConfig(**gen_cfg_kwargs)
+                except Exception as cfg_err:  # google-genai too old for response_json_schema
+                    if not use_schema:
+                        raise
+                    STRUCTURED_OUTPUT_OFF.add("*")
+                    _log_warn("Response schema not supported by the installed google-genai", f"Using plain JSON mode ({str(cfg_err)[:120]}).")
+                    gen_cfg_kwargs.pop("response_json_schema", None)
+                    use_schema = False
+                    gen_cfg = types.GenerateContentConfig(**gen_cfg_kwargs)
 
                 response_stream = client.models.generate_content_stream(
                     model=model,
                     contents=call_contents,
-                    config=types.GenerateContentConfig(**gen_cfg_kwargs),
+                    config=gen_cfg,
                 )
                 for chunk in response_stream:
                     ct = getattr(chunk, "text", None)
@@ -2846,6 +3068,9 @@ def process_batch_with_gemini(client: Any, model: str, batch: List[Tuple[Path, L
                         (model, hashlib.sha256(system_prompt.encode("utf-8", errors="ignore")).hexdigest()[:16]),
                         None,
                     )
+                    continue
+                if use_schema and getattr(e, "code", None) == 400 and is_schema_rejection(err_msg):
+                    disable_structured_output(model, err_msg)
                     continue
                 if out_tokens > FALLBACK_OUTPUT_TOKENS and any(k in err_msg.lower() for k in ("max_output_tokens", "maxoutputtokens", "max output tokens")):
                     out_tokens = FALLBACK_OUTPUT_TOKENS
@@ -2900,7 +3125,50 @@ def iter_document_parts(batch: List[Tuple[Path, List[Path]]], text_only: bool = 
                     yield ("image", figure_label(fpath, img), img["mime"], base64.b64encode(img["data"]).decode("ascii"))
 
 
-def process_batch_with_claude(api_key: str, model: str, batch: List[Tuple[Path, List[Path]]], system_prompt: str, rate_limiter: RateLimiter, timeout_sec: int = 300, max_retries: int = 4, extra_instruction: str = "") -> Optional[Dict[str, Any]]:
+def _claude_stream(payload: Dict[str, Any], headers: Dict[str, str], timeout_sec: int) -> Tuple[int, str, Dict[str, Any], str, Dict[str, str]]:
+    """Streams one Messages API call (server-sent events), so long answers with a large output budget
+    never hit an HTTP timeout. Returns (status, text, usage, stop_reason, response headers)."""
+    resp = requests.post("https://api.anthropic.com/v1/messages", headers=headers, json=dict(payload, stream=True),
+                         stream=True, timeout=(30, max(60, timeout_sec)))
+    try:
+        if resp.status_code != 200:
+            return resp.status_code, resp.text, {}, "", dict(resp.headers)
+        text_parts: List[str] = []
+        usage: Dict[str, Any] = {}
+        stop_reason = ""
+        last_print = start_t = time.monotonic()
+        received = 0
+        for raw_line in resp.iter_lines(decode_unicode=True):
+            if not raw_line or not raw_line.startswith("data:"):
+                continue
+            try:
+                event = json.loads(raw_line[5:].strip())
+            except json.JSONDecodeError:
+                continue
+            etype = event.get("type")
+            if etype == "message_start":
+                usage.update((event.get("message") or {}).get("usage") or {})
+            elif etype == "content_block_delta":
+                delta = event.get("delta") or {}
+                if delta.get("type") == "text_delta":
+                    text_parts.append(delta.get("text", ""))
+                    received += len(delta.get("text", ""))
+            elif etype == "message_delta":
+                stop_reason = (event.get("delta") or {}).get("stop_reason") or stop_reason
+                usage.update(event.get("usage") or {})
+            elif etype == "error":
+                err = event.get("error") or {}
+                raise RuntimeError(f"Claude stream error: {err.get('type', '')} {err.get('message', '')}")
+            now_t = time.monotonic()
+            if now_t - last_print >= 4.0:
+                print(f"      {_dim(f'↳ Streaming extracted data: {received / 1024.0:.1f} KB ({now_t - start_t:.0f}s elapsed)...')}", flush=True)
+                last_print = now_t
+        return 200, "".join(text_parts), usage, stop_reason, dict(resp.headers)
+    finally:
+        resp.close()
+
+
+def process_batch_with_claude(api_key: str, model: str, batch: List[Tuple[Path, List[Path]]], system_prompt: str, rate_limiter: RateLimiter, timeout_sec: int = 300, max_retries: int = 4, extra_instruction: str = "", response_schema: Optional[Dict[str, Any]] = None) -> Optional[Dict[str, Any]]:
     _log_step("Step 1/3 · Preparing", f"Encoding {len(batch)} article package(s) for Claude...")
     batch_instruction = build_batch_instruction(batch, system_prompt, include_system_prompt=False) + extra_instruction
     content_blocks: List[Dict[str, Any]] = []
@@ -2914,11 +3182,17 @@ def process_batch_with_claude(api_key: str, model: str, batch: List[Tuple[Path, 
             content_blocks.append({"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": b64}})
         else:
             content_blocks.append({"type": "image", "source": {"type": "base64", "media_type": detail, "data": b64}})
+    if content_blocks:
+        # Cache breakpoint after the documents: follow-up calls about the same article (missing records,
+        # second extractor, review) differ only in the instruction after it, so they read the documents
+        # from the prompt cache instead of paying for them again.
+        content_blocks[-1] = dict(content_blocks[-1], cache_control={"type": "ephemeral"})
     content_blocks.append({"type": "text", "text": batch_instruction})
     est_tokens = estimate_batch_tokens(batch, system_prompt + "\n" + batch_instruction)
 
     headers = {"x-api-key": api_key, "anthropic-version": "2023-06-01", "content-type": "application/json"}
     use_prompt_cache = bool(system_prompt.strip())
+    out_tokens = MAX_OUTPUT_TOKENS
 
     for attempt in range(max_retries):
         if _stop_new_work() or not rate_limiter.can_make_request():
@@ -2928,31 +3202,47 @@ def process_batch_with_claude(api_key: str, model: str, batch: List[Tuple[Path, 
             "Step 2/3 · AI Reading",
             f"Claude {_accent(model)} analyzing {len(batch)} article(s) {_dim(f'(Attempt {attempt + 1}/{max_retries})')}"
         )
+        # No temperature: current Claude models reject sampling parameters (HTTP 400).
         payload: Dict[str, Any] = {
             "model": model,
-            "max_tokens": min(MAX_OUTPUT_TOKENS, 16384),
-            "temperature": 0.0,
+            "max_tokens": out_tokens,
             "messages": [{"role": "user", "content": content_blocks}],
         }
+        use_schema = bool(response_schema) and structured_output_allowed(model)
+        if use_schema:
+            payload["output_config"] = {"format": {"type": "json_schema", "schema": response_schema}}
         if use_prompt_cache:
             payload["system"] = [{"type": "text", "text": system_prompt, "cache_control": {"type": "ephemeral"}}]
         elif system_prompt.strip():
             payload["system"] = system_prompt
+        start_gen_t = time.monotonic()
         try:
-            start_gen_t = time.monotonic()
             rate_limiter.record_request(estimated_tokens=est_tokens)
-            resp = requests.post("https://api.anthropic.com/v1/messages", headers=headers, json=payload, timeout=timeout_sec)
+            status, text_out, usage, stop_reason, resp_headers = _claude_stream(payload, headers, timeout_sec)
             rate_limiter.record_request_duration(time.monotonic() - start_gen_t)
-            if resp.status_code == 400 and use_prompt_cache and "cache_control" in resp.text.lower():
-                use_prompt_cache = False
-                continue
-            if resp.status_code in (429, 500, 502, 503, 529):
-                if retry_after_api_error(f"HTTP {resp.status_code}", attempt, max_retries, resp.text, resp.headers.get("retry-after")):
+            if status == 400:
+                low = text_out.lower()
+                if use_prompt_cache and "cache_control" in low:
+                    use_prompt_cache = False
+                    content_blocks = [{k: v for k, v in b.items() if k != "cache_control"} for b in content_blocks]
+                    continue
+                if out_tokens > FALLBACK_OUTPUT_TOKENS and "max_tokens" in low:
+                    out_tokens = FALLBACK_OUTPUT_TOKENS
+                    _log_warn(f"'{model}' rejected {MAX_OUTPUT_TOKENS:,} output tokens", f"Retrying with {out_tokens:,}.")
+                    continue
+                if use_schema and is_schema_rejection(text_out):
+                    disable_structured_output(model, text_out)
+                    continue
+            if status in (429, 500, 502, 503, 529):
+                if retry_after_api_error(f"HTTP {status}", attempt, max_retries, text_out, resp_headers.get("retry-after")):
                     continue
                 return None
-            resp.raise_for_status()
-            body = resp.json()
-            usage = body.get("usage", {})
+            if status != 200:
+                raise RuntimeError(f"HTTP {status}: {text_out[:300]}")
+            if stop_reason == "refusal":
+                _TS.last_api_error = "Claude declined to answer this request (stop_reason=refusal)"
+                _log_err("Claude declined this request", "Try another model for this article.")
+                return None
             cache_read = usage.get("cache_read_input_tokens", 0) or 0
             actual_tok = (
                 (usage.get("input_tokens", 0) or 0)
@@ -2962,10 +3252,9 @@ def process_batch_with_claude(api_key: str, model: str, batch: List[Tuple[Path, 
             )
             if actual_tok > 0:
                 rate_limiter.update_actual_tokens(actual_tok, est_tokens)
-            text_out = "".join(b.get("text", "") for b in body.get("content", []) if b.get("type") == "text")
-            parsed = parse_model_output(text_out, body.get("stop_reason") == "max_tokens")
+            parsed = parse_model_output(text_out, stop_reason == "max_tokens")
             if parsed is None:
-                raise ValueError(f"Unterminated/invalid JSON response (stop_reason={body.get('stop_reason')})")
+                raise ValueError(f"Unterminated/invalid JSON response (stop_reason={stop_reason})")
             cache_note = f" · cache hit: {cache_read:,} tok" if cache_read > 0 else ""
             _log_ok(f"AI response received ({len(text_out) / 1024.0:.1f} KB in {time.monotonic() - start_gen_t:.1f}s{cache_note})")
             return parsed
@@ -2976,7 +3265,7 @@ def process_batch_with_claude(api_key: str, model: str, batch: List[Tuple[Path, 
     return None
 
 
-def process_batch_with_openai(api_key: str, model: str, batch: List[Tuple[Path, List[Path]]], system_prompt: str, rate_limiter: RateLimiter, base_url: str = "https://api.openai.com/v1", timeout_sec: int = 300, max_retries: int = 4, prefer_text_pdf: bool = False, extra_instruction: str = "") -> Optional[Dict[str, Any]]:
+def process_batch_with_openai(api_key: str, model: str, batch: List[Tuple[Path, List[Path]]], system_prompt: str, rate_limiter: RateLimiter, base_url: str = "https://api.openai.com/v1", timeout_sec: int = 300, max_retries: int = 4, prefer_text_pdf: bool = False, extra_instruction: str = "", response_schema: Optional[Dict[str, Any]] = None) -> Optional[Dict[str, Any]]:
     _log_step("Step 1/3 · Preparing", f"Preparing {len(batch)} article package(s)...")
     full_instruction = build_batch_instruction(batch, system_prompt) + extra_instruction
 
@@ -2997,6 +3286,8 @@ def process_batch_with_openai(api_key: str, model: str, batch: List[Tuple[Path, 
 
     use_text_mode = prefer_text_pdf
     use_json_format = not any(k in model.lower() for k in ("o1", "o3", "o4", "reasoner", "reasoning", "r1", ":free"))
+    # json_schema (structured output) first; models that refuse it fall back to json_object, then to plain JSON.
+    use_json_schema = use_json_format and bool(response_schema) and structured_output_allowed(model)
     est_tokens = estimate_batch_tokens(batch, full_instruction)
     endpoint = base_url.rstrip("/") + "/chat/completions"
     headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
@@ -3012,7 +3303,9 @@ def process_batch_with_openai(api_key: str, model: str, batch: List[Tuple[Path, 
         payload: Dict[str, Any] = {"model": model, "messages": [{"role": "user", "content": _build_blocks(use_text_mode)}]}
         if not any(k in model.lower() for k in ("o1", "o3", "o4", "reasoner", "reasoning", "r1")):
             payload["temperature"] = 0.0
-        if use_json_format:
+        if use_json_schema:
+            payload["response_format"] = {"type": "json_schema", "json_schema": {"name": "aldet_answer", "strict": False, "schema": response_schema}}
+        elif use_json_format:
             payload["response_format"] = {"type": "json_object"}
         try:
             start_gen_t = time.monotonic()
@@ -3020,9 +3313,17 @@ def process_batch_with_openai(api_key: str, model: str, batch: List[Tuple[Path, 
             resp = requests.post(endpoint, headers=headers, json=payload, timeout=timeout_sec)
             rate_limiter.record_request_duration(time.monotonic() - start_gen_t)
             if resp.status_code in (400, 422):
+                if use_json_schema and is_schema_rejection(resp.text):
+                    use_json_schema = False
+                    disable_structured_output(model, resp.text)
+                    continue
                 if not use_text_mode:
                     use_text_mode = True
                     _log_warn("PDF Attachment Not Supported by Endpoint", "Automatically switching to extracted-text mode and retrying...")
+                    continue
+                if use_json_schema:
+                    use_json_schema = False
+                    disable_structured_output(model, resp.text)
                     continue
                 if use_json_format:
                     use_json_format = False
@@ -3112,8 +3413,11 @@ def wait_for_quota_reset(rate_limiter: "RateLimiter", provider: str) -> bool:
         return True
 
 
-def process_batch(provider: str, api_key: str, gemini_client: Any, model: str, batch: List[Tuple[Path, List[Path]]], system_prompt: str, rate_limiter: RateLimiter, base_url: str = "", timeout_sec: int = 300, fallback_models: Optional[List[str]] = None, extra_instruction: str = "") -> Optional[Dict[str, Any]]:
+def process_batch(provider: str, api_key: str, gemini_client: Any, model: str, batch: List[Tuple[Path, List[Path]]], system_prompt: str, rate_limiter: RateLimiter, base_url: str = "", timeout_sec: int = 300, fallback_models: Optional[List[str]] = None, extra_instruction: str = "", schema_key: str = "plan", stop_run_when_exhausted: bool = True) -> Optional[Dict[str, Any]]:
+    """One request for a batch. schema_key picks the response schema of the request type (RESPONSE_SCHEMAS);
+    stop_run_when_exhausted=False (optional second model) never marks the run's quota as used up."""
     models_to_try = [model] + [m for m in (fallback_models or []) if m and m != model]
+    schema = RESPONSE_SCHEMAS.get(schema_key) if STRUCTURED_OUTPUT else None
     while True:
         active_models = [m for m in models_to_try if m not in EXHAUSTED_MODELS]
         if active_models and rate_limiter.can_make_request():
@@ -3123,13 +3427,14 @@ def process_batch(provider: str, api_key: str, gemini_client: Any, model: str, b
                 if idx > 0 or current_model != model:
                     _log_warn(f"Using Backup Model '{current_model}'", "Rolling over to a backup model with separate quota/capacity.")
                 if provider == "gemini":
-                    result = process_batch_with_gemini(gemini_client, current_model, batch, system_prompt, rate_limiter, extra_instruction=extra_instruction)
+                    result = process_batch_with_gemini(gemini_client, current_model, batch, system_prompt, rate_limiter, extra_instruction=extra_instruction, response_schema=schema)
                 elif provider == "claude":
-                    result = process_batch_with_claude(api_key, current_model, batch, system_prompt, rate_limiter, timeout_sec=timeout_sec, extra_instruction=extra_instruction)
+                    result = process_batch_with_claude(api_key, current_model, batch, system_prompt, rate_limiter, timeout_sec=timeout_sec, extra_instruction=extra_instruction, response_schema=schema)
                 else:
                     url = base_url or PROVIDER_DEFAULT_URLS.get(provider, "https://api.openai.com/v1")
-                    result = process_batch_with_openai(api_key, current_model, batch, system_prompt, rate_limiter, base_url=url, timeout_sec=timeout_sec, prefer_text_pdf=(provider in ("deepseek", "custom")), extra_instruction=extra_instruction)
+                    result = process_batch_with_openai(api_key, current_model, batch, system_prompt, rate_limiter, base_url=url, timeout_sec=timeout_sec, prefer_text_pdf=(provider in ("deepseek", "custom")), extra_instruction=extra_instruction, response_schema=schema)
                 if result is not None:
+                    expand_extra_columns(result)
                     _TS.last_used_model = f"{provider} / {current_model}"
                     _TS.req_count += 1
                     return result
@@ -3137,6 +3442,8 @@ def process_batch(provider: str, api_key: str, gemini_client: Any, model: str, b
                     break
         quota_out = all(m in EXHAUSTED_MODELS for m in models_to_try) or not rate_limiter.can_make_request()
         if not quota_out:
+            return None
+        if not stop_run_when_exhausted:
             return None
         if WAIT_FOR_QUOTA and not _stop_new_work() and wait_for_quota_reset(rate_limiter, provider):
             continue
@@ -3342,7 +3649,7 @@ def repair_schema_errors(pdata: Dict[str, Any], call_ai: Any) -> Dict[str, Any]:
             "and explain it briefly in Pending_Issues. Never add keys outside the COLUMNS tables.\n"
         )
         calls += 1
-        res = call_ai(instruction)
+        res = call_ai(instruction, "repair")
         if not res:
             break
         by_label = {_repair_label(r): r for r in _as_dict_list(res.get("Database")) if _repair_label(r)}
@@ -3692,6 +3999,9 @@ def rebuild_review_flags(wb: openpyxl.Workbook) -> None:
       SCHEMA_REMOVED   value outside the allowed vocabulary/type, removed and noted by ALDET
       EVIDENCE_ISSUE   the Evidence entry reports a conflict or does not support the value
       INCOMPLETE       article marked PARTIAL (fewer records extracted than identified)
+      RULE_VIOLATION   value breaks a value rule (number expected, pH 0-14, % 0-100, DOI format...)
+      AI_CORRECTED     the AI review changed or removed the value (AI_Checks): confirm the change
+      DUAL_DISAGREEMENT the two models disagree and the AI review did not decide it
     The Reviewer_Decision column is kept for flags that are still present."""
     if "Database" not in wb.sheetnames:
         return
@@ -3771,6 +4081,28 @@ def rebuild_review_flags(wb: openpyxl.Workbook) -> None:
             for m in SCHEMA_NOTE_RE.finditer(str(r[ni] or "")):
                 flags.append([aid, rid, m.group(1).strip(), m.group(3) if m.group(3) is not None else m.group(4),
                               "SCHEMA_REMOVED", m.group(2)[:200]])
+        for i, c in enumerate(hdr):
+            if c and i not in notes_cols and c not in skip_cols:
+                msg = check_value_rules(c, r[i])
+                if msg:
+                    flags.append([aid, rid, c, r[i], "RULE_VIOLATION", msg])
+    if "AI_Checks" in wb.sheetnames:
+        ws_c = wb["AI_Checks"]
+        ch = [c.value for c in ws_c[1]]
+        if all(k in ch for k in ("Record_ID", "Column_Name", "Check", "AI_Decision")):
+            live = {str(r[rid_i]).strip() for r in rows}
+            g = lambda row, name: row[ch.index(name)] if name in ch else "NaN"
+            for cr in ws_c.iter_rows(min_row=2, values_only=True):
+                rid = str(g(cr, "Record_ID") or "").strip()
+                if rid not in live:
+                    continue
+                dec = str(g(cr, "AI_Decision") or "")
+                if dec in ("CORRECTED", "SET_NAN"):
+                    flags.append([g(cr, "Article_ID"), rid, g(cr, "Column_Name"), g(cr, "Final_Value"), "AI_CORRECTED",
+                                  f"{dec}: was {g(cr, 'Value_Before')} · {g(cr, 'AI_Justification')}"[:300]])
+                elif dec.startswith("NOT_REVIEWED") and g(cr, "Check") == "DUAL_DISAGREEMENT":
+                    flags.append([g(cr, "Article_ID"), rid, g(cr, "Column_Name"), g(cr, "Value_Before"), "DUAL_DISAGREEMENT",
+                                  f"Second model: {g(cr, 'Second_Model_Value')}"[:300]])
     for aid, rid, col, val, detail in ev_issues:
         flags.append([aid, rid, col, val, "EVIDENCE_ISSUE", detail])
     for aid, rid, col, val, check, detail in auto_flags:
@@ -4094,6 +4426,7 @@ HEADERS_QUALITY = [
     "Article_ID", "Filename", "Screening_Category", "Processing_Status", "Records_Identified", "Records_Extracted",
     "Missing_Records", "Filled_Cells_pct", "Empty_Columns_n", "Empty_Columns", "Numeric_Values", "With_Evidence",
     "Verified_in_Text", "Not_Verified", "Figure_Review", "Review_Flags", "AI_Requests", "AI_Tokens", "Extraction_Model",
+    "Second_Model_Agreement", "AI_Review",
 ]
 
 
@@ -4104,11 +4437,15 @@ QUALITY_SKIP_COLUMNS = {"record_id", "article_id", "source_file", "supplements_c
 
 def append_quality_row(wb: openpyxl.Workbook, article_id: str, filename: str, category: str, status: str,
                        identified: int, records: List[Dict[str, Any]], missing_labels: List[str],
-                       cost: Any, model_label: str) -> None:
+                       cost: Any, model_label: str, ai_stats: Any = None) -> None:
     """One Quality_Report row per article: completeness, fill rate, Evidence checked in the text, flags, cost."""
     if "Quality_Report" not in wb.sheetnames:
         wb.create_sheet("Quality_Report").append(HEADERS_QUALITY)
     ws = wb["Quality_Report"]
+    q_hdr = [c.value for c in ws[1]]
+    if q_hdr == HEADERS_QUALITY[:len(q_hdr)]:
+        for k in range(len(q_hdr), len(HEADERS_QUALITY)):  # sheet written by an older version: add the new columns
+            ws.cell(row=1, column=k + 1, value=HEADERS_QUALITY[k])
     data_cols = [c for c in [x.value for x in wb["Database"][1]]
                  if c and str(c).lower() not in QUALITY_SKIP_COLUMNS and str(c).lower() not in ARTICLE_LEVEL_COLUMN_KEYS
                  and not str(c).endswith("_ID")]
@@ -4146,12 +4483,22 @@ def append_quality_row(wb: openpyxl.Workbook, article_id: str, filename: str, ca
         req, tok = cost.get("requests", "NaN"), cost.get("tokens") or "NaN"
     else:
         req, tok = "NaN", "NaN"
+    agreement, review = "NaN", "NaN"
+    if isinstance(ai_stats, dict):
+        if ai_stats.get("compared"):
+            agreement = f"{100.0 * ai_stats.get('agreed', 0) / ai_stats['compared']:.1f}% of {ai_stats['compared']} values"
+        elif ai_stats.get("second_model"):
+            agreement = "Not compared"
+        n_issues = int(ai_stats.get("issues") or 0)
+        review = (f"{n_issues} flagged · {ai_stats.get('reviewed', 0)} decided by the AI · {ai_stats.get('changed', 0)} changed"
+                  if n_issues else "No value flagged")
     ws.append([
         article_id, sanitize_spreadsheet_cell(filename), category, status, identified, len(records),
         sanitize_spreadsheet_cell("; ".join(missing_labels)[:1000]) if missing_labels else "None",
         round(100.0 * filled / total, 1) if total else "NaN", len(empty),
         sanitize_spreadsheet_cell(", ".join(empty)[:1000]) if empty else "None",
         numeric, numeric_with_ev, verified, unverified, figure, n_flags, req, tok, sanitize_spreadsheet_cell(model_label),
+        agreement, review,
     ])
 
 
@@ -4230,7 +4577,7 @@ class ExcelManager:
 
     def _remove_article(self, wb: openpyxl.Workbook, article_id: str) -> None:
         """Deletes every row of an article (Database, Screening, Evidence, Review_Flags)."""
-        for name in ("Database", "Screening", "Evidence", "Review_Flags", "Quality_Report"):
+        for name in ("Database", "Screening", "Evidence", "Review_Flags", "Quality_Report", "AI_Checks"):
             if name not in wb.sheetnames:
                 continue
             ws = wb[name]
@@ -4443,6 +4790,8 @@ class ExcelManager:
                             ev["Auto_Check"], ev["Auto_Check_Detail"] = "NOT_CHECKED", "Check failed"
                     ws_evid.append([sanitize_spreadsheet_cell(ev.get(h, "NaN")) if not is_missing_val(ev.get(h)) else "NaN" for h in headers_evid])
 
+            if not duplicate_of_id:
+                write_ai_checks(wb, canonical_article_id, extraction_result.get("_ai_checks"), id_rec_map)
             try:
                 rebuild_review_flags(wb)
             except Exception as flag_err:  # the flags are a help for review: never lose an article over them
@@ -4451,7 +4800,8 @@ class ExcelManager:
                 missing_labels = []
             try:
                 append_quality_row(wb, canonical_article_id, main_path.name, scr_cat, processing_status,
-                                   records_identified, records, missing_labels, extraction_result.get("_cost"), model_label)
+                                   records_identified, records, missing_labels, extraction_result.get("_cost"), model_label,
+                                   extraction_result.get("_ai_check_stats"))
             except Exception as q_err:
                 _log_warn("Quality report not updated", str(q_err)[:160])
             update_summary_sheet(wb)
@@ -4665,7 +5015,7 @@ def complete_missing_records(pdata: Dict[str, Any], main_path: Path, call_ai: An
         )
         calls += 1
         _log_step("Completing records", f"{len(db)}/{identified} extracted · requesting {len(target) or 'next'} more (call {calls})")
-        res = call_ai(instruction)
+        res = call_ai(instruction, "records")
         if not res:
             break
         added = 0
@@ -4711,7 +5061,7 @@ def verify_record_list(scr: Dict[str, Any], labels: List[str], db: List[Dict[str
         "(an empty list if nothing is missing): no Screening, no Database, no Evidence.\n"
     )
     _log_step("Checking records", f"{len(known)} identified · asking the AI for any it missed")
-    res = call_ai(instruction)
+    res = call_ai(instruction, "missing")
     if not isinstance(res, dict):
         return labels
     raw = res.get("Missing_Records")
@@ -4799,7 +5149,7 @@ def collect_evidence(pdata: Dict[str, Any], call_ai: Any) -> Dict[str, Any]:
         )
         calls += 1
         _log_step("Collecting evidence", f"{len(covered) + len(group)}/{len(db)} record(s) · request {calls}")
-        res = call_ai(instruction)
+        res = call_ai(instruction, "evidence")
         if not isinstance(res, dict):
             return
         if res.get("_truncated") and len(group) > 1:
@@ -4834,6 +5184,366 @@ def collect_evidence(pdata: Dict[str, Any], call_ai: Any) -> Dict[str, Any]:
         else:
             _log_ok(msg)
     return pdata
+
+
+# ---------------------------------------------------------------------------
+# AI checks, run per article once its records and Evidence are in:
+# 1. Value rules (local, no request): numbers where numbers are expected, plausible ranges, Yes/No, DOI.
+# 2. Double extraction (optional, --second-model): a second model extracts the same records, by label,
+#    on its own quota; the two answers are compared value by value.
+# 3. AI review (--review, default on): when a check failed (value not found in the article, broken
+#    rule, the two models disagree), ONE more request per article asks the AI to re-read the article
+#    and decide every flagged value. Nothing is asked when no check failed.
+# Everything is listed in the AI_Checks sheet; open questions go to Review_Flags.
+# ---------------------------------------------------------------------------
+REVIEW_AFTER_EXTRACTION = True
+MAX_REVIEW_ISSUES = 30
+HEADERS_AI_CHECKS = ["Check_ID", "Article_ID", "Record_ID", "Column_Name", "Check", "Detail", "Value_Before",
+                     "Second_Model_Value", "AI_Decision", "Final_Value", "AI_Justification"]
+AI_CHECK_SKIP_KEYS = QUALITY_SKIP_COLUMNS | {"record_label", "extra_columns", "article_title", "authors",
+                                             "article_summary", "record_description", "title"}
+ISSUE_PRIORITY = {"DUAL_DISAGREEMENT": 0, "RULE_VIOLATION": 1, "NOT_VERIFIED": 2}
+CHANGE_WORDS = ("change", "increase", "decrease", "reduction", "difference", "growth", "delta", "gain", "loss",
+                "variation", "relative", "ratio", "log")
+NONNEG_WORDS = ("time", "duration", "concentration", "mass", "weight", "volume", "size", "diameter", "density",
+                "viscosity", "count", "dose", "dosage", "sample_size", "replicate", "yield", "age", "length",
+                "width", "thickness", "area", "number_of")
+INTEGER_WORDS = ("sample_size", "n_replicates", "replicates", "count", "number_of")
+YES_NO_VALUES = {"yes", "no", "y", "n", "true", "false", "sim", "nao", "não", "si"}
+
+
+def column_kind_of(col: str) -> str:
+    return COLUMN_KINDS.get(col) or COLUMN_KINDS.get(header_for(col)) or "text"
+
+
+def numbers_in(text: Any) -> List[float]:
+    out: List[float] = []
+    for m in _NUM_TOKEN_RE.finditer(str(text or "")):
+        out.extend(number_readings(m.group(0))[0][:1])
+    return out
+
+
+def _unit_of(col: str) -> str:
+    m = re.search(r"\(([^()]*)\)\s*$", col)
+    return m.group(1).strip().lower() if m else ""
+
+
+def check_value_rules(col: str, val: Any) -> Optional[str]:
+    """The local rule one value breaks, or None. Generic rules that hold for any protocol."""
+    if is_missing_val(val) or str(col).lower() in AI_CHECK_SKIP_KEYS:
+        return None
+    col = header_for(str(col))
+    sval = str(val).strip()
+    low = col.lower()
+    kind = column_kind_of(col)
+    if low == "doi":
+        return None if re.search(r"10\.\d{4,9}/\S+", sval) else f"'{sval[:60]}' does not look like a DOI (10.xxxx/...)"
+    if kind == "yesno":
+        return None if sval.lower() in YES_NO_VALUES else f"expected Yes or No, got '{sval[:60]}'"
+    if kind != "number":
+        return None
+    nums = numbers_in(sval)
+    if not nums:
+        return f"expected a number, got '{sval[:60]}'"
+    v = nums[0]
+    unit = _unit_of(col)
+    is_change = any(w in low for w in CHANGE_WORDS)
+    if low in ("year", "publication_year") or low.endswith("_year"):
+        this_year = datetime.date.today().year
+        if not (1800 <= v <= this_year + 1) or v != int(v):
+            return f"year {sval} is not plausible (1800-{this_year + 1})"
+        return None
+    if re.search(r"(^|[^a-z])ph([^a-z]|$)", low) and not is_change and not (0 <= v <= 14):
+        return f"pH {sval} is outside 0-14"
+    if "%" in unit and not is_change and not (0 <= v <= 100):
+        return f"{sval}% is outside 0-100"
+    if unit == "k" and v <= 0:
+        return f"{sval} K is not a valid absolute temperature"
+    if not is_change and any(w in low for w in NONNEG_WORDS) and v < 0:
+        return f"negative value {sval} for a quantity that cannot be negative"
+    if any(w in low for w in INTEGER_WORDS) and v != int(v):
+        return f"{sval} should be a whole number"
+    return None
+
+
+def _norm_words(text: Any) -> List[str]:
+    return re.findall(r"[a-z0-9]+", normalize_text_for_matching(str(text or "")))
+
+
+def values_agree(col: str, a: Any, b: Any) -> bool:
+    ma, mb = is_missing_val(a), is_missing_val(b)
+    if ma or mb:
+        return ma and mb
+    if column_kind_of(col) == "number":
+        na, nb = numbers_in(a), numbers_in(b)
+        if na and nb:
+            return len(na) == len(nb) and all(abs(x - y) <= max(1e-9, 1e-3 * max(abs(x), abs(y))) for x, y in zip(na, nb))
+    wa, wb = set(_norm_words(a)), set(_norm_words(b))
+    if wa == wb:
+        return True
+    return bool(wa | wb) and len(wa & wb) / float(len(wa | wb)) >= 0.6
+
+
+def _comparable(col: str, a: Any, b: Any) -> bool:
+    if str(col).lower() in AI_CHECK_SKIP_KEYS or str(col).lower() in ARTICLE_LEVEL_COLUMN_KEYS or str(col).startswith("_"):
+        return False
+    if column_kind_of(col) == "text" and max(len(str(a or "")), len(str(b or ""))) > 80:
+        return False  # long free text: two models word it differently without either being wrong
+    return True
+
+
+def second_model_records(db: List[Dict[str, Any]], call_second: Any) -> Dict[str, Dict[str, Any]]:
+    """The second model's version of the records, asked by label, RECORDS_PER_CONTINUATION per request."""
+    labels = [_record_label(r) for r in db if _record_label(r)]
+    got: Dict[str, Dict[str, Any]] = {}
+    calls = 0
+    for start in range(0, len(labels), RECORDS_PER_CONTINUATION):
+        if _stop_new_work():
+            break
+        group = labels[start:start + RECORDS_PER_CONTINUATION]
+        instruction = (
+            "\n\n================================================================================\n"
+            "INDEPENDENT EXTRACTION OF THESE RECORDS (a check of another extraction; Screening is already done):\n"
+            "Extract these records yourself from the files, following the protocol:\n"
+            + "\n".join(f"- {lb}" for lb in group)
+            + "\nAnswer ONLY with a JSON object {\"Database\": [...], \"Evidence\": []}: one record per label, with the label "
+            "verbatim as its \"Record_Label\". Apply the OUTPUT SIZE RULES (omit NaN columns). No Evidence, no Screening.\n"
+        )
+        calls += 1
+        _log_step("Double extraction", f"records {start + 1}-{start + len(group)} of {len(labels)} · request {calls}")
+        res = call_second(instruction, "records")
+        if not isinstance(res, dict):
+            break
+        for rec in _as_dict_list(res.get("Database")):
+            lb = _record_label(rec)
+            if lb in group and lb not in got:
+                got[lb] = rec
+    return got
+
+
+def new_issue(kind: str, rec: Dict[str, Any], col: str, value: Any, detail: str, value_b: Any = "NaN") -> Dict[str, Any]:
+    return {"type": kind, "rec": rec, "col": col, "value": value, "value_b": value_b, "detail": detail,
+            "decision": "NOT_REVIEWED", "final": value, "why": ""}
+
+
+def merge_issues(issues: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """One issue per value: the most important check, with the details of the others."""
+    merged: Dict[Tuple[int, str], Dict[str, Any]] = {}
+    for iss in sorted(issues, key=lambda i: ISSUE_PRIORITY.get(i["type"], 9)):
+        key = (id(iss["rec"]), iss["col"])
+        if key in merged:
+            if iss["detail"] not in merged[key]["detail"]:
+                merged[key]["detail"] += f"; {iss['detail']}"
+            if iss["type"] == "DUAL_DISAGREEMENT":
+                merged[key]["value_b"] = iss["value_b"]
+        else:
+            merged[key] = iss
+    return list(merged.values())
+
+
+def build_review_instruction(issues: List[Dict[str, Any]]) -> str:
+    lines = []
+    for iss in issues:
+        rec = iss["rec"]
+        second = f" · second model's value: {iss['value_b']}" if iss["type"] == "DUAL_DISAGREEMENT" else ""
+        lines.append(f"[{iss['id']}] Record_ID \"{rec.get('Record_ID')}\" (\"{_record_label(rec)}\") · key \"{iss['col']}\" · "
+                     f"current value: {iss['value']}{second} · problem: {iss['detail'][:300]}")
+    rules = ""
+    if CUSTOM_VALIDATION_RULES:
+        rules = "\nProtocol rules the values must follow:\n" + "\n".join(f"- {r}" for r in CUSTOM_VALIDATION_RULES) + "\n"
+    return (
+        "\n\n================================================================================\n"
+        "REVIEW REQUEST FOR THIS ARTICLE (records, Evidence and Screening are already done):\n"
+        "Automatic checks raised the issues below about values extracted from the attached file(s). For EACH issue, "
+        "re-read the relevant part of the files and decide:\n"
+        "- CONFIRMED: the current value is right (Final_Value = the current value).\n"
+        "- CORRECTED: the right value is different (Final_Value = the right value, in the column's unit and format).\n"
+        "- SET_NAN: the files do not report this value for this record (Final_Value = \"NaN\").\n"
+        "For every decision give Filename, PDF_Page (page counted in the PDF file) and a Short_Excerpt copied WORD FOR WORD "
+        "from the file that supports Final_Value, and a one-sentence Justification. Decide only the listed issues.\n"
+        + rules
+        + "\nISSUES:\n" + "\n".join(lines)
+        + "\n\nAnswer ONLY with a JSON object {\"Decisions\": [{\"Issue_ID\": \"I-01\", \"Action\": \"CONFIRMED | CORRECTED | SET_NAN\", "
+        "\"Final_Value\": \"...\", \"Justification\": \"...\", \"Filename\": \"...\", \"PDF_Page\": \"...\", \"Short_Excerpt\": \"...\"}]} "
+        "with one decision per issue: no Screening, no Database, no Evidence.\n"
+    )
+
+
+def _typed_value(col: str, val: Any) -> Any:
+    sval = str(val if val is not None else "").strip()
+    if is_missing_val(sval):
+        return "NaN"
+    if column_kind_of(col) == "number" and re.fullmatch(r"-?\d+(?:\.\d+)?", sval):
+        return float(sval) if "." in sval else int(sval)
+    return sval
+
+
+def _same_cell(ev: Dict[str, Any], rid: str, col: str) -> bool:
+    return str(ev.get("Record_ID", "")).strip() == rid and header_for(str(ev.get("Column_Name", "")).strip()) == header_for(col)
+
+
+def apply_review(pdata: Dict[str, Any], issues: List[Dict[str, Any]], result: Any, texts: Optional["ArticleTexts"]) -> None:
+    decisions = {str(d.get("Issue_ID") or "").strip(): d for d in _as_dict_list((result or {}).get("Decisions"))}
+    evidence = pdata["Evidence"]
+    for iss in issues:
+        dec = decisions.get(iss["id"])
+        action = str((dec or {}).get("Action") or "").strip().upper()
+        if action not in ("CONFIRMED", "CORRECTED", "SET_NAN"):
+            continue
+        rec, col = iss["rec"], iss["col"]
+        rid = str(rec.get("Record_ID", "")).strip()
+        final = "NaN" if action == "SET_NAN" else _typed_value(col, dec.get("Final_Value"))
+        if action == "CORRECTED" and values_agree(col, final, rec.get(col)):
+            action = "CONFIRMED"
+        if action == "CONFIRMED":
+            final = rec.get(col, "NaN")
+        iss["decision"], iss["final"] = action, final
+        iss["why"] = str(dec.get("Justification") or "").strip()[:500]
+        new_ev = normalize_evidence_entry({
+            "Record_ID": rid, "Column_Name": col, "Original_Value": str(final), "Recorded_Value": str(final),
+            "Value_Source": "TEXT", "Filename": dec.get("Filename") or "NaN", "PDF_Page": dec.get("PDF_Page") or "NaN",
+            "Short_Excerpt": dec.get("Short_Excerpt") or "NaN",
+            "Conversion_Operation": f"Set by the AI review ({action}): {iss['why']}"[:300] if action != "CONFIRMED" else "NaN",
+        })
+        verified = False
+        if texts is not None and not is_missing_val(new_ev.get("Short_Excerpt")):
+            try:
+                verified = texts.check(new_ev, final)[0] in VERIFIED_CHECKS
+            except Exception:
+                verified = False
+        if action == "SET_NAN":
+            rec[col] = "NaN"
+            new_ev["Missing_Reason"] = "NOT_VERIFIABLE"
+        else:
+            rec[col] = final
+        if action != "CONFIRMED" or verified:
+            # The review's own excerpt replaces the old Evidence of this value (a confirmed value only
+            # when its excerpt is found in the file, so a still-unverified value stays flagged).
+            evidence[:] = [e for e in evidence if not _same_cell(e, rid, col)]
+            evidence.append(new_ev)
+        if action == "CORRECTED" and texts is not None and not verified:
+            iss["why"] += " [the review's excerpt was not found in the file]"
+
+
+def run_ai_checks(pdata: Dict[str, Any], main_path: Path, supps: List[Path], call_ai: Any,
+                  call_second: Any = None, second_label: str = "") -> Dict[str, Any]:
+    """Value rules, optional double extraction and at most one review request for one article."""
+    db = _as_dict_list(pdata.get("Database"))
+    scr = _main_screening_entry(pdata, main_path)
+    if not db or str(scr.get("Screening_Category") or "Included").strip().lower() in ("out of scope", "review", "duplicate"):
+        return pdata
+    pdata["Database"] = db
+    pdata["Evidence"] = [normalize_evidence_entry(e) for e in _as_dict_list(pdata.get("Evidence"))]
+    for i, rec in enumerate(db, 1):
+        if is_missing_val(rec.get("Record_ID")):
+            rec["Record_ID"] = f"R{i:03d}"
+    issues: List[Dict[str, Any]] = []
+    stats: Dict[str, Any] = {"second_model": second_label, "compared": 0, "agreed": 0, "second_records": 0}
+
+    if call_second is not None and not _stop_new_work():
+        saved_model = _TS.last_used_model
+        try:
+            second = second_model_records(db, call_second)
+        finally:
+            _TS.last_used_model = saved_model
+        stats["second_records"] = len(second)
+        for rec in db:
+            rb = second.get(_record_label(rec))
+            if rb is None:
+                continue
+            rb = apply_schema_keys(rb) if SCHEMA_MODE else rb
+            ra_keys = {header_for(k): k for k in rec}
+            for col_h in dict.fromkeys(list(ra_keys) + [header_for(k) for k in rb]):
+                key = ra_keys.get(col_h, col_h)
+                a = rec.get(key, "NaN")
+                b = rb.get(col_h, rb.get(key, "NaN"))
+                if not _comparable(key, a, b) or (is_missing_val(a) and is_missing_val(b)):
+                    continue
+                stats["compared"] += 1
+                if values_agree(key, a, b):
+                    stats["agreed"] += 1
+                else:
+                    issues.append(new_issue("DUAL_DISAGREEMENT", rec, key, a, f"{second_label or 'the second model'} extracted a different value", value_b=b))
+        if stats["compared"]:
+            _log_ok(f"Double extraction: {stats['agreed']}/{stats['compared']} values agree "
+                    f"({100.0 * stats['agreed'] / stats['compared']:.1f}%) · {len(second)}/{len(db)} record(s) compared")
+
+    texts: Optional[ArticleTexts] = None
+    try:
+        texts = ArticleTexts(main_path, supps)
+    except Exception:
+        texts = None
+    by_id = {str(r.get("Record_ID")).strip(): r for r in db}
+    if texts is not None:
+        for ev in pdata["Evidence"]:
+            rec = by_id.get(str(ev.get("Record_ID", "")).strip())
+            col = str(ev.get("Column_Name") or "").strip()
+            if rec is None or not col:
+                continue
+            key = col if col in rec else next((k for k in rec if header_for(k) == header_for(col)), col)
+            val = rec.get(key)
+            if is_missing_val(val) or str(key).lower() in AI_CHECK_SKIP_KEYS:
+                continue
+            try:
+                chk, detail = texts.check(ev, val)
+            except Exception:
+                continue
+            if chk in UNVERIFIED_CHECKS:
+                issues.append(new_issue("NOT_VERIFIED", rec, key, val, f"{chk}: {detail}"))
+    for rec in db:
+        for key, val in list(rec.items()):
+            msg = check_value_rules(key, val)
+            if msg:
+                issues.append(new_issue("RULE_VIOLATION", rec, key, val, msg))
+
+    issues = merge_issues(issues)
+    issues.sort(key=lambda i: ISSUE_PRIORITY.get(i["type"], 9))
+    for n, iss in enumerate(issues, 1):
+        iss["id"] = f"I-{n:02d}"
+    to_review = issues[:MAX_REVIEW_ISSUES]
+    for iss in issues[MAX_REVIEW_ISSUES:]:
+        iss["decision"] = "NOT_REVIEWED (limit)"
+    if to_review and REVIEW_AFTER_EXTRACTION and not _stop_new_work():
+        _log_step("AI review", f"{len(to_review)} flagged value(s) · one request")
+        res = call_ai(build_review_instruction(to_review), "review")
+        if isinstance(res, dict):
+            apply_review(pdata, to_review, res, texts)
+            counts: Dict[str, int] = {}
+            for iss in to_review:
+                counts[iss["decision"]] = counts.get(iss["decision"], 0) + 1
+            _log_ok("AI review: " + ", ".join(f"{v} {k.lower().replace('_', ' ')}" for k, v in counts.items()))
+        else:
+            _log_warn("AI review did not answer", "The flagged values stay in Review_Flags for a person to check.")
+    elif to_review:
+        _log_ok(f"AI checks: {len(to_review)} value(s) flagged for review (AI review is off)")
+
+    pdata["_ai_checks"] = [{
+        "Record_ID": str(i["rec"].get("Record_ID", "")), "Column_Name": header_for(i["col"]), "Check": i["type"],
+        "Detail": i["detail"][:500], "Value_Before": i["value"], "Second_Model_Value": i["value_b"],
+        "AI_Decision": i["decision"], "Final_Value": i["final"], "AI_Justification": i["why"] or "NaN",
+    } for i in issues]
+    stats["issues"] = len(issues)
+    stats["changed"] = sum(1 for i in issues if i["decision"] in ("CORRECTED", "SET_NAN"))
+    stats["reviewed"] = sum(1 for i in issues if i["decision"] in ("CORRECTED", "SET_NAN", "CONFIRMED"))
+    pdata["_ai_check_stats"] = stats
+    return pdata
+
+
+def write_ai_checks(wb: openpyxl.Workbook, article_id: str, rows: Any, id_map: Dict[str, str]) -> None:
+    if not isinstance(rows, list) or not rows:
+        return
+    if "AI_Checks" not in wb.sheetnames:
+        wb.create_sheet("AI_Checks").append(HEADERS_AI_CHECKS)
+    ws = wb["AI_Checks"]
+    n = ws.max_row
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        row = dict(row, Article_ID=article_id, Check_ID=f"CHK-{n:04d}")
+        rid = str(row.get("Record_ID", "")).strip()
+        row["Record_ID"] = id_map.get(rid, rid)
+        n += 1
+        ws.append([sanitize_spreadsheet_cell(row.get(h)) if not is_missing_val(row.get(h)) else "NaN" for h in HEADERS_AI_CHECKS])
 
 
 def main():
@@ -4883,9 +5593,21 @@ def main():
                         help="When the daily quota runs out, wait for the reset and go on with the same model")
     parser.add_argument("--redo-weak", action="store_true",
                         help="Extract again only the articles the Quality_Report marks as incomplete or poorly verified")
+    parser.add_argument("--review", dest="review", action="store_true", default=True,
+                        help="One extra request per article, only when a check failed: the AI re-reads and decides the flagged values")
+    parser.add_argument("--no-review", dest="review", action="store_false")
+    parser.add_argument("--second-model", type=str, default="",
+                        help="Double extraction: a second model extracts the same records on its own quota and the answers are compared")
+    parser.add_argument("--second-rpm", type=int, default=0)
+    parser.add_argument("--second-daily-limit", type=int, default=0)
+    parser.add_argument("--no-structured-output", dest="structured_output", action="store_false", default=True,
+                        help="Do not send the response JSON Schema to the provider (plain JSON mode)")
     args = parser.parse_args()
 
     global TRIM_PDF_REFERENCES, USE_ARTICLE_CACHE, ON_DUPLICATE, WAIT_FOR_QUOTA, RUN_STOP_AT
+    global REVIEW_AFTER_EXTRACTION, STRUCTURED_OUTPUT
+    REVIEW_AFTER_EXTRACTION = bool(args.review)
+    STRUCTURED_OUTPUT = bool(args.structured_output)
     ON_DUPLICATE = "replace" if args.redo_weak else args.on_duplicate
     WAIT_FOR_QUOTA = bool(args.wait_for_quota)
     TRIM_PDF_REFERENCES = bool(args.trim_references)
@@ -4960,6 +5682,15 @@ def main():
                                    state_file=str(Path(args.state_file).with_suffix("")) + ".plan_model.json")
     else:
         plan_model = ""
+    second_model = (args.second_model or "").strip()
+    second_limiter: Optional[RateLimiter] = None
+    if second_model and second_model != args.model:
+        # Its own daily counters: the double extraction never uses the main model's quota.
+        second_limiter = RateLimiter(rpm=args.second_rpm or args.rpm, tpm=args.tpm,
+                                     daily_limit=args.second_daily_limit or args.daily_limit,
+                                     state_file=str(Path(args.state_file).with_suffix("")) + ".second_model.json")
+    else:
+        second_model = ""
 
     input_dir = Path(args.input_dir)
     if not args.single_file:
@@ -5051,6 +5782,10 @@ def main():
     print(f"    {_dim('AI Engine   ')} {_bold(args.provider.upper())} {_dim('→')} {_brand(args.model)}   {_dim('(Fallback: ' + (', '.join(fallback_list) if fallback_list else 'Disabled') + ')')}")
     if plan_model:
         print(f"    {_dim('Record list ')} {_brand(plan_model)}  {_dim('(record list and completeness check; ' + args.model + ' fills the values and Evidence)')}")
+    if second_model:
+        print(f"    {_dim('Double check')} {_brand(second_model)}  {_dim('(extracts the same records; differences go to the AI review)')}")
+    print(f"    {_dim('AI checks   ')} {_bold('value rules' + (' + AI review of flagged values' if REVIEW_AFTER_EXTRACTION else ''))}"
+          f"  {_dim('· structured output ' + ('on' if STRUCTURED_OUTPUT else 'off'))}")
     if WAIT_FOR_QUOTA:
         print(f"    {_dim('Quota       ')} {_bold('waits for the daily reset and continues')}  {_dim('(same model, no backup model)')}")
     print(f"    {_dim('Queue       ')} {_ok(f'{already_done} done')}  {_dim('·')}  {_bold(f'{len(pending_papers)} queued')}  {_dim(f'({len(batches)} batch(es))')}"
@@ -5099,9 +5834,9 @@ def main():
         return f"{bar}  {_dim(f'· Batches {done_batches}/{total_batches} ·')}  {eta_label}"
 
     def _ai_for(main_path: Path, supps: List[Path]) -> Any:
-        return lambda extra: process_batch(
+        return lambda extra, schema="plan": process_batch(
             args.provider, api_key, gemini_client, args.model, [(main_path, supps)], system_prompt, rate_limiter,
-            args.base_url, args.timeout_sec, fallback_list, extra_instruction=extra)
+            args.base_url, args.timeout_sec, fallback_list, extra_instruction=extra, schema_key=schema)
 
     def _plan_ai_for(main_path: Path, supps: List[Path]) -> Any:
         """Record list and completeness check: the --plan-model when set, else the extraction model.
@@ -5110,18 +5845,39 @@ def main():
         if not plan_model or plan_limiter is None:
             return main_ai
 
-        def _call(extra: str) -> Any:
+        def _call(extra: str, schema: str = "plan") -> Any:
             if not _stop_new_work() and (plan_limiter.can_make_request() or WAIT_FOR_QUOTA):
                 res = process_batch(args.provider, api_key, gemini_client, plan_model, [(main_path, supps)], system_prompt,
-                                    plan_limiter, args.base_url, args.timeout_sec, [], extra_instruction=extra)
+                                    plan_limiter, args.base_url, args.timeout_sec, [], extra_instruction=extra, schema_key=schema)
                 if res is not None:
                     _TS.plan_model_used = plan_model
                     return res
                 if _stop_new_work():
                     return None
                 _log_warn(f"Record-list model '{plan_model}' did not answer", f"Using {args.model} for this step.")
-            return main_ai(extra)
+            return main_ai(extra, schema)
         return _call
+
+    def _second_ai_for(main_path: Path, supps: List[Path]) -> Any:
+        """The --second-model, on its own quota; None when there is none. When its quota is used up, the
+        double extraction is skipped (it never stops or delays the run)."""
+        if not second_model or second_limiter is None:
+            return None
+
+        def _call(extra: str, schema: str = "records") -> Any:
+            if _stop_new_work() or not second_limiter.can_make_request():
+                return None
+            return process_batch(args.provider, api_key, gemini_client, second_model, [(main_path, supps)], system_prompt,
+                                 second_limiter, args.base_url, args.timeout_sec, [], extra_instruction=extra,
+                                 schema_key=schema, stop_run_when_exhausted=False)
+        return _call
+
+    def _checked(pdata: Dict[str, Any], main_path: Path, supps: List[Path]) -> Dict[str, Any]:
+        try:
+            return run_ai_checks(pdata, main_path, supps, _ai_for(main_path, supps), _second_ai_for(main_path, supps), second_model)
+        except Exception as chk_err:  # the checks help a review: never lose an article over them
+            _log_warn("AI checks skipped for this article", str(chk_err)[:160])
+            return pdata
 
     def _model_label() -> str:
         used = _TS.last_used_model or f"{args.provider} / {args.model}"
@@ -5153,6 +5909,7 @@ def main():
                     papers.append((main_path, supps, None))  # retried on its own later
                     continue
                 done_pdata = complete_missing_records(pdata, main_path, _ai_for(main_path, supps), _plan_ai_for(main_path, supps))
+                done_pdata = _checked(done_pdata, main_path, supps)
                 done_pdata["_cost"] = {"requests": _TS.req_count, "tokens": _TS.tok_count}
                 papers.append((main_path, supps, done_pdata))
             return papers, "", _model_label()
@@ -5266,6 +6023,7 @@ def main():
                 single_ext = _plan_ai_for(main_path, supps)(PLAN_INSTRUCTION if ENUMERATE_FIRST else "")
                 if single_ext:
                     single_ext = complete_missing_records(single_ext, main_path, _ai_for(main_path, supps), _plan_ai_for(main_path, supps))
+                    single_ext = _checked(single_ext, main_path, supps)
                     single_ext["_cost"] = {"requests": _TS.req_count, "tokens": _TS.tok_count}
             finally:
                 _TS.finishing = False
@@ -5465,6 +6223,8 @@ def render_extractor_script(
         "__SCHEMA_ALLOWED_REPR__": repr(meta.get("col_allowed", {})),
         "__RECORD_ID_STYLE_REPR__": repr(meta.get("record_id_style", "prefix")),
         "__SCHEMA_REQUIRED_IF_REPR__": repr(meta.get("col_required_if", {})),
+        "__RESPONSE_SCHEMAS_REPR__": repr(build_response_schemas(meta)),
+        "__COLUMN_KINDS_REPR__": repr(build_column_kinds(meta)),
     }.items():
         code = code.replace(placeholder, val)
     return code

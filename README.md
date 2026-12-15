@@ -13,6 +13,14 @@
 
 ---
 
+## Unreleased
+
+- **AI review of flagged values** — after each article ALDET checks the values itself (is the value in the cited excerpt and page, is it a number where one is expected, is it plausible: pH 0-14, % 0-100, no negative sizes, year, DOI format). When a check fails, **one** more request asks the AI to re-read the article and confirm, correct or clear each flagged value; articles with nothing flagged cost nothing extra. A correction comes with its own excerpt, which is checked in the file too. On by default (*AI review of flagged values* on the Run Extraction page, `--no-review` to turn it off).
+- **Double extraction (optional)** — choose a second model in *Before Starting: Model and Cost*: it extracts the same records again (by label, 8 per request) from its **own** daily quota, and the two answers are compared value by value. Disagreements go to the AI review. When its quota runs out, the check is skipped; the run never stops for it.
+- **AI_Checks sheet** — every flagged value with the check that failed, the value before, the second model's value, the AI's decision, the final value and its justification. **Review_Flags** gains `RULE_VIOLATION`, `AI_CORRECTED` (a value the AI changed: confirm it) and `DUAL_DISAGREEMENT` (models disagree, not decided). **Quality_Report** gains `Second_Model_Agreement` and `AI_Review`.
+- **Structured output** — every request sends the provider a JSON Schema of the answer it expects (Gemini `response_json_schema`, Claude `output_config`, OpenAI-compatible `json_schema`), with the right keys, types and allowed values, so fewer answers are lost to broken JSON or misnamed fields. A model that refuses the schema falls back to plain JSON mode by itself (`--no-structured-output` turns it off).
+- **Claude fixed** — requests no longer send `temperature` (current Claude models reject it), stream the answer (no HTTP timeout on long answers), use the full output budget (falling back when a model allows less), keep the article in the prompt cache for the follow-up requests and report a refusal clearly.
+
 ## What's New in v2.6.2 (Beta)
 
 - **Real request count for the day** — when the provider answers that the daily quota is used up, ALDET stops as before but no longer marks the day's count as full (it showed e.g. 450/450 after a single request). Starting a new spreadsheet keeps the requests already sent today in the count, instead of starting again from zero.
@@ -169,7 +177,8 @@ Work happens on `develop`; `main` only receives merges from `develop`.
 | **`Screening`** | Inventory of all input files, supplements, inclusion/exclusion decisions, and duplicate detection |
 | **`Evidence`** | Exact provenance (`PDF_Page`, `Section`, `Table_Figure`, verbatim `Short_Excerpt`) for extracted values |
 | **`Quality_Report`** | One row per article: completeness (records identified vs extracted, missing labels), filled cells, Evidence coverage and how much of it was confirmed in the article text, review flags, AI requests and tokens |
-| **`Review_Flags`** | Values a person should check (no Evidence, possible unit error, removed by the schema, not found in the text, read from a figure), with a `Reviewer_Decision` column |
+| **`Review_Flags`** | Values a person should check (no Evidence, possible unit error, removed by the schema, not found in the text, read from a figure, breaking a value rule, changed by the AI review, models disagreeing), with a `Reviewer_Decision` column |
+| **`AI_Checks`** | Values flagged by the automatic checks (value rules, source check, double extraction) and what the AI review decided for each |
 | **`Audit`** | Random sample of full Database rows (every column), in random order, plus `Audit_ID`, `Database_Row`, `Audit_Status` (PENDING / VERIFIED / DIVERGENT), `Audit_Date` and `Observations` |
 
 Sheets open without frozen rows or columns, so you can scroll, sort and filter freely.
