@@ -1869,9 +1869,9 @@ def _article_cache_key(main_path: Path, supps: List[Path], system_prompt: str) -
     try:
         h = hashlib.sha256(ARTICLE_CACHE_VERSION.encode())
         h.update(hashlib.sha256(system_prompt.encode("utf-8", errors="ignore")).digest())
-        h.update(_compute_file_sha256(main_path).encode())
+        h.update(_file_hash(main_path).encode())
         for s in sorted(supps, key=lambda p: p.name):
-            h.update(b"|" + _compute_file_sha256(s).encode())
+            h.update(b"|" + _file_hash(s).encode())
         return h.hexdigest()
     except OSError:
         return None
@@ -1924,7 +1924,7 @@ def extract_text_from_pdf(file_path: Path, max_chars: int = 160000, trim_referen
     do_trim = TRIM_PDF_REFERENCES if trim_references is None else bool(trim_references)
     cache_file: Optional[Path] = None
     try:
-        file_hash = _compute_file_sha256(file_path)
+        file_hash = _file_hash(file_path)
         cache_file = PDF_CACHE_DIR / f"{file_hash}_trim{1 if do_trim else 0}.txt"
         if cache_file.exists() and cache_file.stat().st_size > 0:
             return cache_file.read_text(encoding="utf-8", errors="replace")[:max_chars]
@@ -2170,6 +2170,38 @@ def _convert_with_libreoffice(file_path: Path, target_ext: str, workdir: Path) -
     return out if out.exists() and out.stat().st_size > 0 else None
 
 
+def _converted_copy(file_path: Path, target_ext: str) -> Optional[Path]:
+    """.doc -> .docx / .xls -> .xlsx, converted once and kept in the project's read cache, so the
+    text, the figures and every later run use the same copy instead of starting LibreOffice again."""
+    try:
+        out_dir = PDF_CACHE_DIR / "converted" / _file_hash(file_path)[:20]
+    except OSError:
+        out_dir = None
+    if out_dir is not None:
+        out = out_dir / ("converted" + target_ext)
+        if out.is_file() and out.stat().st_size > 0:
+            return out
+        if (out_dir / ".failed").exists():
+            return None  # LibreOffice already tried and could not convert this exact file
+    if not _find_libreoffice():
+        return None
+    with tempfile.TemporaryDirectory() as tmp:
+        converted = _convert_with_libreoffice(file_path, target_ext, Path(tmp))
+        if out_dir is None:
+            return None
+        try:
+            out_dir.mkdir(parents=True, exist_ok=True)
+            if not converted:
+                (out_dir / ".failed").write_text("", encoding="utf-8")
+                return None
+            tmp_out = out_dir / ("converted" + target_ext + ".tmp")
+            shutil.copy2(converted, tmp_out)
+            os.replace(tmp_out, out)
+            return out
+        except OSError:
+            return None
+
+
 def _xlsx_to_text(file_path: Path) -> str:
     wb = openpyxl.load_workbook(file_path, data_only=True, read_only=True)
     try:
@@ -2202,10 +2234,9 @@ def _document_to_text_uncached(file_path: Path) -> str:
             problems.append("built-in reader found no text")
         except Exception as e:
             problems.append(f"built-in reader: {e}")
-        with tempfile.TemporaryDirectory() as tmp:
-            converted = _convert_with_libreoffice(file_path, ".docx", Path(tmp))
-            if converted:
-                return _docx_to_text_and_images(converted)[0]
+        converted = _converted_copy(file_path, ".docx")
+        if converted:
+            return _docx_to_text_and_images(converted)[0]
         for tool in ("antiword", "catdoc"):
             exe = shutil.which(tool)
             if exe:
@@ -2219,10 +2250,9 @@ def _document_to_text_uncached(file_path: Path) -> str:
                     return res.stdout.decode("utf-8", errors="replace")
         raise ValueError("; ".join(problems) + ". Open it in Word/LibreOffice and save it as .docx")
     if ext == ".xls":
-        with tempfile.TemporaryDirectory() as tmp:
-            converted = _convert_with_libreoffice(file_path, ".xlsx", Path(tmp))
-            if converted:
-                return _xlsx_to_text(converted)
+        converted = _converted_copy(file_path, ".xlsx")
+        if converted:
+            return _xlsx_to_text(converted)
         raise ValueError("legacy .xls needs LibreOffice installed, or save it as .xlsx")
     raise ValueError("no text reader for this file type")
 
@@ -2236,7 +2266,7 @@ def extract_text_from_non_pdf(file_path: Path, max_chars: int = 120000) -> str:
         return f"[Image file '{file_path.name}' cannot be sent as text]"
     cache_file: Optional[Path] = None
     try:
-        cache_file = PDF_CACHE_DIR / f"{_compute_file_sha256(file_path)}_{ext.lstrip('.')}_{DOC_TEXT_CACHE_VERSION}.txt"
+        cache_file = PDF_CACHE_DIR / f"{_file_hash(file_path)}_{ext.lstrip('.')}_{DOC_TEXT_CACHE_VERSION}.txt"
         if cache_file.exists() and cache_file.stat().st_size > 0:
             return cache_file.read_text(encoding="utf-8", errors="replace")[:max_chars]
     except Exception:
@@ -2513,7 +2543,7 @@ def extract_document_images(file_path: Path) -> Tuple[List[Dict[str, Any]], List
         return [], []
     cache_dir: Optional[Path] = None
     try:
-        cache_dir = PDF_CACHE_DIR / f"{_compute_file_sha256(file_path)}_figures_{DOC_IMAGE_CACHE_VERSION}"
+        cache_dir = PDF_CACHE_DIR / f"{_file_hash(file_path)}_figures_{DOC_IMAGE_CACHE_VERSION}"
         manifest = cache_dir / "manifest.json"
         if manifest.exists():
             meta = json.loads(manifest.read_text(encoding="utf-8"))
@@ -2525,12 +2555,11 @@ def extract_document_images(file_path: Path) -> Tuple[List[Dict[str, Any]], List
     if ext == ".docx":
         images, notes = _collect_docx_images(file_path)
     else:
-        with tempfile.TemporaryDirectory() as tmp:
-            converted = _convert_with_libreoffice(file_path, ".docx", Path(tmp))
-            if converted:
-                images, notes = _collect_docx_images(converted)
-            else:
-                images, notes = [], ["figures inside .doc files need LibreOffice (or save the file as .docx)"]
+        converted = _converted_copy(file_path, ".docx")
+        if converted:
+            images, notes = _collect_docx_images(converted)
+        else:
+            images, notes = [], ["figures inside .doc files need LibreOffice (or save the file as .docx)"]
 
     if cache_dir is not None:
         try:
