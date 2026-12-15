@@ -2458,6 +2458,13 @@ class MainWindow(QMainWindow):
                 "tpm": self.spn_tpm.value(),
                 "rpd": self.spn_rpd.value(),
             }
+            # Keep the quality-check choices made in Run Extraction (a second model of another provider is dropped).
+            previous = launcher.load_settings()
+            for key in ("quality_review", "quality_audit_lessons"):
+                if key in previous:
+                    settings[key] = previous[key]
+            if previous.get("provider") == pkey and previous.get("quality_second_model") not in (None, mid):
+                settings["quality_second_model"] = previous["quality_second_model"]
             launcher.save_settings(settings)
             entered_k = self.inp_apikey.text().strip()
             if entered_k:
@@ -3791,6 +3798,37 @@ class MainWindow(QMainWindow):
         self.chk_trim_refs.setChecked(True)
         grid.addWidget(self.chk_trim_refs, 4, 0, 1, 4)
 
+        lbl_quality = QLabel("<b>Check the AI's work</b> <span style='color:#94A3B8;'>— every excerpt and value is looked up "
+                             "in the cited page and checked against basic rules, for free (no AI request)</span>")
+        lbl_quality.setTextFormat(Qt.RichText)
+        lbl_quality.setWordWrap(True)
+        grid.addWidget(lbl_quality, 5, 0, 1, 4)
+        self.chk_ext_review = QCheckBox("Send values that fail a check back to the AI for a decision "
+                                        "(at most 1 extra request per article, only when needed)")
+        self.chk_ext_review.setToolTip("The AI re-reads the article and confirms, corrects or clears each flagged value. "
+                                       "Every decision is listed in the Quality_Checks sheet; values still unresolved are "
+                                       "marked FLAGGED and added to the Audit sheet for a human check.")
+        self.chk_ext_review.setChecked(True)
+        grid.addWidget(self.chk_ext_review, 6, 0, 1, 4)
+        self.chk_ext_dual = QCheckBox("Double extraction with a second model:")
+        self.chk_ext_dual.setToolTip("A second model extracts each article independently and every value is compared, "
+                                     "like two human extractors; disagreements go to the review above.\n"
+                                     "Uses about twice as many requests. On the free Gemini tier each model has its own "
+                                     "daily quota, so the second model does not use up the main model's quota.")
+        self.cmb_ext_second = FitComboBox()
+        self.cmb_ext_second.setEnabled(False)
+        self.chk_ext_dual.toggled.connect(self.cmb_ext_second.setEnabled)
+        dual_h = QHBoxLayout()
+        dual_h.addWidget(self.chk_ext_dual)
+        dual_h.addWidget(self.cmb_ext_second, 1)
+        grid.addLayout(dual_h, 7, 0, 1, 4)
+        self.chk_ext_lessons = QCheckBox("Learn from my audit: add the corrections made in the Audit sheet to the prompt")
+        self.chk_ext_lessons.setToolTip("In step 08, mark audited rows VERIFIED or DIVERGENT and type the correct value "
+                                        "directly in the row. ALDET turns those corrections into instructions for the next "
+                                        "extractions and reports the accuracy per column and per model in the Summary sheet.")
+        self.chk_ext_lessons.setChecked(True)
+        grid.addWidget(self.chk_ext_lessons, 8, 0, 1, 4)
+
         grid.setColumnStretch(1, 1)
         grid.setColumnStretch(3, 1)
         lay.addWidget(cfg_card)
@@ -3886,7 +3924,49 @@ class MainWindow(QMainWindow):
             f"{html_escape(Path(csv_n).suffix)}</span>"
         )
 
+    def _refresh_quality_options(self) -> None:
+        """Second-model choices for the current provider (never the main model) and the saved choices."""
+        settings = launcher.load_settings()
+        prov = launcher.PROVIDERS.get(settings["provider"], {})
+        main_model = settings.get("model", "")
+        chain = list(prov.get("free_fallback_chain") or [])
+        ordered = chain + [m for m, _d in prov.get("models", []) if m not in chain]
+        descriptions = dict(prov.get("models", []))
+        saved_second = settings.get("quality_second_model", "")
+        self.cmb_ext_second.blockSignals(True)
+        self.cmb_ext_second.clear()
+        for m in ordered:
+            if m != main_model:
+                self.cmb_ext_second.addItem(descriptions.get(m, m), m)
+        if saved_second and self.cmb_ext_second.findData(saved_second) < 0 and saved_second != main_model:
+            self.cmb_ext_second.addItem(saved_second, saved_second)
+        idx = self.cmb_ext_second.findData(saved_second)
+        self.cmb_ext_second.setCurrentIndex(max(0, idx))
+        self.cmb_ext_second.blockSignals(False)
+        has_choice = self.cmb_ext_second.count() > 0
+        self.chk_ext_dual.setEnabled(has_choice)
+        self.chk_ext_dual.setChecked(bool(saved_second) and saved_second != main_model and has_choice)
+        self.cmb_ext_second.setEnabled(self.chk_ext_dual.isChecked())
+        self.chk_ext_review.setChecked(bool(settings.get("quality_review", True)))
+        self.chk_ext_lessons.setChecked(bool(settings.get("quality_audit_lessons", True)))
+
+    def _quality_args(self, settings: Dict[str, Any]) -> List[str]:
+        """Command-line options for the quality checks; the choices are saved with the project's settings."""
+        second = self.cmb_ext_second.currentData() if self.chk_ext_dual.isChecked() else ""
+        if second == settings.get("model"):
+            second = ""
+        settings["quality_review"] = self.chk_ext_review.isChecked()
+        settings["quality_second_model"] = second or ""
+        settings["quality_audit_lessons"] = self.chk_ext_lessons.isChecked()
+        launcher.save_settings(settings)
+        args = ["--review" if self.chk_ext_review.isChecked() else "--no-review"]
+        args.append("--audit-lessons" if self.chk_ext_lessons.isChecked() else "--no-audit-lessons")
+        if second:
+            args.extend(["--second-model", str(second)])
+        return args
+
     def refresh_extract_page(self) -> None:
+        self._refresh_quality_options()
         n_art = len(launcher._list_input_article_files(launcher.ARTICLES_DIR))
         self.lbl_ext_articles_badge.setText(
             f"<b>{n_art}</b> file(s) in Articles/ &nbsp;·&nbsp; "
@@ -4064,6 +4144,7 @@ class MainWindow(QMainWindow):
             if settings.get("base_url"):
                 args.extend(["--base-url", str(settings["base_url"])])
             args.append("--trim-references" if self.chk_trim_refs.isChecked() else "--no-trim-references")
+            args.extend(self._quality_args(settings))
             if self.cmb_ext_mode.currentIndex() == 1:
                 args.append("--reset-state")
             scope_idx = self.cmb_ext_scope.currentIndex()
@@ -4207,6 +4288,16 @@ class MainWindow(QMainWindow):
         cg.addWidget(QLabel("Seed:"), 1, 2)
         cg.addWidget(self.spn_audit_seed, 1, 3)
         cg.addWidget(btn_run_aud, 1, 5)
+        lbl_audit_how = QLabel(
+            "In the Audit sheet, set <b>Audit_Status</b> to VERIFIED or DIVERGENT. When a value is wrong, type the correct "
+            "value directly in that row's cell: ALDET then reports the accuracy per column and per model in the Summary "
+            "sheet and teaches the next extractions to avoid the error. Rows you already reviewed are kept when the sheet "
+            "is recreated, and records left FLAGGED by the automatic checks are added to it."
+        )
+        lbl_audit_how.setTextFormat(Qt.RichText)
+        lbl_audit_how.setWordWrap(True)
+        lbl_audit_how.setObjectName("Muted")
+        cg.addWidget(lbl_audit_how, 2, 0, 1, 6)
         cg.setColumnStretch(1, 1)
         lay.addWidget(card)
 

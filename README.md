@@ -1,17 +1,32 @@
 # ALDET — Academic Literature Data Extractor
 
-![Version](https://img.shields.io/badge/Version-v2.5.0-0891B2?style=flat-square)
+![Version](https://img.shields.io/badge/Version-v2.6.0-0891B2?style=flat-square)
 ![Release Stage](https://img.shields.io/badge/Release_Stage-Beta-38BDF8?style=flat-square)
 ![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?style=flat-square)
 ![GUI](https://img.shields.io/badge/GUI-PySide6--Essentials-41CD52?style=flat-square)
 ![Vibe-Coded](https://img.shields.io/badge/Vibe--Coded-8B5CF6?style=flat-square)
 ![License](https://img.shields.io/badge/License-MIT-10B981?style=flat-square)
 
-**ALDET** (**Academic Literature Data Extractor**) is a cross-disciplinary desktop application for designing structured literature data extraction protocols across **any academic field** (Humanities, Social Sciences, Medicine, Biological Sciences, Exact Sciences, Engineering, Law, Economics, etc.) and running automated multi-provider AI extraction into an auditable **6-sheet Excel workbook** plus a UTF-8 **`.csv` export**.
+**ALDET** (**Academic Literature Data Extractor**) is a cross-disciplinary desktop application for designing structured literature data extraction protocols across **any academic field** (Humanities, Social Sciences, Medicine, Biological Sciences, Exact Sciences, Engineering, Law, Economics, etc.) and running automated multi-provider AI extraction into an auditable **Excel workbook** (data, evidence, automatic quality checks and human audit) plus a UTF-8 **`.csv` export**.
 
 > **Development Note:** This project was **vibe-coded** — designed iteratively through human-in-the-loop research workflows, testing, and prompt/code refinement.
 
 ---
+
+## What's New in v2.6.0 (Beta)
+
+Built around the free Gemini tier: every check below either costs no AI request or spends one only where it is needed.
+
+- **Answers in the exact format** — ALDET sends the providers a JSON Schema built from your protocol's columns (Gemini, Claude, OpenAI/OpenRouter). The provider guarantees the keys, types and allowed values; models or endpoints that refuse the schema fall back to plain JSON automatically. Columns ALDET fills itself (IDs, file names, verification fields) are no longer requested, which saves output tokens.
+- **Source check, for free** — every Evidence excerpt and value is looked up in the cited file and page on your computer. The new `Auto_Check` column says whether it was found (`OK`, `OK_OTHER_PAGE`, `VALUE_ON_PAGE`, `EXCERPT_NOT_FOUND`, `NOT_FOUND`, `VALUE_NOT_IN_SOURCE`, `NO_TEXT_LAYER`…).
+- **Validation rules, for free** — numbers that are not numbers, pH outside 0–14, percentages outside 0–100, negative sizes or durations, implausible years, malformed DOIs and Yes/No values are flagged.
+- **AI review of flagged values** — values that fail a check are sent back to the AI in **one** request per article (only when something failed), which confirms, corrects or clears each one with a new verbatim excerpt (itself checked against the file). Corrected evidence is marked `SUPERSEDED`.
+- **Double extraction (optional)** — a second model extracts each article independently, as two human extractors would; every value is compared and disagreements go to the review. On the free Gemini tier each model has its own daily quota, so the second model gets its own rate limiter and never stops the main extraction.
+- **New `Quality_Checks` sheet** — every issue found, the values of both extractors, the final value and how it was resolved. Each record gets `QA_Status` (`OK`, `REVIEWED`, `FLAGGED`) and `QA_Flags`; the Summary reports the source-check results, the double-extraction agreement and the issues by resolution.
+- **Smarter audit** — recreating the Audit sheet keeps the rows you already reviewed (with your edits) and adds every record left `FLAGGED`, under its own sampling rule, next to the random sample.
+- **Learning from your audit** — type the correct value directly in an Audit row marked DIVERGENT: the Summary reports the accuracy per column and per model (random sample and all audited rows), and the next extractions receive those corrections as lessons in the prompt.
+- **Fewer uploads** — on Gemini, an article's files are uploaded once and reused by all its requests (completion, second extractor, review), which also keeps requests eligible for implicit caching on paid tiers. On Claude, the article's documents are prompt-cached for the follow-up requests.
+- **Claude fixed** — current Claude models reject `temperature`; ALDET no longer sends it, streams the answer and uses the same large output budget as the other providers (falling back automatically when a model accepts less). Refusals are reported clearly.
 
 ## What's New in v2.5.0 (Beta)
 
@@ -47,14 +62,14 @@
 Download the program for your operating system (a single `.exe` on Windows, a `.tar.gz` holding one program file on Linux) from the **[GitHub Releases](../../releases)** page. Nothing else needs to be installed: Python and every component are bundled inside it.
 
 ### Windows
-1. Download **`ALDET_v2.5.0_Beta_Windows.exe`** (you can rename it to `ALDET.exe`) and put it anywhere, e.g. your Desktop.
+1. Download **`ALDET_v2.6.0_Beta_Windows.exe`** (you can rename it to `ALDET.exe`) and put it anywhere, e.g. your Desktop.
 2. Double-click it. The first start of each session takes a few seconds while the program unpacks itself.
    - Windows SmartScreen may warn about an unrecognized app the first time: click **"More info" → "Run anyway"**.
    - Opening it again while it is running brings the existing window forward.
 3. Tip: right-click the file → **"Pin to Start"** or **"Send to → Desktop (create shortcut)"**.
 
 ### Linux (x86_64)
-1. Download **`ALDET_v2.5.0_Beta_Linux_x86_64.tar.gz`** and extract it (right-click → **"Extract Here"**, or `tar -xzf ALDET_v*_Linux_x86_64.tar.gz`). You get an **`ALDET`** folder with the program inside.
+1. Download **`ALDET_v2.6.0_Beta_Linux_x86_64.tar.gz`** and extract it (right-click → **"Extract Here"**, or `tar -xzf ALDET_v*_Linux_x86_64.tar.gz`). You get an **`ALDET`** folder with the program inside.
 2. Open the folder and double-click **`ALDET`** (or run `./ALDET/ALDET` from a terminal). On first start ALDET adds itself, with its icon, to your applications menu.
    - To update, extract the newer download in the same place: the program is replaced and your projects stay.
    - Built on Ubuntu 22.04: works on Ubuntu 22.04+, Debian 12+, Fedora 36+, Mint 21+ and similar. If the window does not open, install the Qt display library: `sudo apt install libxcb-cursor0`.
@@ -96,7 +111,7 @@ The result goes to `release/` together with its `.sha256` file, after a self-tes
 Work happens on `develop`; `main` only receives merges from `develop`.
 1. On `develop`, update `APP_VERSION_NUMBER` / `APP_RELEASE_STAGE` in `_internal/src/launcher.py` and the "What's New" section above.
 2. Open a pull request from `develop` into `main` and merge it.
-3. GitHub Actions builds the Windows `.exe` and the Linux `.tar.gz` and publishes them as release `v<version>-<stage>` (e.g. `v2.5.0-beta`). If that release already exists, nothing is published, so bump the version to release again.
+3. GitHub Actions builds the Windows `.exe` and the Linux `.tar.gz` and publishes them as release `v<version>-<stage>` (e.g. `v2.6.0-beta`). If that release already exists, nothing is published, so bump the version to release again.
 
 ---
 
@@ -111,16 +126,17 @@ Work happens on `develop`; `main` only receives merges from `develop`.
 
 ---
 
-## Output Workbook (6-Sheet Excel + UTF-8 CSV)
+## Output Workbook (Excel + UTF-8 CSV)
 
 | Sheet | Contents |
 | :--- | :--- |
-| **`Summary`** | PRISMA-style screening overview, inclusion counts, and per-column completeness (%) |
-| **`Database`** | One row per study case, cohort, arm, or experimental condition (`Extraction_Model` tracked) |
+| **`Summary`** | PRISMA-style screening overview, inclusion counts, quality-check results, double-extraction agreement, audit accuracy (per model and per column) and per-column completeness (%) |
+| **`Database`** | One row per study case, cohort, arm, or experimental condition (`Extraction_Model`, `QA_Status` and `QA_Flags` tracked) |
 | **`Dictionary`** | Column definitions, units/scales, methods, allowed values, and original author nomenclatures |
-| **`Screening`** | Inventory of all input files, supplements, inclusion/exclusion decisions, and duplicate detection |
-| **`Evidence`** | Exact provenance (`PDF_Page`, `Section`, `Table_Figure`, verbatim `Short_Excerpt`) for extracted values |
-| **`Audit`** | Random stratified sample of full rows with human verification dropdowns |
+| **`Screening`** | Inventory of all input files, supplements, inclusion/exclusion decisions, duplicate detection and a per-article quality summary |
+| **`Evidence`** | Exact provenance (`PDF_Page`, `Section`, `Table_Figure`, verbatim `Short_Excerpt`) for extracted values, with the automatic source check (`Auto_Check`) |
+| **`Quality_Checks`** | Every issue found by the automatic checks (source check, validation rules, double extraction), with both extractors' values, the final value and its resolution |
+| **`Audit`** | Random sample of full rows plus the records left FLAGGED, with human verification dropdowns; reviewed rows are kept when the sheet is recreated |
 
 Sheets open without frozen rows or columns, so you can scroll, sort and filter freely.
 
@@ -154,7 +170,7 @@ This is the data folder you chose on first start (see **Where your data lives**)
 | :--- | :--- |
 | **`Articles/`** | **Input**: The project's articles and supplementary files: `.pdf`, Word (`.doc`, `.docx`), Excel (`.xls`, `.xlsx`), `.csv`, `.txt` and images. Word/Excel files are converted to text with their tables kept row by row, and the figures inside Word files (including EMF/WMF charts, via LibreOffice when installed) are sent to the AI as images, so they work with every AI provider. Files added in **Step 04 · Articles** (button or drag and drop) get safe names automatically; **Clean File Names...** fixes files copied into the folder by hand (line breaks, accents and symbols become `_`) without losing extraction progress. |
 | **`Prompts/`** | **Protocols**: The project's extraction prompts (`.docx`, `.txt`, `.config.json`) and the generic starter guide. |
-| **`Results/`** | **Outputs**: Finished 6-sheet Excel workbooks (`.xlsx`) and UTF-8 `.csv` exports. |
+| **`Results/`** | **Outputs**: Finished Excel workbooks (`.xlsx`) and UTF-8 `.csv` exports. |
 | **`_internal/`** | Managed automatically: resume checkpoints, failed-file lists, AI settings, generated extractor and run logs. |
 | **`project.json`** | Project name, description and dates. |
 
@@ -179,8 +195,8 @@ The **Home** page shows a checklist of the eight steps, marks what is done and o
 4. **04 · Articles** — Add articles and supplements (button or drag and drop), see the list, and clean unsafe file names. The list shows how each file is read (**Article** or **Supplement of …**). A file is supplementary when its name carries a marker — `_supplement` at the end (recommended, e.g. `Smith2020.pdf` + `Smith2020_supplement.xlsx`), or `SI`, `ESM`, `supplementary`, `supporting information`, `MOESM`, `mmc1`. **Mark as Supplement of...** adds the marker for the selected files and links them to the article you choose; **Unmark** turns a file back into an article.
 5. **05 · Prompt Designer** — 14 short questions (topic, goal, screening, what one row is, special cases, columns, measurements never to mix, derived outcomes, forbidden assumptions, units, sources, pitfalls, file names); start from a discipline template, one of your saved prompts, or a blank form. **Previous / Next** only move between questions; **Save** and Preview sit at the top of the page, Save is highlighted on the last question, and a status label shows whether your answers are saved (leaving with unsaved changes asks first). After saving, choose **Run Extraction**, **Open in Prompt Editor** or stay. All extracted text is written in English, and the audit share is set in step 08.
 6. **06 · Prompt Editor** *(optional)* — Edit the prompt text with a live quality score and prioritized tips (critical / important / polish), each with why it matters, how to fix it, an example, and the exact columns concerned; section jump and Find/Replace; **Open in Word** edits the `.docx`, and the changes are loaded when you return to ALDET.
-7. **07 · Run Extraction** — Hash-cached PDF reading, reference-list trimming, per-article checkpoints (pause and resume any time), rate limiting, retries, progress + ETA and scheduling.
-8. **08 · Audit & Results** — Open the Excel workbook and add a random-sample **`Audit`** sheet to check the AI's work.
+7. **07 · Run Extraction** — Hash-cached PDF reading, reference-list trimming, per-article checkpoints (pause and resume any time), rate limiting, retries, progress + ETA and scheduling. **Check the AI's work**: the free source check and validation rules always run; choose whether flagged values go back to the AI for review (at most one request per article), whether a second model extracts every article independently, and whether your audit corrections are added to the prompt.
+8. **08 · Audit & Results** — Open the Excel workbook and add an **`Audit`** sheet (random sample + FLAGGED records). Mark rows VERIFIED or DIVERGENT and type the correct value in the row: the Summary then reports the accuracy per column and per model, and later extractions learn from the corrections.
 
 Tools: **Free API Schedule** (daily quota resets and off-peak hours on your local clock) and **Files & Error Logs** (clean up old runs, copy an error report).
 

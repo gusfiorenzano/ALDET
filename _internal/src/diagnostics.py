@@ -30,7 +30,7 @@ _REQS_CACHE_TTL_SEC = 30.0
 
 CORE_PACKAGES: List[Tuple[str, str, str]] = [
     ("PySide6-Essentials", "PySide6.QtWidgets", "Graphical desktop interface (lightweight Qt Essentials)"),
-    ("openpyxl", "openpyxl", "6-sheet Excel (.xlsx) generation, styling & audit"),
+    ("openpyxl", "openpyxl", "Excel (.xlsx) generation, styling & audit"),
     ("requests", "requests", "HTTP client for Claude, OpenAI, DeepSeek, OpenRouter & Local AI"),
     ("pypdf", "pypdf", "PDF page & text extraction"),
 ]

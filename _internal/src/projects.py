@@ -8,7 +8,7 @@ copied or backed up as one folder):
         project.json                  name, description, dates, archived flag
         Articles/                     input PDFs & supplements
         Prompts/                      extraction protocols (.docx/.txt/.config.json)
-        Results/                      6-sheet Excel workbooks + CSV
+        Results/                      Excel workbooks + CSV
         _internal/state/              resume checkpoints, failed files, AI settings, PDF cache
         _internal/generated_scripts/  auto-built extractors
         _internal/logs/               extraction run logs (history)

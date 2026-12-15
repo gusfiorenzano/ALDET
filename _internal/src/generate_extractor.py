@@ -13,14 +13,16 @@ The generated script:
   - Enforces configurable RPM/TPM/RPD rate limiting, optional model fallback,
     graceful Ctrl+C pause/resume, scheduled start/stop windows, Pilot Mode,
     failed-article logging/retry, and live multi-batch ASCII progress bar + ETA.
-  - Produces a styled 6-sheet English Excel workbook + UTF-8 CSV in results/:
+  - Produces a styled English Excel workbook + UTF-8 CSV in results/:
       1. Summary    (PRISMA-style overview + per-column completeness %)
       2. Database   (canonical columns parsed from the prompt)
       3. Dictionary (variable metadata and definitions)
       4. Screening  (file inventory, inclusion/exclusion, DOI/title duplicate block)
-      5. Evidence   (full per-value provenance and audit trail)
-      6. Audit      (created upon 100% or Pilot completion: full copied Database rows
-                     + brown-headed Audit review columns with clickable dropdown)
+      5. Evidence   (full per-value provenance, with the automatic source check)
+      6. Quality_Checks (issues found by the source check, validation rules and the
+                     optional double extraction, and how the AI review resolved them)
+      7. Audit      (created upon 100% or Pilot completion: random sample + FLAGGED
+                     records, full Database rows + Audit review columns with dropdown)
 """
 
 import argparse
@@ -274,12 +276,129 @@ def build_local_dictionary(meta: Dict[str, Any]) -> List[Dict[str, str]]:
     return rows
 
 
+# Database columns ALDET fills or overwrites itself: asking the AI for them only spends output tokens.
+APP_FILLED_COLUMNS = {
+    "Article_ID", "Source_File", "Supplements_Consulted", "Verification_Status", "Outcome_Criterion",
+    "Standardized_Primary_Outcome", "Standardized_Outcome", "Extraction_Model",
+}
+
+SCREENING_CATEGORIES = ["Included", "Review", "Duplicate", "Out of scope", "Pending"]
+VALUE_SOURCES = ["TEXT", "TABLE", "FIGURE_LABEL", "DIGITIZED", "CALCULATED"]
+MISSING_REASONS = ["NaN", "NOT_REPORTED", "NOT_APPLICABLE", "NOT_VERIFIABLE", "CONFLICT", "CRITERION_UNDEFINED"]
+
+
+def column_kind(col_name: str, description: str) -> str:
+    """'number', 'yesno' or 'text': drives the response schema and the local validation rules."""
+    jtype = infer_column_json_type(col_name, description)
+    if jtype.startswith("number"):
+        return "number"
+    if jtype.startswith("Yes"):
+        return "yesno"
+    return "text"
+
+
+def _obj(properties: Dict[str, Any], required: List[str]) -> Dict[str, Any]:
+    return {"type": "object", "properties": properties, "required": required, "additionalProperties": False}
+
+
+def build_response_schemas(meta: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
+    """JSON Schemas the AI providers enforce on the answer (structured output).
+
+    The provider then guarantees valid JSON with the right keys, types and allowed values, instead of
+    ALDET relying on instructions and on repairing broken JSON. 'main' is the first answer for an article,
+    'continuation' the follow-up calls for missing records and 'review' the verification pass.
+    """
+    string = {"type": "string"}
+    db_props: Dict[str, Any] = {"Record_Label": {"type": "string", "description": "Exact label of this record in Screening.Records_List"}}
+    for col in meta["columns"]:
+        if col in APP_FILLED_COLUMNS:
+            continue
+        desc = (meta["col_descriptions"].get(col) or "").strip()
+        kind = column_kind(col, desc)
+        if col == "Year":
+            prop: Dict[str, Any] = {"anyOf": [{"type": "integer"}, {"type": "string"}]}
+        elif kind == "number":
+            prop = {"anyOf": [{"type": "number"}, {"type": "string"}]}
+        elif kind == "yesno":
+            prop = {"type": "string", "enum": ["Yes", "No", "NaN"]}
+        else:
+            prop = {"type": "string"}
+        if desc:
+            prop["description"] = desc[:200]
+        db_props[col] = prop
+    if meta.get("auto_create_new_columns"):
+        db_props["Extra_Columns"] = {
+            "type": "array",
+            "description": "Values that fit no protocol column: one {Column_Name, Value} per new column (ALDET adds the column).",
+            "items": _obj({"Column_Name": string, "Value": string}, ["Column_Name", "Value"]),
+        }
+    database = {"type": "array", "items": _obj(db_props, ["Record_Label"])}
+
+    screening = {"type": "array", "items": _obj({
+        "Filename": string,
+        "Document_Type": {"type": "string", "enum": ["Main article", "Supplementary material"]},
+        "Title": string,
+        "DOI": string,
+        "Expected_Supplements": string,
+        "Screening_Category": {"type": "string", "enum": SCREENING_CATEGORIES},
+        "Justification": string,
+        "Records_Identified": {"type": "integer"},
+        "Records_List": {"type": "array", "items": string},
+        "Pending_Issues": string,
+    }, ["Filename", "Document_Type", "Screening_Category", "Records_Identified", "Records_List"])}
+
+    evidence = {"type": "array", "items": _obj({
+        "Record_ID": string,
+        "Record_Label": string,
+        "Column_Name": string,
+        "Original_Value": string,
+        "Original_Unit": string,
+        "Original_Basis": string,
+        "Recorded_Value": string,
+        "Value_Source": {"type": "string", "enum": VALUE_SOURCES},
+        "Filename": string,
+        "PDF_Page": string,
+        "Printed_Page": string,
+        "Section": string,
+        "Table_Figure": string,
+        "Sample_Series": string,
+        "Short_Excerpt": {"type": "string", "description": "Verbatim text copied from the document (ALDET checks it against the file)"},
+        "Conversion_Operation": string,
+        "Missing_Reason": {"type": "string", "enum": MISSING_REASONS},
+        "Pending_Issue": string,
+    }, ["Column_Name", "Recorded_Value", "Value_Source", "Filename", "PDF_Page", "Short_Excerpt"])}
+
+    review = {"type": "array", "items": _obj({
+        "Issue_ID": string,
+        "Record_Label": string,
+        "Column_Name": string,
+        "Action": {"type": "string", "enum": ["CORRECTED", "CONFIRMED", "SET_NAN"]},
+        "Final_Value": string,
+        "Justification": string,
+        "Filename": string,
+        "PDF_Page": string,
+        "Short_Excerpt": {"type": "string", "description": "Verbatim text copied from the document that supports Final_Value"},
+    }, ["Issue_ID", "Record_Label", "Column_Name", "Action", "Final_Value", "Justification"])}
+
+    return {
+        "main": _obj({"Screening": screening, "Database": database, "Evidence": evidence}, ["Screening", "Database", "Evidence"]),
+        "continuation": _obj({"Database": database, "Evidence": evidence}, ["Database", "Evidence"]),
+        "review": _obj({"Decisions": review}, ["Decisions"]),
+    }
+
+
+def build_column_kinds(meta: Dict[str, Any]) -> Dict[str, str]:
+    return {col: column_kind(col, meta["col_descriptions"].get(col) or "") for col in meta["columns"]}
+
+
 def build_json_schema_instruction(meta: Dict[str, Any]) -> str:
     """Builds the English JSON_SCHEMA_INSTRUCTION tailored to the parsed columns."""
     rec_prefix = meta["record_prefix"]
     db_fields_lines: List[str] = []
 
     for col in meta["columns"]:
+        if col in APP_FILLED_COLUMNS:
+            continue
         desc = meta["col_descriptions"].get(col, "")
         short_desc = desc[:130].rstrip(".") + ("..." if len(desc) > 130 else "") if desc else ""
         jtype = infer_column_json_type(col, desc)
@@ -311,32 +430,30 @@ def build_json_schema_instruction(meta: Dict[str, Any]) -> str:
     db_block = ",\n".join(db_fields_lines)
 
     article_cols = ", ".join(c for c in meta["columns"] if c.lower() in ARTICLE_LEVEL_COLUMN_KEYS) or "the bibliographic columns"
+    if meta.get("auto_create_new_columns"):
+        extra_line = (',\n      "Extra_Columns": [{"Column_Name": "string (new column name)", "Value": "string"}] '
+                      '(only for values that fit NO protocol column; omit otherwise)')
+    else:
+        extra_line = ""
 
     return f"""
 MANDATORY OUTPUT FORMAT: VALID JSON ONLY.
 Do not include any introductory text or Markdown fences outside the pure JSON object.
 The response must be a single JSON object with exactly three keys, in this order: "Screening", "Database", "Evidence",
 containing records for ALL article packages sent in this request. Do NOT return a "Dictionary": the application builds it
-from the protocol.
+from the protocol. IDs, file attribution and verification columns are filled by the application: do not write them.
 
 {{
   "Screening": [
     {{
-      "Document_ID": "string (e.g., ART-001)",
-      "Article_ID": "string (strict format ART-001)",
       "Filename": "string (exact filename of the PDF or supplementary file)",
       "Document_Type": "Main article | Supplementary material",
       "Title": "string",
       "DOI": "string",
-      "Main_Document": "string (exact filename of the main article PDF it belongs to)",
       "Expected_Supplements": "string",
-      "Available_Supplements": "string",
       "Screening_Category": "Included | Review | Duplicate | Out of scope | Pending",
       "Justification": "string",
-      "Canonical_ID": "string",
-      "Processing_Status": "COMPLETE | PARTIAL | FAILED",
       "Records_Identified": 0,
-      "Records_Extracted": 0,
       "Records_List": ["short unique label of EVERY record identified in this article, in order (main article entry only)"],
       "Pending_Issues": "string"
     }}
@@ -344,14 +461,13 @@ from the protocol.
   "Database": [
     {{
       "Record_Label": "string (the exact label of this record in Screening.Records_List)",
-{db_block}
+{db_block}{extra_line}
     }}
   ],
   "Evidence": [
     {{
-      "Evidence_ID": "string",
-      "Article_ID": "string",
-      "Record_ID": "string",
+      "Record_ID": "string (Record_ID of the Database record)",
+      "Record_Label": "string (Record_Label of the Database record)",
       "Column_Name": "string",
       "Original_Value": "string",
       "Original_Unit": "string",
@@ -359,17 +475,15 @@ from the protocol.
       "Recorded_Value": "string",
       "Value_Source": "TEXT | TABLE | FIGURE_LABEL | DIGITIZED | CALCULATED",
       "Filename": "string (exact filename of the main article or specific supplementary file)",
-      "PDF_Page": "string",
+      "PDF_Page": "string (page number counted in the PDF file, first page = 1)",
       "Printed_Page": "string",
       "Section": "string",
       "Table_Figure": "string",
       "Sample_Series": "string",
-      "Short_Excerpt": "string",
+      "Short_Excerpt": "string (VERBATIM text copied from the document, 5-40 words, containing the value; ALDET checks it against the file)",
       "Conversion_Operation": "string",
-      "Missing_Reason": "NOT_REPORTED | NOT_APPLICABLE | NOT_VERIFIABLE | CONFLICT | CRITERION_UNDEFINED",
-      "Pending_Issue": "string",
-      "Reviewer": "string",
-      "Verification_Status": "PENDING | VERIFIED | DIVERGENT"
+      "Missing_Reason": "NaN | NOT_REPORTED | NOT_APPLICABLE | NOT_VERIFIABLE | CONFLICT | CRITERION_UNDEFINED",
+      "Pending_Issue": "string"
     }}
   ]
 }}
@@ -395,7 +509,8 @@ Generated automatically from: __PROMPT_FILENAME__
 Multi-provider AI engine with RPM/TPM/RPD rate control, model fallback,
 graceful Ctrl+C pause/resume, scheduled start/stop windows, Pilot Mode,
 failed-article logging/retry, live multi-batch ASCII progress bar + ETA,
-and styled 6-sheet English Excel workbook + UTF-8 CSV export.
+automatic quality checks (source check, validation rules, optional double
+extraction and AI review) and a styled English Excel workbook + UTF-8 CSV export.
 """
 
 import os
@@ -424,7 +539,7 @@ from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
 from openpyxl.utils import get_column_letter
 from pypdf import PdfReader
 
-from aldet_shared import AUDIT_COLUMNS, add_audit_sheet, is_supplement_name, read_docx_xml_safely, redact_secrets, validate_http_url
+from aldet_shared import AUDIT_COLUMNS, add_audit_sheet, audit_feedback, is_supplement_name, read_docx_xml_safely, redact_secrets, validate_http_url
 
 genai = None
 types = None
@@ -487,6 +602,8 @@ EXTRACT_FROM_FIGURES = __EXTRACT_FROM_FIGURES__
 EXTRACT_FROM_CHARTS = __EXTRACT_FROM_CHARTS__
 
 PAUSE_REQUESTED = False
+# Models (or "*" for the whole run) whose endpoint rejected the response schema: they get plain JSON mode.
+STRUCTURED_OUTPUT_OFF: set = set()
 LAST_API_ERROR = ""
 LAST_USED_MODEL = ""
 EXHAUSTED_MODELS: set = set()
@@ -707,8 +824,11 @@ HEADERS_SCREENING = [
     "Document_ID", "Article_ID", "Filename", "Document_Type", "Title", "DOI",
     "Main_Document", "Expected_Supplements", "Available_Supplements",
     "Screening_Category", "Justification", "Canonical_ID", "Processing_Status",
-    "Records_Identified", "Records_Extracted", "Extraction_Model", "Pending_Issues"
+    "Records_Identified", "Records_Extracted", "Extraction_Model", "Pending_Issues",
+    "Second_Extractor", "Dual_Cells_Compared", "Dual_Cells_Agreed", "Quality_Summary"
 ]
+# Columns ALDET adds after the protocol's own Database columns.
+DATABASE_APP_COLUMNS = ["Extraction_Model", "QA_Status", "QA_Flags"]
 
 HEADERS_DICTIONARY = [
     "Column_Name", "Definition", "Data_Type", "Unit", "Basis_Denominator",
@@ -721,7 +841,14 @@ HEADERS_EVIDENCE = [
     "Original_Unit", "Original_Basis", "Recorded_Value", "Value_Source",
     "Filename", "PDF_Page", "Printed_Page", "Section", "Table_Figure",
     "Sample_Series", "Short_Excerpt", "Conversion_Operation", "Missing_Reason",
-    "Pending_Issue", "Reviewer", "Verification_Status"
+    "Pending_Issue", "Reviewer", "Verification_Status", "Auto_Check", "Auto_Check_Note"
+]
+
+# Every automatic quality check that found something: dual-extraction disagreements, broken
+# validation rules and values not found in the source file, with how each one was resolved.
+HEADERS_QUALITY = [
+    "Check_ID", "Article_ID", "Record_ID", "Record_Label", "Column_Name", "Check_Type",
+    "Value_Extractor_A", "Value_Extractor_B", "Final_Value", "Resolution", "Detail",
 ]
 
 SHEET_THEMES = {
@@ -730,6 +857,7 @@ SHEET_THEMES = {
     "Dictionary": ("2E75B6", "2E75B6"),
     "Screening":  ("3B5998", "3B5998"),
     "Evidence":   ("375623", "375623"),
+    "Quality_Checks": ("7030A0", "7030A0"),
     "Audit":      ("833C0C", "833C0C"),
 }
 
@@ -739,6 +867,9 @@ CUSTOM_VALIDATION_RULES = __CUSTOM_VALIDATION_RULES_REPR__
 EMBEDDED_OPERATIONAL_PROMPT = __EMBEDDED_PROMPT_REPR__
 JSON_SCHEMA_INSTRUCTION = __JSON_SCHEMA_REPR__
 LOCAL_DICTIONARY_ROWS: List[Dict[str, str]] = __LOCAL_DICTIONARY_REPR__
+# JSON Schemas enforced by the provider (structured output) and the kind of every Database column.
+RESPONSE_SCHEMAS: Dict[str, Dict[str, Any]] = __RESPONSE_SCHEMAS_REPR__
+COLUMN_KINDS: Dict[str, str] = __COLUMN_KINDS_REPR__
 ARTICLE_LEVEL_COLUMN_KEYS = {
     "article_title", "authors", "year", "doi", "article_summary", "journal", "publication_year",
 }
@@ -1940,7 +2071,7 @@ def figure_label(file_path: Path, img: Dict[str, Any]) -> str:
     return f"[Image {img['number']} from '{file_path.name}' ({img['source']})]"
 
 
-def build_batch_instruction(batch: List[Tuple[Path, List[Path]]], system_prompt: str, include_system_prompt: bool = True) -> str:
+def build_batch_instruction(batch: List[Tuple[Path, List[Path]]], system_prompt: str, include_system_prompt: bool = True, review_mode: bool = False) -> str:
     packages_lines: List[str] = []
     total_files = 0
     for pkg_idx, (main_path, supplement_paths) in enumerate(batch, 1):
@@ -1957,6 +2088,13 @@ def build_batch_instruction(batch: List[Tuple[Path, List[Path]]], system_prompt:
         custom_rules_block = "\n5. PROTOCOL-SPECIFIC VALIDATION RULES:\n" + "\n".join(f"   - {r}" for r in CUSTOM_VALIDATION_RULES) + "\n"
 
     prefix = f"{system_prompt}\n\n--------------------------------------------------------------------------------\n" if include_system_prompt else ""
+    if review_mode:
+        # Verification pass: the documents again, but no extraction checklist or output format
+        # (the review request appended after this states its own task and answer format).
+        return f"""{prefix}ATTACHED DOCUMENTS ({total_files} file(s)):
+
+{chr(10).join(packages_lines)}
+"""
     return f"""{prefix}MULTI-DOCUMENT BATCH STRUCTURE & CRITICAL EXTRACTION CHECKLIST:
 You have been provided {total_files} attached file(s) corresponding to {len(batch)} article package(s):
 
@@ -2002,7 +2140,30 @@ def _get_gemini_prompt_cache_name(client: Any, model: str, system_prompt: str) -
         return None
 
 
-def _gemini_add_document(client: Any, fpath: Path, content_parts: List[Any], uploaded_files: List[Any]) -> None:
+# Files uploaded for the article being processed, reused by every call about it (first answer,
+# missing-record requests, second extractor, review): each file is uploaded once instead of once per
+# call, and identical file references keep the request prefix identical, which lets Gemini's
+# implicit caching apply. release_gemini_uploads() deletes them when the article is finished.
+_GEMINI_UPLOADS: Dict[str, Any] = {}
+
+
+def gemini_upload_cached(client: Any, file_path: Path, key: Optional[str] = None) -> Any:
+    key = key or str(file_path.resolve())
+    if key not in _GEMINI_UPLOADS:
+        _GEMINI_UPLOADS[key] = upload_file_safely(client, file_path)
+    return _GEMINI_UPLOADS[key]
+
+
+def release_gemini_uploads(client: Any) -> None:
+    for up in list(_GEMINI_UPLOADS.values()):
+        try:
+            client.files.delete(name=up.name)
+        except Exception:
+            pass
+    _GEMINI_UPLOADS.clear()
+
+
+def _gemini_add_document(client: Any, fpath: Path, content_parts: List[Any]) -> None:
     """Adds a Word/Excel/text document as text, followed by its embedded figures as uploaded images."""
     doc_text, figures = document_parts_with_figures(fpath)
     content_parts.append(doc_text)
@@ -2011,15 +2172,18 @@ def _gemini_add_document(client: Any, fpath: Path, content_parts: List[Any], upl
     _log_step("Step 1/3 · Figures", f"{len(figures)} figure(s) from {sanitize_filename_for_upload(fpath.name)}")
     with tempfile.TemporaryDirectory() as tmp:
         for img in figures:
-            img_path = Path(tmp) / f"{sanitize_filename_for_upload(fpath.stem)[:60]}_image{img['number']}.{'png' if img['mime'] == 'image/png' else 'jpg'}"
-            img_path.write_bytes(img["data"])
+            key = f"{fpath.resolve()}#figure{img['number']}"
             try:
-                up = upload_file_safely(client, img_path)
+                if key in _GEMINI_UPLOADS:
+                    up = _GEMINI_UPLOADS[key]
+                else:
+                    img_path = Path(tmp) / f"{sanitize_filename_for_upload(fpath.stem)[:60]}_image{img['number']}.{'png' if img['mime'] == 'image/png' else 'jpg'}"
+                    img_path.write_bytes(img["data"])
+                    up = gemini_upload_cached(client, img_path, key=key)
             except Exception as e:
                 cat, detail = describe_api_error(e)
                 _log_warn(f"Skipped figure {img['number']} of '{fpath.name}' ({cat})", detail)
                 continue
-            uploaded_files.append(up)
             content_parts.append(figure_label(fpath, img))
             content_parts.append(up)
 
@@ -2038,149 +2202,181 @@ def retry_after_api_error(err: Any, attempt: int, max_retries: int, err_text: st
     return False
 
 
-def process_batch_with_gemini(client: Any, model: str, batch: List[Tuple[Path, List[Path]]], system_prompt: str, rate_limiter: RateLimiter, max_retries: int = 4, extra_instruction: str = "") -> Optional[Dict[str, Any]]:
+def structured_output_allowed(model: str) -> bool:
+    return "*" not in STRUCTURED_OUTPUT_OFF and model not in STRUCTURED_OUTPUT_OFF
+
+
+def disable_structured_output(model: str, reason: str) -> None:
+    STRUCTURED_OUTPUT_OFF.add(model)
+    _log_warn(f"'{model}' did not accept the response schema", f"Using plain JSON mode for this model ({reason[:120]}).")
+
+
+def is_schema_rejection(err_text: str) -> bool:
+    low = (err_text or "").lower()
+    return any(k in low for k in ("response_json_schema", "response_schema", "json_schema", "output_config", "schema"))
+
+
+def gemini_schema(schema: Dict[str, Any]) -> Dict[str, Any]:
+    """Adds Gemini's propertyOrdering so Screening (with Records_List) is written before Database."""
+    if isinstance(schema, dict):
+        out = {k: gemini_schema(v) for k, v in schema.items()}
+        if isinstance(schema.get("properties"), dict):
+            out["propertyOrdering"] = list(schema["properties"].keys())
+        return out
+    if isinstance(schema, list):
+        return [gemini_schema(v) for v in schema]
+    return schema
+
+
+def process_batch_with_gemini(client: Any, model: str, batch: List[Tuple[Path, List[Path]]], system_prompt: str, rate_limiter: RateLimiter, max_retries: int = 4, extra_instruction: str = "", response_schema: Optional[Dict[str, Any]] = None, review_mode: bool = False) -> Optional[Dict[str, Any]]:
     global LAST_API_ERROR
-    uploaded_files = []
     content_parts: List[Any] = []
-    try:
-        for pkg_idx, (main_path, supplement_paths) in enumerate(batch, 1):
-            clean_main = sanitize_filename_for_upload(main_path.name)
-            if main_path.suffix.lower() in NATIVE_UPLOAD_EXTENSIONS:
-                _log_step(f"Step 1/3 · Uploading ({pkg_idx}/{len(batch)})", f"{clean_main}")
-                try:
-                    up = upload_file_safely(client, main_path)
-                    uploaded_files.append(up)
-                    content_parts.append(up)
-                except Exception as e:
-                    cat, detail = describe_api_error(e)
-                    LAST_API_ERROR = f"Upload failed ({cat}): {detail}"
-                    _log_err(f"Could not upload '{clean_main}' — {cat}", detail)
-                    return None
-            else:
-                _log_step(f"Step 1/3 · Reading ({pkg_idx}/{len(batch)})", f"{clean_main} (converted to text)")
-                _gemini_add_document(client, main_path, content_parts, uploaded_files)
-            for s_path in supplement_paths:
-                clean_supp = sanitize_filename_for_upload(s_path.name)
-                if s_path.suffix.lower() not in NATIVE_UPLOAD_EXTENSIONS:
-                    _log_step("Step 1/3 · Supplement", f"{clean_supp} (converted to text)")
-                    _gemini_add_document(client, s_path, content_parts, uploaded_files)
-                    continue
-                _log_step("Step 1/3 · Supplement", f"{clean_supp}")
-                try:
-                    up = upload_file_safely(client, s_path)
-                    uploaded_files.append(up)
-                    content_parts.append(up)
-                except Exception as e:
-                    cat, detail = describe_api_error(e)
-                    _log_warn(f"Skipped supplement '{clean_supp}' ({cat})", f"{detail} Continuing with main article...")
-
-        batch_instruction = build_batch_instruction(batch, system_prompt, include_system_prompt=False) + extra_instruction
-        call_contents = content_parts + [batch_instruction]
-        out_tokens = MAX_OUTPUT_TOKENS
-        est_tokens = estimate_batch_tokens(batch, system_prompt + "\n" + batch_instruction)
-        cache_name = _get_gemini_prompt_cache_name(client, model, system_prompt)
-
-        for attempt in range(max_retries):
-            if PAUSE_REQUESTED or not rate_limiter.can_make_request():
-                return None
-            rate_limiter.wait_for_slot(estimated_tokens=est_tokens)
-            _log_step(
-                "Step 2/3 · AI Reading",
-                f"{_accent(model)} analyzing {sum(1 + len(sp) for _m, sp in batch)} file(s) {_dim(f'(Attempt {attempt + 1}/{max_retries})')}"
-            )
+    for pkg_idx, (main_path, supplement_paths) in enumerate(batch, 1):
+        clean_main = sanitize_filename_for_upload(main_path.name)
+        if main_path.suffix.lower() in NATIVE_UPLOAD_EXTENSIONS:
+            reused = str(main_path.resolve()) in _GEMINI_UPLOADS
+            _log_step(f"Step 1/3 · {'Reusing upload' if reused else 'Uploading'} ({pkg_idx}/{len(batch)})", f"{clean_main}")
             try:
-                rate_limiter.record_request(estimated_tokens=est_tokens)
-                start_gen_t = time.monotonic()
-                chunks_text: List[str] = []
-                chars_received = 0
-                last_print = start_gen_t
-                last_usage = None
-                finish_reason = ""
-
-                gen_cfg_kwargs: Dict[str, Any] = {
-                    "response_mime_type": "application/json",
-                    "temperature": 0.0,
-                    "max_output_tokens": out_tokens,
-                }
-                if cache_name:
-                    gen_cfg_kwargs["cached_content"] = cache_name
-                else:
-                    gen_cfg_kwargs["system_instruction"] = system_prompt
-
-                response_stream = client.models.generate_content_stream(
-                    model=model,
-                    contents=call_contents,
-                    config=types.GenerateContentConfig(**gen_cfg_kwargs),
-                )
-                for chunk in response_stream:
-                    ct = getattr(chunk, "text", None)
-                    if ct:
-                        chunks_text.append(ct)
-                        chars_received += len(ct)
-                    u = getattr(chunk, "usage_metadata", None)
-                    if u:
-                        last_usage = u
-                    for cand in (getattr(chunk, "candidates", None) or []):
-                        fr = getattr(cand, "finish_reason", None)
-                        if fr:
-                            finish_reason = str(getattr(fr, "name", fr))
-                    now_t = time.monotonic()
-                    if now_t - last_print >= 4.0:
-                        print(f"      {_dim(f'↳ Streaming extracted data: {chars_received / 1024.0:.1f} KB ({now_t - start_gen_t:.0f}s elapsed)...')}", flush=True)
-                        last_print = now_t
-
-                elapsed_gen = time.monotonic() - start_gen_t
-                rate_limiter.record_request_duration(elapsed_gen)
-                if last_usage:
-                    actual_total = getattr(last_usage, "total_token_count", 0) or 0
-                    if actual_total > 0:
-                        rate_limiter.update_actual_tokens(actual_total, est_tokens)
-                truncated = "MAX_TOKENS" in finish_reason.upper()
-                parsed = parse_model_output("".join(chunks_text), truncated)
-                if parsed is None:
-                    raise ValueError(f"Unterminated/invalid JSON response (finish_reason={finish_reason or 'unknown'})")
-                thoughts = getattr(last_usage, "thoughts_token_count", 0) if last_usage else 0
-                think_note = f" · thinking: {thoughts:,} tok" if thoughts else ""
-                _log_ok(f"AI response received ({chars_received / 1024.0:.1f} KB in {elapsed_gen:.1f}s{think_note})")
-                return parsed
-            except APIError as e:
-                rate_limiter.record_request_duration(time.monotonic() - start_gen_t)
-                err_msg = str(e)
-                cat, detail = describe_api_error(err_msg)
-                LAST_API_ERROR = f"{cat}: {detail}"
-                if cache_name and ("cachedcontent" in err_msg.lower() or "cached_content" in err_msg.lower() or "not found" in err_msg.lower()):
-                    cache_name = None
-                    _GEMINI_PROMPT_CACHE.pop(
-                        (model, hashlib.sha256(system_prompt.encode("utf-8", errors="ignore")).hexdigest()[:16]),
-                        None,
-                    )
-                    continue
-                if out_tokens > FALLBACK_OUTPUT_TOKENS and any(k in err_msg.lower() for k in ("max_output_tokens", "maxoutputtokens", "max output tokens")):
-                    out_tokens = FALLBACK_OUTPUT_TOKENS
-                    _log_warn(f"'{model}' rejected {MAX_OUTPUT_TOKENS:,} output tokens", f"Retrying with {out_tokens:,}.")
-                    continue
-                if any(k in err_msg for k in ["Generate Content API requests per day", "PerDay", "requests_per_day"]):
-                    EXHAUSTED_MODELS.add(model)
-                    _log_warn(f"Daily Quota Reached for '{model}'", "This model hit its daily limit. ALDET will try your next backup model if configured.")
-                    return None
-                if not retry_after_api_error(err_msg, attempt, max_retries):
-                    return None
+                content_parts.append(gemini_upload_cached(client, main_path))
             except Exception as e:
-                rate_limiter.record_request_duration(time.monotonic() - start_gen_t)
-                if len(batch) > 1 and any(k in str(e).lower() for k in ["timeout", "timed out", "unterminated", "eof"]):
-                    cat, detail = describe_api_error(e)
-                    LAST_API_ERROR = f"{cat}: {detail}"
-                    _log_warn(f"{cat} on multi-article batch", "Will split and retry each article individually for reliability.")
-                    return None
-                if not retry_after_api_error(e, attempt, max_retries):
-                    return None
-        return None
-    finally:
-        for up in uploaded_files:
+                cat, detail = describe_api_error(e)
+                LAST_API_ERROR = f"Upload failed ({cat}): {detail}"
+                _log_err(f"Could not upload '{clean_main}' — {cat}", detail)
+                return None
+        else:
+            _log_step(f"Step 1/3 · Reading ({pkg_idx}/{len(batch)})", f"{clean_main} (converted to text)")
+            _gemini_add_document(client, main_path, content_parts)
+        for s_path in supplement_paths:
+            clean_supp = sanitize_filename_for_upload(s_path.name)
+            if s_path.suffix.lower() not in NATIVE_UPLOAD_EXTENSIONS:
+                _log_step("Step 1/3 · Supplement", f"{clean_supp} (converted to text)")
+                _gemini_add_document(client, s_path, content_parts)
+                continue
+            _log_step("Step 1/3 · Supplement", f"{clean_supp}")
             try:
-                client.files.delete(name=up.name)
-            except Exception:
-                pass
+                content_parts.append(gemini_upload_cached(client, s_path))
+            except Exception as e:
+                cat, detail = describe_api_error(e)
+                _log_warn(f"Skipped supplement '{clean_supp}' ({cat})", f"{detail} Continuing with main article...")
+
+    batch_instruction = build_batch_instruction(batch, system_prompt, include_system_prompt=False, review_mode=review_mode) + extra_instruction
+    call_contents = content_parts + [batch_instruction]
+    out_tokens = MAX_OUTPUT_TOKENS
+    est_tokens = estimate_batch_tokens(batch, system_prompt + "\n" + batch_instruction)
+    cache_name = _get_gemini_prompt_cache_name(client, model, system_prompt)
+
+    for attempt in range(max_retries):
+        if PAUSE_REQUESTED or not rate_limiter.can_make_request():
+            return None
+        rate_limiter.wait_for_slot(estimated_tokens=est_tokens)
+        _log_step(
+            "Step 2/3 · AI Reading",
+            f"{_accent(model)} analyzing {sum(1 + len(sp) for _m, sp in batch)} file(s) {_dim(f'(Attempt {attempt + 1}/{max_retries})')}"
+        )
+        try:
+            rate_limiter.record_request(estimated_tokens=est_tokens)
+            start_gen_t = time.monotonic()
+            chunks_text: List[str] = []
+            chars_received = 0
+            last_print = start_gen_t
+            last_usage = None
+            finish_reason = ""
+
+            gen_cfg_kwargs: Dict[str, Any] = {
+                "response_mime_type": "application/json",
+                "temperature": 0.0,
+                "max_output_tokens": out_tokens,
+            }
+            if cache_name:
+                gen_cfg_kwargs["cached_content"] = cache_name
+            else:
+                gen_cfg_kwargs["system_instruction"] = system_prompt
+            use_schema = bool(response_schema) and structured_output_allowed(model)
+            if use_schema:
+                gen_cfg_kwargs["response_json_schema"] = gemini_schema(response_schema)
+            try:
+                gen_config = types.GenerateContentConfig(**gen_cfg_kwargs)
+            except Exception as cfg_err:
+                if not use_schema:
+                    raise
+                # google-genai too old for response_json_schema: plain JSON mode for the whole run.
+                STRUCTURED_OUTPUT_OFF.add("*")
+                _log_warn("This google-genai version has no response schema support", f"Using plain JSON mode ({str(cfg_err)[:100]}).")
+                gen_cfg_kwargs.pop("response_json_schema", None)
+                use_schema = False
+                gen_config = types.GenerateContentConfig(**gen_cfg_kwargs)
+
+            response_stream = client.models.generate_content_stream(
+                model=model,
+                contents=call_contents,
+                config=gen_config,
+            )
+            for chunk in response_stream:
+                ct = getattr(chunk, "text", None)
+                if ct:
+                    chunks_text.append(ct)
+                    chars_received += len(ct)
+                u = getattr(chunk, "usage_metadata", None)
+                if u:
+                    last_usage = u
+                for cand in (getattr(chunk, "candidates", None) or []):
+                    fr = getattr(cand, "finish_reason", None)
+                    if fr:
+                        finish_reason = str(getattr(fr, "name", fr))
+                now_t = time.monotonic()
+                if now_t - last_print >= 4.0:
+                    print(f"      {_dim(f'↳ Streaming extracted data: {chars_received / 1024.0:.1f} KB ({now_t - start_gen_t:.0f}s elapsed)...')}", flush=True)
+                    last_print = now_t
+
+            elapsed_gen = time.monotonic() - start_gen_t
+            rate_limiter.record_request_duration(elapsed_gen)
+            if last_usage:
+                actual_total = getattr(last_usage, "total_token_count", 0) or 0
+                if actual_total > 0:
+                    rate_limiter.update_actual_tokens(actual_total, est_tokens)
+            truncated = "MAX_TOKENS" in finish_reason.upper()
+            parsed = parse_model_output("".join(chunks_text), truncated)
+            if parsed is None:
+                raise ValueError(f"Unterminated/invalid JSON response (finish_reason={finish_reason or 'unknown'})")
+            thoughts = getattr(last_usage, "thoughts_token_count", 0) if last_usage else 0
+            think_note = f" · thinking: {thoughts:,} tok" if thoughts else ""
+            _log_ok(f"AI response received ({chars_received / 1024.0:.1f} KB in {elapsed_gen:.1f}s{think_note})")
+            return parsed
+        except APIError as e:
+            rate_limiter.record_request_duration(time.monotonic() - start_gen_t)
+            err_msg = str(e)
+            cat, detail = describe_api_error(err_msg)
+            LAST_API_ERROR = f"{cat}: {detail}"
+            if cache_name and ("cachedcontent" in err_msg.lower() or "cached_content" in err_msg.lower() or "not found" in err_msg.lower()):
+                cache_name = None
+                _GEMINI_PROMPT_CACHE.pop(
+                    (model, hashlib.sha256(system_prompt.encode("utf-8", errors="ignore")).hexdigest()[:16]),
+                    None,
+                )
+                continue
+            if out_tokens > FALLBACK_OUTPUT_TOKENS and any(k in err_msg.lower() for k in ("max_output_tokens", "maxoutputtokens", "max output tokens")):
+                out_tokens = FALLBACK_OUTPUT_TOKENS
+                _log_warn(f"'{model}' rejected {MAX_OUTPUT_TOKENS:,} output tokens", f"Retrying with {out_tokens:,}.")
+                continue
+            if use_schema and getattr(e, "code", None) == 400 and is_schema_rejection(err_msg):
+                disable_structured_output(model, err_msg)
+                continue
+            if any(k in err_msg for k in ["Generate Content API requests per day", "PerDay", "requests_per_day"]):
+                EXHAUSTED_MODELS.add(model)
+                _log_warn(f"Daily Quota Reached for '{model}'", "This model hit its daily limit. ALDET will try your next backup model if configured.")
+                return None
+            if not retry_after_api_error(err_msg, attempt, max_retries):
+                return None
+        except Exception as e:
+            rate_limiter.record_request_duration(time.monotonic() - start_gen_t)
+            if len(batch) > 1 and any(k in str(e).lower() for k in ["timeout", "timed out", "unterminated", "eof"]):
+                cat, detail = describe_api_error(e)
+                LAST_API_ERROR = f"{cat}: {detail}"
+                _log_warn(f"{cat} on multi-article batch", "Will split and retry each article individually for reliability.")
+                return None
+            if not retry_after_api_error(e, attempt, max_retries):
+                return None
+    return None
 
 
 def iter_document_parts(batch: List[Tuple[Path, List[Path]]], text_only: bool = False):
@@ -2208,9 +2404,53 @@ def iter_document_parts(batch: List[Tuple[Path, List[Path]]], text_only: bool = 
                     yield ("image", figure_label(fpath, img), img["mime"], base64.b64encode(img["data"]).decode("ascii"))
 
 
-def process_batch_with_claude(api_key: str, model: str, batch: List[Tuple[Path, List[Path]]], system_prompt: str, rate_limiter: RateLimiter, timeout_sec: int = 300, max_retries: int = 4, extra_instruction: str = "") -> Optional[Dict[str, Any]]:
+def _claude_stream(payload: Dict[str, Any], headers: Dict[str, str], timeout_sec: int) -> Tuple[int, str, Dict[str, Any], str, Dict[str, str]]:
+    """Streams one Messages API call (server-sent events), so long answers with a large output budget
+    never hit an HTTP timeout. Returns (status, text, usage, stop_reason, response headers)."""
+    resp = requests.post("https://api.anthropic.com/v1/messages", headers=headers, json=dict(payload, stream=True),
+                         stream=True, timeout=(30, max(60, timeout_sec)))
+    try:
+        if resp.status_code != 200:
+            return resp.status_code, resp.text, {}, "", dict(resp.headers)
+        text_parts: List[str] = []
+        usage: Dict[str, Any] = {}
+        stop_reason = ""
+        last_print = start_t = time.monotonic()
+        received = 0
+        for raw_line in resp.iter_lines(decode_unicode=True):
+            if not raw_line or not raw_line.startswith("data:"):
+                continue
+            try:
+                event = json.loads(raw_line[5:].strip())
+            except json.JSONDecodeError:
+                continue
+            etype = event.get("type")
+            if etype == "message_start":
+                usage.update((event.get("message") or {}).get("usage") or {})
+            elif etype == "content_block_delta":
+                delta = event.get("delta") or {}
+                if delta.get("type") == "text_delta":
+                    text_parts.append(delta.get("text", ""))
+                    received += len(delta.get("text", ""))
+            elif etype == "message_delta":
+                stop_reason = (event.get("delta") or {}).get("stop_reason") or stop_reason
+                usage.update(event.get("usage") or {})
+            elif etype == "error":
+                err = event.get("error") or {}
+                raise RuntimeError(f"Claude stream error: {err.get('type', '')} {err.get('message', '')}")
+            now_t = time.monotonic()
+            if now_t - last_print >= 4.0:
+                print(f"      {_dim(f'↳ Streaming extracted data: {received / 1024.0:.1f} KB ({now_t - start_t:.0f}s elapsed)...')}", flush=True)
+                last_print = now_t
+        return 200, "".join(text_parts), usage, stop_reason, dict(resp.headers)
+    finally:
+        resp.close()
+
+
+def process_batch_with_claude(api_key: str, model: str, batch: List[Tuple[Path, List[Path]]], system_prompt: str, rate_limiter: RateLimiter, timeout_sec: int = 300, max_retries: int = 4, extra_instruction: str = "", response_schema: Optional[Dict[str, Any]] = None, review_mode: bool = False) -> Optional[Dict[str, Any]]:
+    global LAST_API_ERROR
     _log_step("Step 1/3 · Preparing", f"Encoding {len(batch)} article package(s) for Claude...")
-    batch_instruction = build_batch_instruction(batch, system_prompt, include_system_prompt=False) + extra_instruction
+    batch_instruction = build_batch_instruction(batch, system_prompt, include_system_prompt=False, review_mode=review_mode) + extra_instruction
     content_blocks: List[Dict[str, Any]] = []
     for part in iter_document_parts(batch):
         if part[0] == "text":
@@ -2222,11 +2462,17 @@ def process_batch_with_claude(api_key: str, model: str, batch: List[Tuple[Path, 
             content_blocks.append({"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": b64}})
         else:
             content_blocks.append({"type": "image", "source": {"type": "base64", "media_type": detail, "data": b64}})
+    if content_blocks:
+        # Cache breakpoint after the documents: follow-up calls about the same article (missing records,
+        # second extractor, review) differ only in the instruction after it, so they read the documents
+        # from the prompt cache instead of paying for them again.
+        content_blocks[-1] = dict(content_blocks[-1], cache_control={"type": "ephemeral"})
     content_blocks.append({"type": "text", "text": batch_instruction})
     est_tokens = estimate_batch_tokens(batch, system_prompt + "\n" + batch_instruction)
 
     headers = {"x-api-key": api_key, "anthropic-version": "2023-06-01", "content-type": "application/json"}
     use_prompt_cache = bool(system_prompt.strip())
+    out_tokens = MAX_OUTPUT_TOKENS
 
     for attempt in range(max_retries):
         if PAUSE_REQUESTED or not rate_limiter.can_make_request():
@@ -2236,31 +2482,46 @@ def process_batch_with_claude(api_key: str, model: str, batch: List[Tuple[Path, 
             "Step 2/3 · AI Reading",
             f"Claude {_accent(model)} analyzing {len(batch)} article(s) {_dim(f'(Attempt {attempt + 1}/{max_retries})')}"
         )
+        # No temperature: current Claude models reject sampling parameters (HTTP 400).
         payload: Dict[str, Any] = {
             "model": model,
-            "max_tokens": min(MAX_OUTPUT_TOKENS, 16384),
-            "temperature": 0.0,
+            "max_tokens": out_tokens,
             "messages": [{"role": "user", "content": content_blocks}],
         }
+        use_schema = bool(response_schema) and structured_output_allowed(model)
+        if use_schema:
+            payload["output_config"] = {"format": {"type": "json_schema", "schema": response_schema}}
         if use_prompt_cache:
             payload["system"] = [{"type": "text", "text": system_prompt, "cache_control": {"type": "ephemeral"}}]
         elif system_prompt.strip():
             payload["system"] = system_prompt
+        start_gen_t = time.monotonic()
         try:
-            start_gen_t = time.monotonic()
             rate_limiter.record_request(estimated_tokens=est_tokens)
-            resp = requests.post("https://api.anthropic.com/v1/messages", headers=headers, json=payload, timeout=timeout_sec)
+            status, text_out, usage, stop_reason, resp_headers = _claude_stream(payload, headers, timeout_sec)
             rate_limiter.record_request_duration(time.monotonic() - start_gen_t)
-            if resp.status_code == 400 and use_prompt_cache and "cache_control" in resp.text.lower():
-                use_prompt_cache = False
-                continue
-            if resp.status_code in (429, 500, 502, 503, 529):
-                if retry_after_api_error(f"HTTP {resp.status_code}", attempt, max_retries, resp.text, resp.headers.get("retry-after")):
+            if status == 400:
+                low = text_out.lower()
+                if use_prompt_cache and "cache_control" in low:
+                    use_prompt_cache = False
+                    continue
+                if out_tokens > FALLBACK_OUTPUT_TOKENS and "max_tokens" in low:
+                    out_tokens = FALLBACK_OUTPUT_TOKENS
+                    _log_warn(f"'{model}' rejected {MAX_OUTPUT_TOKENS:,} output tokens", f"Retrying with {out_tokens:,}.")
+                    continue
+                if use_schema and is_schema_rejection(text_out):
+                    disable_structured_output(model, text_out)
+                    continue
+            if status in (429, 500, 502, 503, 529):
+                if retry_after_api_error(f"HTTP {status}", attempt, max_retries, text_out, resp_headers.get("retry-after")):
                     continue
                 return None
-            resp.raise_for_status()
-            body = resp.json()
-            usage = body.get("usage", {})
+            if status != 200:
+                raise RuntimeError(f"HTTP {status}: {text_out[:300]}")
+            if stop_reason == "refusal":
+                LAST_API_ERROR = "Claude declined to answer this request (stop_reason=refusal)"
+                _log_err("Claude declined this request", "Try another model for this article.")
+                return None
             cache_read = usage.get("cache_read_input_tokens", 0) or 0
             actual_tok = (
                 (usage.get("input_tokens", 0) or 0)
@@ -2270,10 +2531,9 @@ def process_batch_with_claude(api_key: str, model: str, batch: List[Tuple[Path, 
             )
             if actual_tok > 0:
                 rate_limiter.update_actual_tokens(actual_tok, est_tokens)
-            text_out = "".join(b.get("text", "") for b in body.get("content", []) if b.get("type") == "text")
-            parsed = parse_model_output(text_out, body.get("stop_reason") == "max_tokens")
+            parsed = parse_model_output(text_out, stop_reason == "max_tokens")
             if parsed is None:
-                raise ValueError(f"Unterminated/invalid JSON response (stop_reason={body.get('stop_reason')})")
+                raise ValueError(f"Unterminated/invalid JSON response (stop_reason={stop_reason})")
             cache_note = f" · cache hit: {cache_read:,} tok" if cache_read > 0 else ""
             _log_ok(f"AI response received ({len(text_out) / 1024.0:.1f} KB in {time.monotonic() - start_gen_t:.1f}s{cache_note})")
             return parsed
@@ -2284,10 +2544,10 @@ def process_batch_with_claude(api_key: str, model: str, batch: List[Tuple[Path, 
     return None
 
 
-def process_batch_with_openai(api_key: str, model: str, batch: List[Tuple[Path, List[Path]]], system_prompt: str, rate_limiter: RateLimiter, base_url: str = "https://api.openai.com/v1", timeout_sec: int = 300, max_retries: int = 4, prefer_text_pdf: bool = False, extra_instruction: str = "") -> Optional[Dict[str, Any]]:
+def process_batch_with_openai(api_key: str, model: str, batch: List[Tuple[Path, List[Path]]], system_prompt: str, rate_limiter: RateLimiter, base_url: str = "https://api.openai.com/v1", timeout_sec: int = 300, max_retries: int = 4, prefer_text_pdf: bool = False, extra_instruction: str = "", response_schema: Optional[Dict[str, Any]] = None, review_mode: bool = False, allow_json_schema: bool = False) -> Optional[Dict[str, Any]]:
     global LAST_API_ERROR
     _log_step("Step 1/3 · Preparing", f"Preparing {len(batch)} article package(s)...")
-    full_instruction = build_batch_instruction(batch, system_prompt) + extra_instruction
+    full_instruction = build_batch_instruction(batch, system_prompt, review_mode=review_mode) + extra_instruction
 
     def _build_blocks(use_text_pdf: bool) -> List[Dict[str, Any]]:
         blocks: List[Dict[str, Any]] = []
@@ -2306,6 +2566,9 @@ def process_batch_with_openai(api_key: str, model: str, batch: List[Tuple[Path, 
 
     use_text_mode = prefer_text_pdf
     use_json_format = not any(k in model.lower() for k in ("o1", "o3", "o4", "reasoner", "reasoning", "r1", ":free"))
+    # Non-strict json_schema: strict mode would force every column to be written, against the
+    # "omit NaN columns" rule that keeps answers short. Endpoints that refuse it fall back to json_object.
+    use_json_schema = use_json_format and allow_json_schema and bool(response_schema) and structured_output_allowed(model)
     est_tokens = estimate_batch_tokens(batch, full_instruction)
     endpoint = base_url.rstrip("/") + "/chat/completions"
     headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
@@ -2321,7 +2584,9 @@ def process_batch_with_openai(api_key: str, model: str, batch: List[Tuple[Path, 
         payload: Dict[str, Any] = {"model": model, "messages": [{"role": "user", "content": _build_blocks(use_text_mode)}]}
         if not any(k in model.lower() for k in ("o1", "o3", "o4", "reasoner", "reasoning", "r1")):
             payload["temperature"] = 0.0
-        if use_json_format:
+        if use_json_schema:
+            payload["response_format"] = {"type": "json_schema", "json_schema": {"name": "aldet_extraction", "schema": response_schema, "strict": False}}
+        elif use_json_format:
             payload["response_format"] = {"type": "json_object"}
         try:
             start_gen_t = time.monotonic()
@@ -2329,9 +2594,16 @@ def process_batch_with_openai(api_key: str, model: str, batch: List[Tuple[Path, 
             resp = requests.post(endpoint, headers=headers, json=payload, timeout=timeout_sec)
             rate_limiter.record_request_duration(time.monotonic() - start_gen_t)
             if resp.status_code in (400, 422):
+                if use_json_schema and is_schema_rejection(resp.text):
+                    use_json_schema = False
+                    disable_structured_output(model, resp.text)
+                    continue
                 if not use_text_mode:
                     use_text_mode = True
                     _log_warn("PDF Attachment Not Supported by Endpoint", "Automatically switching to extracted-text mode and retrying...")
+                    continue
+                if use_json_schema:
+                    use_json_schema = False
                     continue
                 if use_json_format:
                     use_json_format = False
@@ -2365,13 +2637,20 @@ def process_batch_with_openai(api_key: str, model: str, batch: List[Tuple[Path, 
     return None
 
 
-def process_batch(provider: str, api_key: str, gemini_client: Any, model: str, batch: List[Tuple[Path, List[Path]]], system_prompt: str, rate_limiter: RateLimiter, base_url: str = "", timeout_sec: int = 300, fallback_models: Optional[List[str]] = None, extra_instruction: str = "") -> Optional[Dict[str, Any]]:
+def process_batch(provider: str, api_key: str, gemini_client: Any, model: str, batch: List[Tuple[Path, List[Path]]], system_prompt: str, rate_limiter: RateLimiter, base_url: str = "", timeout_sec: int = 300, fallback_models: Optional[List[str]] = None, extra_instruction: str = "", schema_key: str = "main", review_mode: bool = False, stop_run_when_exhausted: bool = True) -> Optional[Dict[str, Any]]:
+    """One AI call for a batch, trying the backup models in turn.
+
+    schema_key picks the response schema ('main', 'continuation', 'review'). stop_run_when_exhausted=False
+    is for optional calls (second extractor): their models running out of quota must not end the run.
+    """
     global LAST_USED_MODEL
+    response_schema = RESPONSE_SCHEMAS.get(schema_key)
     models_to_try = [model] + [m for m in (fallback_models or []) if m and m != model]
     active_models = [m for m in models_to_try if m not in EXHAUSTED_MODELS]
     if not active_models:
-        rate_limiter.state["requests_today"] = rate_limiter.daily_limit
-        rate_limiter.save_state()
+        if stop_run_when_exhausted:
+            rate_limiter.state["requests_today"] = rate_limiter.daily_limit
+            rate_limiter.save_state()
         return None
     for idx, current_model in enumerate(active_models):
         if PAUSE_REQUESTED:
@@ -2379,16 +2658,16 @@ def process_batch(provider: str, api_key: str, gemini_client: Any, model: str, b
         if idx > 0 or current_model != model:
             _log_warn(f"Using Backup Model '{current_model}'", "Rolling over to a backup model with separate quota/capacity.")
         if provider == "gemini":
-            result = process_batch_with_gemini(gemini_client, current_model, batch, system_prompt, rate_limiter, extra_instruction=extra_instruction)
+            result = process_batch_with_gemini(gemini_client, current_model, batch, system_prompt, rate_limiter, extra_instruction=extra_instruction, response_schema=response_schema, review_mode=review_mode)
         elif provider == "claude":
-            result = process_batch_with_claude(api_key, current_model, batch, system_prompt, rate_limiter, timeout_sec=timeout_sec, extra_instruction=extra_instruction)
+            result = process_batch_with_claude(api_key, current_model, batch, system_prompt, rate_limiter, timeout_sec=timeout_sec, extra_instruction=extra_instruction, response_schema=response_schema, review_mode=review_mode)
         else:
             url = base_url or PROVIDER_DEFAULT_URLS.get(provider, "https://api.openai.com/v1")
-            result = process_batch_with_openai(api_key, current_model, batch, system_prompt, rate_limiter, base_url=url, timeout_sec=timeout_sec, prefer_text_pdf=(provider in ("deepseek", "custom")), extra_instruction=extra_instruction)
+            result = process_batch_with_openai(api_key, current_model, batch, system_prompt, rate_limiter, base_url=url, timeout_sec=timeout_sec, prefer_text_pdf=(provider in ("deepseek", "custom")), extra_instruction=extra_instruction, response_schema=response_schema, review_mode=review_mode, allow_json_schema=(provider in ("openai", "openrouter")))
         if result is not None:
             LAST_USED_MODEL = f"{provider} / {current_model}"
             return result
-    if all(m in EXHAUSTED_MODELS for m in models_to_try):
+    if stop_run_when_exhausted and all(m in EXHAUSTED_MODELS for m in models_to_try):
         rate_limiter.state["requests_today"] = rate_limiter.daily_limit
         rate_limiter.save_state()
     return None
@@ -2519,6 +2798,46 @@ def update_summary_sheet(wb: openpyxl.Workbook) -> None:
                 pct = round((filled / n_records) * 100.0, 1) if n_records > 0 else 0.0
                 col_stats.append((cname, filled, missing, pct))
 
+    def _count_values(sheet_name: str, header: str) -> Dict[str, int]:
+        out: Dict[str, int] = {}
+        if sheet_name not in wb.sheetnames:
+            return out
+        ws_c = wb[sheet_name]
+        hdrs = [c.value for c in ws_c[1]] if ws_c.max_row >= 1 else []
+        if header not in hdrs:
+            return out
+        ci = hdrs.index(header) + 1
+        for r in range(2, ws_c.max_row + 1):
+            v = str(ws_c.cell(r, ci).value or "").strip()
+            if v and not is_missing_val(v):
+                out[v] = out.get(v, 0) + 1
+        return out
+
+    def _fmt_counts(counts: Dict[str, int]) -> str:
+        return " | ".join(f"{k}: {v}" for k, v in sorted(counts.items(), key=lambda x: -x[1])) or "Not available"
+
+    qa_counts = _count_values("Database", "QA_Status")
+    check_counts = _count_values("Evidence", "Auto_Check")
+    resolution_counts = _count_values("Quality_Checks", "Resolution")
+    dual_compared = dual_agreed = 0
+    if "Screening" in wb.sheetnames:
+        ws_s2 = wb["Screening"]
+        h2 = [c.value for c in ws_s2[1]]
+        if "Dual_Cells_Compared" in h2 and "Dual_Cells_Agreed" in h2 and "Document_Type" in h2:
+            ci_c, ci_a, ci_t = h2.index("Dual_Cells_Compared") + 1, h2.index("Dual_Cells_Agreed") + 1, h2.index("Document_Type") + 1
+            for r in range(2, ws_s2.max_row + 1):
+                if "supplementary" in str(ws_s2.cell(r, ci_t).value or "").lower():
+                    continue
+                try:
+                    dual_compared += int(float(ws_s2.cell(r, ci_c).value))
+                    dual_agreed += int(float(ws_s2.cell(r, ci_a).value))
+                except (TypeError, ValueError):
+                    pass
+    try:
+        feedback = audit_feedback(wb)
+    except Exception:
+        feedback = {}
+
     audit_total, audit_verified, audit_divergent = 0, 0, 0
     if "Audit" in wb.sheetnames:
         ws_aud = wb["Audit"]
@@ -2545,12 +2864,36 @@ def update_summary_sheet(wb: openpyxl.Workbook) -> None:
         ["Pending Articles", cat_counts["Pending"], "Requires human eligibility review", "Screening sheet"],
         ["Total Records Extracted", n_records, "Total rows in Database", "Database sheet"],
         ["Human Audit Sample", audit_total, f"Verified: {audit_verified} | Divergent: {audit_divergent} | Pending: {max(0, audit_total - audit_verified - audit_divergent)}", "Audit sheet"],
-        ["", "", "", ""],
-        ["Column_Name", "Filled_Rows", "Missing_NaN_Rows", "Completeness (%)"],
+        ["Record Quality Status", sum(qa_counts.values()), _fmt_counts(qa_counts), "OK = no issue · REVIEWED = issues decided by the AI review · FLAGGED = needs a human"],
+        ["Evidence Source Check", sum(check_counts.values()), _fmt_counts(check_counts), "Excerpts and values looked up in the cited files (Evidence sheet)"],
+        ["Automatic Check Issues", sum(resolution_counts.values()), _fmt_counts(resolution_counts), "Quality_Checks sheet"],
+        ["Double Extraction Agreement", f"{100.0 * dual_agreed / dual_compared:.1f}%" if dual_compared else "Not used",
+         f"{dual_agreed} of {dual_compared} values identical between the two extractors" if dual_compared else "Enable a second model in Run Extraction",
+         "Percent agreement before review (Screening sheet)"],
     ]:
         ws_sum.append(row)
+    reviewed = feedback.get("reviewed", 0)
+    if reviewed:
+        ws_sum.append(["Audit Accuracy (all audited rows)", f"{100.0 * feedback['verified'] / reviewed:.1f}%",
+                       f"{feedback['verified']} of {reviewed} audited rows verified without errors", "Audit sheet (VERIFIED / DIVERGENT)"])
+        if feedback.get("random_reviewed"):
+            ws_sum.append(["Audit Accuracy (random sample)", f"{100.0 * feedback['random_verified'] / feedback['random_reviewed']:.1f}%",
+                           f"{feedback['random_verified']} of {feedback['random_reviewed']} randomly sampled rows",
+                           "Unbiased estimate of the error rate"])
+        for model_name, (m_ok, m_n) in sorted(feedback.get("by_model", {}).items(), key=lambda x: -x[1][1]):
+            ws_sum.append([f"Audit Accuracy · {model_name}", f"{100.0 * m_ok / m_n:.1f}%", f"{m_ok} of {m_n} audited rows", "Compare models / prompts"])
+    ws_sum.append(["", "", "", ""])
+    by_column = feedback.get("by_column", {})
+    col_header = ["Column_Name", "Filled_Rows", "Missing_NaN_Rows", "Completeness (%)"]
+    if by_column:
+        col_header += ["Audit_Errors", "Audit_Accuracy (%)"]
+    ws_sum.append(col_header)
     for cname, filled, missing, pct in col_stats:
-        ws_sum.append([cname, filled, missing, pct])
+        row = [cname, filled, missing, pct]
+        if by_column:
+            n_err = by_column.get(cname, 0)
+            row += [n_err, round(100.0 * (1.0 - n_err / float(feedback["column_reviewed"])), 1) if feedback.get("column_reviewed") else "NaN"]
+        ws_sum.append(row)
 
 
 def style_workbook(wb: openpyxl.Workbook) -> None:
@@ -2574,7 +2917,7 @@ def style_workbook(wb: openpyxl.Workbook) -> None:
     rose_font = Font(name="Calibri", size=10, bold=True, color="9C0006")
     db_hdr_fill = PatternFill(start_color="1F4E78", end_color="1F4E78", fill_type="solid")
     audit_suffix_set = set(AUDIT_COLUMNS)
-    wrap_keywords = ("title", "summary", "notes", "definition", "excerpt", "justification", "issues", "description", "discrepancies", "corrected")
+    wrap_keywords = ("title", "summary", "notes", "definition", "excerpt", "justification", "issues", "description", "discrepancies", "corrected", "flags", "detail", "auto_check_note")
 
     for sheet in wb.worksheets:
         tab_hex, hdr_hex = SHEET_THEMES.get(sheet.title, ("1F4E78", "1F4E78"))
@@ -2610,13 +2953,15 @@ def style_workbook(wb: openpyxl.Workbook) -> None:
                 if val_str == "NaN" or val is None:
                     cell.font = nan_font
                     cell.alignment = Alignment(horizontal="center", vertical="center")
-                elif val_up in ("INCLUDED", "COMPLETE", "VERIFIED", "YES"):
+                elif val_up in ("INCLUDED", "COMPLETE", "VERIFIED", "YES", "OK", "CONFIRMED"):
                     cell.fill, cell.font = fill_green, green_font
                     cell.alignment = Alignment(horizontal="center", vertical="center")
-                elif val_up in ("PENDING", "PENDING_HUMAN", "PARTIAL", "NOT_DEFINED"):
+                elif val_up in ("PENDING", "PENDING_HUMAN", "PARTIAL", "NOT_DEFINED", "REVIEWED", "CORRECTED", "SET_TO_NAN",
+                                "OK_OTHER_PAGE", "VALUE_ON_PAGE", "EXCERPT_NOT_FOUND", "NO_TEXT_LAYER", "NOT_REVIEWED", "NOT_REVIEWED_LIMIT"):
                     cell.fill, cell.font = fill_amber, amber_font
                     cell.alignment = Alignment(horizontal="center", vertical="center")
-                elif val_up in ("DUPLICATE", "OUT OF SCOPE", "FAILED", "DIVERGENT", "CONFLICT"):
+                elif val_up in ("DUPLICATE", "OUT OF SCOPE", "FAILED", "DIVERGENT", "CONFLICT", "FLAGGED", "NOT_FOUND",
+                                "VALUE_NOT_IN_SOURCE", "FILE_NOT_FOUND") or val_up.endswith(("_STILL_INVALID", "_UNSUPPORTED")):
                     cell.fill, cell.font = fill_rose, rose_font
                     cell.alignment = Alignment(horizontal="center", vertical="center")
                 elif hdr_low.endswith("_id") or hdr_low == "database_row":
@@ -2659,6 +3004,18 @@ def ensure_local_dictionary(wb: openpyxl.Workbook, database_headers: List[Any]) 
         existing.add(col)
 
 
+def ensure_headers(ws: Any, wanted: List[str]) -> List[Any]:
+    """Adds the missing columns to a sheet created by an older ALDET (earlier rows get NaN)."""
+    headers = [c.value for c in ws[1]]
+    for name in wanted:
+        if name not in headers:
+            headers.append(name)
+            ws.cell(row=1, column=len(headers), value=name)
+            for prev_r in range(2, ws.max_row + 1):
+                ws.cell(row=prev_r, column=len(headers), value="NaN")
+    return headers
+
+
 class ExcelManager:
     def __init__(self, excel_path: str = EXCEL_OUTPUT):
         self.excel_path = Path(excel_path)
@@ -2671,13 +3028,13 @@ class ExcelManager:
             ws_base = wb.active
             ws_base.title = "Database"
             base_hdrs = list(CANONICAL_HEADERS_DATABASE)
-            if "Extraction_Model" not in base_hdrs:
-                base_hdrs.append("Extraction_Model")
+            base_hdrs += [c for c in DATABASE_APP_COLUMNS if c not in base_hdrs]
             ws_base.append(base_hdrs)
             wb.create_sheet("Dictionary").append(HEADERS_DICTIONARY)
             ensure_local_dictionary(wb, base_hdrs)
             wb.create_sheet("Screening").append(HEADERS_SCREENING)
             wb.create_sheet("Evidence").append(HEADERS_EVIDENCE)
+            wb.create_sheet("Quality_Checks").append(HEADERS_QUALITY)
             update_summary_sheet(wb)
             style_workbook(wb)
             safe_save_workbook(wb, self.excel_path)
@@ -2762,16 +3119,20 @@ class ExcelManager:
                     for c, v in first_vals.items():
                         if is_missing_val(raw_r.get(c)):
                             raw_r[c] = v
-            for raw_r in raw_records:
+            records, id_rec_map, label_rec_map = [], {}, {}
+            for idx, raw_r in enumerate(raw_records, 1):
+                expand_extra_columns(raw_r)
+                old_r_id = str(raw_r.get("Record_ID", "")).strip()
+                label = _record_label(raw_r)
                 if "Record_Label" not in CANONICAL_HEADERS_DATABASE:
                     raw_r.pop("Record_Label", None)
-
-            records, id_rec_map = [], {}
-            for idx, raw_r in enumerate(raw_records, 1):
-                old_r_id = str(raw_r.get("Record_ID", "")).strip()
+                for k in [k for k in raw_r if k.startswith("_")]:
+                    raw_r.pop(k, None)
                 san = sanitize_record(raw_r, canonical_article_id, idx)
                 if old_r_id:
                     id_rec_map[old_r_id] = san["Record_ID"]
+                if label:
+                    label_rec_map[label] = san["Record_ID"]
                 records.append(san)
 
             identified = max(_to_int(extraction_result.get("_identified")), _to_int(main_scr.get("Records_Identified")))
@@ -2786,12 +3147,17 @@ class ExcelManager:
                 pending_issues = note if str(pending_issues).strip() in ("", "None", "NaN") else f"{pending_issues}; {note}"
 
             ws_scr = wb["Screening"]
-            headers_scr = [c.value for c in ws_scr[1]]
-            if "Extraction_Model" not in headers_scr:
-                headers_scr.append("Extraction_Model")
-                ws_scr.cell(row=1, column=len(headers_scr), value="Extraction_Model")
-                for prev_r in range(2, ws_scr.max_row + 1):
-                    ws_scr.cell(row=prev_r, column=len(headers_scr), value="NaN")
+            headers_scr = ensure_headers(ws_scr, HEADERS_SCREENING)
+            dual = extraction_result.get("_dual") or {}
+            q_rows = extraction_result.get("_quality_rows") or []
+            n_open = sum(1 for r in q_rows if r["Resolution"].startswith("NOT_REVIEWED") or r["Resolution"].endswith(("_STILL_INVALID", "_UNSUPPORTED")))
+            q_parts = []
+            if dual.get("compared"):
+                q_parts.append(f"Double extraction: {dual['agreed']}/{dual['compared']} values agree ({100.0 * dual['agreed'] / dual['compared']:.1f}%)")
+            if q_rows:
+                q_parts.append(f"{len(q_rows)} issue(s) found by the automatic checks, {n_open} left for human review")
+            elif records:
+                q_parts.append("No issue found by the automatic checks")
             main_scr.update({
                 "Filename": main_path.name,
                 "Document_ID": canonical_article_id,
@@ -2810,6 +3176,10 @@ class ExcelManager:
                 "Records_Extracted": len(records),
                 "Extraction_Model": model_label,
                 "Pending_Issues": pending_issues,
+                "Second_Extractor": dual.get("model") or "NaN",
+                "Dual_Cells_Compared": dual.get("compared", "NaN") if dual else "NaN",
+                "Dual_Cells_Agreed": dual.get("agreed", "NaN") if dual else "NaN",
+                "Quality_Summary": " · ".join(q_parts) or "NaN",
             })
             ws_scr.append([sanitize_spreadsheet_cell(main_scr.get(h, "NaN")) if not is_missing_val(main_scr.get(h)) else "NaN" for h in headers_scr])
 
@@ -2836,17 +3206,12 @@ class ExcelManager:
                 ws_scr.append([sanitize_spreadsheet_cell(supp_entry.get(h, "NaN")) for h in headers_scr])
 
             ws_base = wb["Database"]
-            headers_base = [c.value for c in ws_base[1]]
-            if "Extraction_Model" not in headers_base:
-                headers_base.append("Extraction_Model")
-                ws_base.cell(row=1, column=len(headers_base), value="Extraction_Model")
-                for prev_r in range(2, ws_base.max_row + 1):
-                    ws_base.cell(row=prev_r, column=len(headers_base), value="NaN")
+            headers_base = ensure_headers(ws_base, DATABASE_APP_COLUMNS)
             if records:
                 if AUTO_CREATE_NEW_COLUMNS:
                     for rec in records:
                         for k in rec.keys():
-                            if k not in headers_base:
+                            if k not in headers_base and k not in ("QA_Status", "QA_Flags"):
                                 headers_base.append(k)
                                 ws_base.cell(row=1, column=len(headers_base), value=sanitize_spreadsheet_cell(k))
                                 for prev_r in range(2, ws_base.max_row + 1):
@@ -2875,20 +3240,39 @@ class ExcelManager:
             ensure_local_dictionary(wb, [c.value for c in wb["Database"][1]])
 
             ws_evid = wb["Evidence"]
-            headers_evid = [c.value for c in ws_evid[1]]
+            headers_evid = ensure_headers(ws_evid, HEADERS_EVIDENCE)
             evid_entries = extraction_result.get("Evidence", [])
+            removed_labels = set(extraction_result.get("_removed_labels") or [])
             if isinstance(evid_entries, list) and not duplicate_of_id:
                 next_ev = ws_evid.max_row
                 for ev in evid_entries:
+                    if not isinstance(ev, dict):
+                        continue
+                    label = _record_label(ev)
+                    if label and label in removed_labels:
+                        continue  # evidence of a record the review removed
+                    old_r = str(ev.get("Record_ID", "")).strip()
+                    ev["Record_ID"] = label_rec_map.get(label) or id_rec_map.get(old_r) or old_r or "NaN"
                     ev["Evidence_ID"] = f"EV-{next_ev:04d}"
                     next_ev += 1
                     ev["Article_ID"] = canonical_article_id
-                    old_r = str(ev.get("Record_ID", "")).strip()
-                    if old_r in id_rec_map:
-                        ev["Record_ID"] = id_rec_map[old_r]
                     if is_missing_val(ev.get("Filename")):
                         ev["Filename"] = main_path.name
+                    if is_missing_val(ev.get("Verification_Status")):
+                        ev["Verification_Status"] = "PENDING"
                     ws_evid.append([sanitize_spreadsheet_cell(ev.get(h, "NaN")) if not is_missing_val(ev.get(h)) else "NaN" for h in headers_evid])
+
+            if q_rows and records and not duplicate_of_id:
+                if "Quality_Checks" not in wb.sheetnames:
+                    wb.create_sheet("Quality_Checks").append(HEADERS_QUALITY)
+                ws_q = wb["Quality_Checks"]
+                headers_q = ensure_headers(ws_q, HEADERS_QUALITY)
+                next_q = ws_q.max_row
+                for row in q_rows:
+                    row = dict(row, Check_ID=f"QC-{next_q:04d}", Article_ID=canonical_article_id,
+                               Record_ID=label_rec_map.get(row["Record_Label"], "removed" if row["Resolution"] == "REMOVED" else "NaN"))
+                    next_q += 1
+                    ws_q.append([sanitize_spreadsheet_cell(row.get(h, "NaN")) if not is_missing_val(row.get(h)) else "NaN" for h in headers_q])
 
             update_summary_sheet(wb)
             style_workbook(wb)
@@ -3092,11 +3476,649 @@ def complete_missing_records(pdata: Dict[str, Any], main_path: Path, call_ai: An
     return pdata
 
 
+# ==============================================================================
+# QUALITY CHECKS
+# 1. Source check (local, no AI): is each Evidence excerpt really in the cited file and page,
+#    and is the extracted value really in it?
+# 2. Validation rules (local, no AI): types, plausible ranges, Yes/No, DOI format.
+# 3. Double extraction (optional): a second model extracts the article independently and
+#    the two answers are compared cell by cell.
+# 4. Review (optional, at most ONE extra request per article, only when a check failed): the AI
+#    re-reads the article and decides every flagged value; the outcome goes to Quality_Checks.
+# ==============================================================================
+MAX_REVIEW_ISSUES = 40
+QUALITY_SKIP_COLUMNS = {
+    "Article_ID", "Record_ID", "Record_Label", "Source_File", "Supplements_Consulted", "Extraction_Model",
+    "Verification_Status", "Outcome_Criterion", "Standardized_Primary_Outcome", "Standardized_Outcome",
+    "Pending_Issues", "Notes", "QA_Status", "QA_Flags", "Extra_Columns",
+}
+ISSUE_PRIORITY = {"DUAL_DISAGREEMENT": 0, "ONLY_IN_SECOND": 1, "ONLY_IN_FIRST": 1, "RULE_VIOLATION": 2, "VALUE_NOT_IN_SOURCE": 3}
+REVIEW_TRIGGER_CHECKS = {"NOT_FOUND", "VALUE_NOT_IN_SOURCE"}
+NUMBER_RE = re.compile(r"(?<![\w.])[-−]?\d+(?:[.,]\d+)*")
+CHANGE_WORDS = ("change", "increase", "decrease", "reduction", "difference", "growth", "delta", "gain", "loss", "variation", "relative")
+NONNEG_WORDS = ("time", "duration", "concentration", "mass", "weight", "volume", "size", "diameter", "density", "viscosity",
+                "count", "dose", "dosage", "sample_size", "replicate", "yield", "age", "length", "width", "thickness", "area", "number_of")
+INTEGER_WORDS = ("sample_size", "n_replicates", "replicates", "count", "number_of")
+YES_NO_VALUES = {"yes", "no", "y", "n", "true", "false", "sim", "nao", "si"}
+_PAGE_CACHE: Dict[str, List[Dict[str, Any]]] = {}
+
+
+def _match_norm(text: Any) -> str:
+    s = unicodedata.normalize("NFKD", str(text or ""))
+    s = "".join(ch for ch in s if not unicodedata.combining(ch)).lower()
+    return re.sub(r"[^a-z0-9]+", " ", s).strip()
+
+
+def numbers_in(text: Any) -> List[float]:
+    """Numbers written in a text; '1,5' is read as 1.5 and '1,500' as both 1.5 and 1500."""
+    out: List[float] = []
+    for m in NUMBER_RE.finditer(str(text or "").replace("−", "-")):
+        tok = m.group(0)
+        cands = {tok.replace(",", "")}
+        if tok.count(",") == 1 and "." not in tok:
+            cands.add(tok.replace(",", "."))
+        for c in cands:
+            try:
+                out.append(float(c))
+            except ValueError:
+                pass
+    return out
+
+
+def _num_key(v: float) -> float:
+    return round(v, 6)
+
+
+def _trigrams(norm_text: str) -> set:
+    w = norm_text.split()
+    return {" ".join(w[i:i + 3]) for i in range(len(w) - 2)}
+
+
+def document_pages(path: Path) -> List[Dict[str, Any]]:
+    """Text of each page of a PDF (or of the whole document for other formats): normalized text,
+    word trigrams and the numbers it contains. Cached per file, so checks cost nothing extra."""
+    key = str(path.resolve())
+    if key in _PAGE_CACHE:
+        return _PAGE_CACHE[key]
+    raw_pages: List[str] = []
+    ext = path.suffix.lower()
+    try:
+        if ext == ".pdf":
+            cache_file = PDF_CACHE_DIR / f"{_compute_file_sha256(path)}_pages_v1.json"
+            if cache_file.exists():
+                raw_pages = json.loads(cache_file.read_text(encoding="utf-8"))
+            else:
+                raw_pages = [(pg.extract_text() or "") for pg in PdfReader(str(path)).pages]
+                try:
+                    PDF_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+                    cache_file.write_text(json.dumps(raw_pages, ensure_ascii=False), encoding="utf-8")
+                except OSError:
+                    pass
+        elif ext not in (".png", ".jpg", ".jpeg", ".tif", ".tiff"):
+            raw_pages = [extract_text_from_non_pdf(path, max_chars=4_000_000)]
+    except Exception:
+        raw_pages = []
+    pages = []
+    for raw in raw_pages:
+        joined = re.sub(r"(\w)-\s*\n\s*(\w)", r"\1\2", raw or "")  # undo end-of-line hyphenation
+        norm = _match_norm(joined)
+        pages.append({"norm": norm, "trigrams": None, "numbers": {_num_key(v) for v in numbers_in(joined)}})
+    _PAGE_CACHE[key] = pages
+    return pages
+
+
+def _excerpt_pages(pages: List[Dict[str, Any]], excerpt: str) -> List[int]:
+    """1-based pages that contain the excerpt (verbatim, or 60% of its word trigrams for PDF layout noise)."""
+    norm = _match_norm(excerpt)
+    if len(norm) < 12:
+        return []
+    exact = [i + 1 for i, pg in enumerate(pages) if norm in pg["norm"]]
+    if exact:
+        return exact
+    tri = _trigrams(norm)
+    if len(tri) < 3:
+        return []
+    found = []
+    for i, pg in enumerate(pages):
+        if pg["trigrams"] is None:
+            pg["trigrams"] = _trigrams(pg["norm"])
+        if len(tri & pg["trigrams"]) / float(len(tri)) >= 0.6:
+            found.append(i + 1)
+    return found
+
+
+def _first_int(text: Any) -> Optional[int]:
+    m = re.search(r"\d+", str(text or ""))
+    return int(m.group(0)) if m else None
+
+
+def resolve_source_file(filename: Any, files: List[Path]) -> Optional[Path]:
+    name = str(filename or "").strip()
+    if not name or is_missing_val(name):
+        return files[0] if files else None
+    for f in files:
+        if f.name == name or sanitize_filename_for_upload(f.name) == name:
+            return f
+    low = _match_norm(Path(name).stem)
+    for f in files:
+        if low and (low in _match_norm(f.stem) or _match_norm(f.stem) in low):
+            return f
+    return None
+
+
+def check_evidence(ev: Dict[str, Any], files: List[Path]) -> Tuple[str, str]:
+    """Checks one Evidence entry against the file it cites. Returns (Auto_Check, note)."""
+    value_text = ev.get("Original_Value") if not is_missing_val(ev.get("Original_Value")) else ev.get("Recorded_Value")
+    if is_missing_val(value_text):
+        return "SKIPPED", "No value recorded (missing value)"
+    path = resolve_source_file(ev.get("Filename"), files)
+    if path is None:
+        return "FILE_NOT_FOUND", f"The cited file '{ev.get('Filename')}' is not among this article's files"
+    pages = document_pages(path)
+    if not pages or sum(len(pg["norm"]) for pg in pages) < 200:
+        return "NO_TEXT_LAYER", "The file has no readable text (scanned or image): check by hand"
+    source = str(ev.get("Value_Source") or "").upper()
+    values = numbers_in(value_text)
+    check_value = bool(values) and source not in ("CALCULATED", "DIGITIZED")
+    stated = _first_int(ev.get("PDF_Page")) if len(pages) > 1 else None
+    found = _excerpt_pages(pages, str(ev.get("Short_Excerpt") or ""))
+
+    def has_value(numset: set) -> bool:
+        return any(_num_key(v) in numset or _num_key(abs(v)) in numset for v in values)
+
+    if found:
+        where = ", ".join(str(p) for p in found[:5])
+        if check_value:
+            excerpt_nums = {_num_key(v) for v in numbers_in(ev.get("Short_Excerpt"))}
+            if not has_value(excerpt_nums) and not any(has_value(pages[p - 1]["numbers"]) for p in found):
+                return "VALUE_NOT_IN_SOURCE", f"Excerpt found (page {where}) but the value '{value_text}' is not in it"
+        if stated is None or stated in found:
+            return "OK", f"Excerpt found{'' if len(pages) == 1 else f' on page {where}'}"
+        return "OK_OTHER_PAGE", f"Excerpt found on page {where}, not on the cited page {stated}"
+    if check_value:
+        value_pages = [i + 1 for i, pg in enumerate(pages) if has_value(pg["numbers"])]
+        if stated is not None and stated in value_pages:
+            return "VALUE_ON_PAGE", "Excerpt not found verbatim, but the value is on the cited page"
+        if value_pages:
+            return "EXCERPT_NOT_FOUND", f"Excerpt not found; the value appears on page(s) {', '.join(str(p) for p in value_pages[:6])}"
+        return "NOT_FOUND", f"Neither the excerpt nor the value '{value_text}' was found in '{path.name}'"
+    if is_missing_val(ev.get("Short_Excerpt")):
+        return "NO_EXCERPT", "No excerpt given"
+    return "EXCERPT_NOT_FOUND", "Excerpt not found in the file"
+
+
+def _unit_of(col: str) -> str:
+    m = re.search(r"\(([^()]*)\)\s*$", col)
+    return m.group(1).strip().lower() if m else ""
+
+
+def check_value_rules(col: str, val: Any) -> Optional[str]:
+    """Local validation rule broken by one Database value, or None."""
+    if is_missing_val(val) or col in QUALITY_SKIP_COLUMNS:
+        return None
+    sval = str(val).strip()
+    low = col.lower()
+    kind = COLUMN_KINDS.get(col, "text")
+    if low == "doi":
+        return None if re.search(r"10\.\d{4,9}/\S+", sval) else f"'{sval}' does not look like a DOI (10.xxxx/...)"
+    if kind == "yesno":
+        return None if _match_norm(sval) in YES_NO_VALUES else f"expected Yes or No, got '{sval[:60]}'"
+    if kind != "number":
+        return None
+    nums = numbers_in(sval)
+    if not nums:
+        return f"expected a number, got '{sval[:60]}'"
+    v = nums[0]
+    unit = _unit_of(col)
+    is_change = any(w in low for w in CHANGE_WORDS)
+    if low in ("year", "publication_year") or low.endswith("_year"):
+        this_year = datetime.date.today().year
+        if not (1800 <= v <= this_year + 1) or v != int(v):
+            return f"year {sval} is not plausible (1800-{this_year + 1})"
+        return None
+    if re.search(r"(^|[^a-z])ph([^a-z]|$)", low) and not is_change and not (0 <= v <= 14):
+        return f"pH {sval} is outside 0-14"
+    if "%" in unit and not is_change and not (0 <= v <= 100):
+        return f"{sval}% is outside 0-100"
+    if unit == "k" and v <= 0:
+        return f"{sval} K is not a valid absolute temperature"
+    if not is_change and any(w in low for w in NONNEG_WORDS) and v < 0:
+        return f"negative value {sval} for a quantity that cannot be negative"
+    if any(w in low for w in INTEGER_WORDS) and v != int(v):
+        return f"{sval} should be a whole number"
+    return None
+
+
+def _values_agree(col: str, a: Any, b: Any) -> bool:
+    ma, mb = is_missing_val(a), is_missing_val(b)
+    if ma or mb:
+        return ma and mb
+    na, nb = numbers_in(a), numbers_in(b)
+    if COLUMN_KINDS.get(col) == "number" and na and nb:
+        return len(na) == len(nb) and all(abs(x - y) <= max(1e-9, 1e-3 * max(abs(x), abs(y))) for x, y in zip(na, nb))
+    ta, tb = _match_norm(a), _match_norm(b)
+    if ta == tb:
+        return True
+    wa, wb = set(ta.split()), set(tb.split())
+    return bool(wa | wb) and len(wa & wb) / float(len(wa | wb)) >= 0.6
+
+
+def _comparable(col: str, a: Any, b: Any) -> bool:
+    if col in QUALITY_SKIP_COLUMNS or col.startswith("_"):
+        return False
+    if COLUMN_KINDS.get(col, "text") == "text" and max(len(str(a or "")), len(str(b or ""))) > 80:
+        return False  # long free text: wording differs between extractors without being an error
+    return True
+
+
+def expand_extra_columns(rec: Dict[str, Any]) -> None:
+    """Turns the schema's Extra_Columns list into ordinary columns (auto-created columns)."""
+    extra = rec.pop("Extra_Columns", None)
+    if not isinstance(extra, list):
+        return
+    for item in extra:
+        if isinstance(item, dict):
+            name = str(item.get("Column_Name") or "").strip()
+            if name and name not in rec and not is_missing_val(item.get("Value")):
+                rec[name] = item.get("Value")
+
+
+def prepare_records(pdata: Dict[str, Any]) -> List[Dict[str, Any]]:
+    db = [r for r in _as_dict_list(pdata.get("Database"))]
+    article_cols = [c for c in CANONICAL_HEADERS_DATABASE if c.lower() in ARTICLE_LEVEL_COLUMN_KEYS]
+    for rec in db:
+        expand_extra_columns(rec)
+    if db:
+        first_vals = {c: db[0].get(c) for c in article_cols if not is_missing_val(db[0].get(c))}
+        for rec in db:
+            for c, v in first_vals.items():
+                if is_missing_val(rec.get(c)):
+                    rec[c] = v
+    for idx, rec in enumerate(db, 1):
+        if not _record_label(rec):
+            rec["Record_Label"] = str(rec.get("Original_Code") or rec.get("Record_ID") or f"record {idx}")
+    pdata["Database"] = db
+    return db
+
+
+def match_records(db_a: List[Dict[str, Any]], db_b: List[Dict[str, Any]]):
+    """Pairs the records of two extractions: same label first, then the most similar values."""
+    pairs, used_b = [], set()
+    by_label: Dict[str, int] = {}
+    for j, rb in enumerate(db_b):
+        by_label.setdefault(_match_norm(_record_label(rb)), j)
+    rest_a = []
+    for ra in db_a:
+        j = by_label.get(_match_norm(_record_label(ra)))
+        if j is not None and j not in used_b:
+            pairs.append((ra, db_b[j]))
+            used_b.add(j)
+        else:
+            rest_a.append(ra)
+    only_a = []
+    for ra in rest_a:
+        best_j, best_score = None, 0.0
+        for j, rb in enumerate(db_b):
+            if j in used_b:
+                continue
+            cols = [c for c in set(ra) | set(rb) if _comparable(c, ra.get(c), rb.get(c))
+                    and not (is_missing_val(ra.get(c)) and is_missing_val(rb.get(c)))]
+            if len(cols) < 2:
+                continue
+            score = sum(1 for c in cols if _values_agree(c, ra.get(c), rb.get(c))) / float(len(cols))
+            if score > best_score:
+                best_j, best_score = j, score
+        if best_j is not None and best_score >= 0.5:
+            pairs.append((ra, db_b[best_j]))
+            used_b.add(best_j)
+        else:
+            only_a.append(ra)
+    only_b = [rb for j, rb in enumerate(db_b) if j not in used_b]
+    return pairs, only_a, only_b
+
+
+def new_issue(check_type: str, rec: Dict[str, Any], col: str, value_a: Any, detail: str, value_b: Any = "NaN") -> Dict[str, Any]:
+    return {"type": check_type, "rec": rec, "label": _record_label(rec), "col": col, "value_a": value_a,
+            "value_b": value_b, "detail": detail, "resolution": "NOT_REVIEWED", "final": value_a}
+
+
+def compare_extractions(pdata: Dict[str, Any], pdata_b: Dict[str, Any], model_b: str) -> List[Dict[str, Any]]:
+    db_a = pdata["Database"]
+    db_b = prepare_records(pdata_b)
+    pairs, only_a, only_b = match_records(db_a, db_b)
+    issues: List[Dict[str, Any]] = []
+    compared = agreed = 0
+    for ra, rb in pairs:
+        cols = [c for c in dict.fromkeys(list(ra) + list(rb)) if _comparable(c, ra.get(c), rb.get(c))]
+        for col in cols:
+            a, b = ra.get(col, "NaN"), rb.get(col, "NaN")
+            if is_missing_val(a) and is_missing_val(b):
+                continue
+            compared += 1
+            if _values_agree(col, a, b):
+                agreed += 1
+            else:
+                issues.append(new_issue("DUAL_DISAGREEMENT", ra, col, a, "The two extractors disagree", value_b=b))
+    for ra in only_a:
+        issues.append(new_issue("ONLY_IN_FIRST", ra, "*", "record", f"Record found only by the first extractor ({model_b} did not find it)"))
+    ev_b = _as_dict_list(pdata_b.get("Evidence"))
+    for rb in only_b:
+        old_id = str(rb.get("Record_ID") or "")
+        rb["Record_ID"] = f"B-{old_id or len(db_a) + 1}"
+        rb["_from_second"] = True
+        db_a.append(rb)
+        for ev in ev_b:
+            if (old_id and str(ev.get("Record_ID") or "") == old_id) or _record_label(ev) == _record_label(rb):
+                pdata["Evidence"].append(dict(ev, Record_ID=rb["Record_ID"], Record_Label=_record_label(rb)))
+        issues.append(new_issue("ONLY_IN_SECOND", rb, "*", "record", f"Record found only by the second extractor ({model_b})"))
+    pdata["_dual"] = {"model": model_b, "compared": compared, "agreed": agreed,
+                      "only_first": len(only_a), "only_second": len(only_b)}
+    pct = f"{100.0 * agreed / compared:.1f}%" if compared else "n/a"
+    _log_ok(f"Double extraction: {agreed}/{compared} values agree ({pct}) · "
+            f"{len(only_a)} record(s) only in the 1st · {len(only_b)} only in the 2nd")
+    return issues
+
+
+def source_and_rule_checks(pdata: Dict[str, Any], files: List[Path]) -> List[Dict[str, Any]]:
+    """Runs the local source check on every Evidence entry and the validation rules on every value."""
+    db = pdata["Database"]
+    by_id = {str(r.get("Record_ID") or ""): r for r in db if r.get("Record_ID")}
+    by_label = {_record_label(r): r for r in db if _record_label(r)}
+    issues: List[Dict[str, Any]] = []
+    counts: Dict[str, int] = {}
+    for ev in pdata["Evidence"]:
+        status, note = check_evidence(ev, files)
+        ev["Auto_Check"], ev["Auto_Check_Note"] = status, note
+        counts[status] = counts.get(status, 0) + 1
+        if status not in REVIEW_TRIGGER_CHECKS:
+            continue
+        rec = by_label.get(_record_label(ev)) or by_id.get(str(ev.get("Record_ID") or ""))
+        col = str(ev.get("Column_Name") or "")
+        if rec is None or not col or is_missing_val(rec.get(col)):
+            continue
+        if not _values_agree(col, rec.get(col), ev.get("Recorded_Value")) and not _values_agree(col, rec.get(col), ev.get("Original_Value")):
+            continue  # the evidence describes an older value of this cell
+        issues.append(new_issue("VALUE_NOT_IN_SOURCE", rec, col, rec.get(col), f"Source check: {note}"))
+    for rec in db:
+        for col, val in list(rec.items()):
+            msg = check_value_rules(col, val)
+            if msg:
+                issues.append(new_issue("RULE_VIOLATION", rec, col, val, msg))
+    if counts:
+        summary = ", ".join(f"{k} {v}" for k, v in sorted(counts.items(), key=lambda x: -x[1]))
+        _log_ok(f"Source check of {len(pdata['Evidence'])} evidence item(s): {summary}")
+    return issues
+
+
+def merge_issues(issues: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """One issue per (record, column): the most important type, with the details of all checks."""
+    merged: Dict[Tuple[int, str], Dict[str, Any]] = {}
+    for iss in sorted(issues, key=lambda i: ISSUE_PRIORITY.get(i["type"], 9)):
+        key = (id(iss["rec"]), iss["col"])
+        if key in merged:
+            if iss["detail"] not in merged[key]["detail"]:
+                merged[key]["detail"] += f"; {iss['detail']}"
+        else:
+            merged[key] = iss
+    return list(merged.values())
+
+
+def _compact_record(rec: Dict[str, Any]) -> str:
+    keep = {k: v for k, v in rec.items() if not k.startswith("_") and not is_missing_val(v) and k not in ("QA_Status", "QA_Flags")}
+    return json.dumps(keep, ensure_ascii=False)[:1500]
+
+
+def build_review_instruction(issues: List[Dict[str, Any]]) -> str:
+    lines = []
+    for iss in issues:
+        if iss["col"] == "*":
+            lines.append(f'[{iss["id"]}] Record "{iss["label"]}" (whole record) · problem: {iss["detail"]}')
+            continue
+        second = f' · second extractor: {iss["value_b"]}' if iss["type"] == "DUAL_DISAGREEMENT" else ""
+        lines.append(f'[{iss["id"]}] Record "{iss["label"]}" · Column "{iss["col"]}" · current value: {iss["value_a"]}{second} · problem: {iss["detail"]}')
+    records = []
+    seen = set()
+    for iss in issues:
+        if id(iss["rec"]) not in seen:
+            seen.add(id(iss["rec"]))
+            records.append(f'- "{iss["label"]}": {_compact_record(iss["rec"])}')
+    rules = ""
+    if CUSTOM_VALIDATION_RULES:
+        rules = "PROTOCOL RULES THE VALUES MUST FOLLOW:\n" + "\n".join(f"- {r}" for r in CUSTOM_VALIDATION_RULES) + "\n\n"
+    return (
+        "\n\n================================================================================\n"
+        "VERIFICATION REQUEST FOR THIS ARTICLE\n"
+        "Data were already extracted from the attached document(s) following the extraction protocol (system instructions), "
+        "and automatic checks raised the issues below. For EACH issue, re-read the relevant part of the document(s) and decide:\n"
+        "- CONFIRMED: the current value is correct (Final_Value = the current value).\n"
+        "- CORRECTED: the correct value is different (Final_Value = the correct value, in the column's unit and format).\n"
+        "- SET_NAN: the document does not report this value (Final_Value = \"NaN\").\n"
+        "For issues about a whole record (Column_Name \"*\"): CONFIRMED if that record really exists in the document as a distinct "
+        "record under the protocol, SET_NAN if it does not (duplicate, merged or not in the article).\n"
+        "For every decision give Filename, PDF_Page (page counted in the PDF file) and a VERBATIM Short_Excerpt copied from the document "
+        "that supports Final_Value, and a one-sentence Justification. Do not change anything that is not listed.\n\n"
+        + rules +
+        "Answer ONLY with JSON: {\"Decisions\": [{\"Issue_ID\": \"I-01\", \"Record_Label\": \"...\", \"Column_Name\": \"...\", "
+        "\"Action\": \"CONFIRMED | CORRECTED | SET_NAN\", \"Final_Value\": \"...\", \"Justification\": \"...\", \"Filename\": \"...\", "
+        "\"PDF_Page\": \"...\", \"Short_Excerpt\": \"...\"}]} with one decision per issue.\n\n"
+        "ISSUES:\n" + "\n".join(lines) + "\n\nCURRENT VALUES OF THE RECORDS CONCERNED:\n" + "\n".join(records) + "\n"
+    )
+
+
+def _typed_value(col: str, val: Any) -> Any:
+    sval = str(val).strip()
+    if is_missing_val(sval):
+        return "NaN"
+    if COLUMN_KINDS.get(col) == "number" and re.fullmatch(r"-?\d+(?:\.\d+)?", sval):
+        return float(sval) if "." in sval else int(sval)
+    return sval
+
+
+def apply_review(pdata: Dict[str, Any], issues: List[Dict[str, Any]], result: Optional[Dict[str, Any]], files: List[Path]) -> None:
+    decisions = {str(d.get("Issue_ID") or "").strip(): d for d in _as_dict_list((result or {}).get("Decisions"))}
+    for iss in issues:
+        dec = decisions.get(iss["id"])
+        if not dec:
+            continue
+        action = str(dec.get("Action") or "").strip().upper()
+        rec, col = iss["rec"], iss["col"]
+        justification = str(dec.get("Justification") or "").strip()
+        if col == "*":
+            if action == "SET_NAN":
+                iss["resolution"], iss["final"] = "REMOVED", "record removed"
+                rec["_remove"] = True
+            elif action in ("CONFIRMED", "CORRECTED"):
+                iss["resolution"], iss["final"] = "CONFIRMED", "record kept"
+            iss["detail"] += f" · Review: {justification}" if justification else ""
+            continue
+        if action not in ("CONFIRMED", "CORRECTED", "SET_NAN"):
+            continue
+        final = "NaN" if action == "SET_NAN" else _typed_value(col, dec.get("Final_Value"))
+        if action == "CORRECTED" and _values_agree(col, final, rec.get(col)):
+            action = "CONFIRMED"
+        if action == "CONFIRMED":
+            final = rec.get(col, "NaN")
+        rec[col] = final
+        iss["final"] = final
+        iss["resolution"] = {"CONFIRMED": "CONFIRMED", "CORRECTED": "CORRECTED", "SET_NAN": "SET_TO_NAN"}[action]
+        if justification:
+            iss["detail"] += f" · Review: {justification}"
+        if action != "CONFIRMED":
+            for old_ev in pdata["Evidence"]:
+                if str(old_ev.get("Column_Name") or "") == col and (
+                        _record_label(old_ev) == _record_label(rec)
+                        or (rec.get("Record_ID") and str(old_ev.get("Record_ID") or "") == str(rec.get("Record_ID")))):
+                    old_ev["Verification_Status"] = "SUPERSEDED"
+                    old_ev["Pending_Issue"] = f"Superseded by the verification pass ({iss['resolution']})"
+        if action != "SET_NAN":
+            ev = {
+                "Record_ID": rec.get("Record_ID", ""), "Record_Label": _record_label(rec), "Column_Name": col,
+                "Original_Value": str(final), "Recorded_Value": str(final), "Value_Source": "TEXT",
+                "Filename": dec.get("Filename") or "NaN", "PDF_Page": dec.get("PDF_Page") or "NaN",
+                "Short_Excerpt": dec.get("Short_Excerpt") or "NaN",
+                "Pending_Issue": f"Set by the verification pass ({iss['resolution']}): {justification}"[:300],
+            }
+            ev["Auto_Check"], ev["Auto_Check_Note"] = check_evidence(ev, files)
+            pdata["Evidence"].append(ev)
+            if ev["Auto_Check"] in REVIEW_TRIGGER_CHECKS:
+                iss["resolution"] += "_UNSUPPORTED"
+                iss["detail"] += f" · The review's own excerpt failed the source check ({ev['Auto_Check_Note']})"
+        broken = check_value_rules(col, final)
+        if broken:
+            iss["resolution"] += "_STILL_INVALID"
+            iss["detail"] += f" · Still breaks a rule: {broken}"
+
+
+def finish_quality(pdata: Dict[str, Any], issues: List[Dict[str, Any]]) -> None:
+    """Writes QA_Status / QA_Flags on every record and the rows of the Quality_Checks sheet."""
+    pdata["_removed_labels"] = [_record_label(r) for r in pdata["Database"] if r.get("_remove")]
+    pdata["Database"] = [r for r in pdata["Database"] if not r.get("_remove")]
+    unresolved_states = ("NOT_REVIEWED", "NOT_REVIEWED_LIMIT")
+    per_rec: Dict[int, List[Dict[str, Any]]] = {}
+    for iss in issues:
+        per_rec.setdefault(id(iss["rec"]), []).append(iss)
+    for rec in pdata["Database"]:
+        rec_issues = per_rec.get(id(rec), [])
+        open_issues = [i for i in rec_issues if i["resolution"] in unresolved_states
+                       or i["resolution"].endswith(("_STILL_INVALID", "_UNSUPPORTED"))]
+        if open_issues:
+            rec["QA_Status"] = "FLAGGED"
+            rec["QA_Flags"] = "; ".join(f"{i['type']}: {i['col']}" for i in open_issues)[:500]
+        elif rec_issues:
+            rec["QA_Status"] = "REVIEWED"
+            rec["QA_Flags"] = "; ".join(f"{i['resolution']}: {i['col']}" for i in rec_issues)[:500]
+        else:
+            rec["QA_Status"] = "OK"
+            rec["QA_Flags"] = "NaN"
+        rec.pop("_from_second", None)
+    pdata["_quality_rows"] = [{
+        "Record_Label": iss["label"], "Column_Name": iss["col"], "Check_Type": iss["type"],
+        "Value_Extractor_A": iss["value_a"], "Value_Extractor_B": iss["value_b"], "Final_Value": iss["final"],
+        "Resolution": iss["resolution"], "Detail": iss["detail"][:600],
+    } for iss in issues]
+
+
+class ExtractionContext:
+    """Everything needed to call the AI for one run, plus the quality options chosen by the user."""
+
+    def __init__(self, args: Any, api_key: str, gemini_client: Any, system_prompt: str, rate_limiter: RateLimiter, fallback_list: List[str]):
+        self.args = args
+        self.api_key = api_key
+        self.client = gemini_client
+        self.system_prompt = system_prompt
+        self.rate_limiter = rate_limiter
+        self.fallbacks = fallback_list
+        self.review = bool(args.review)
+        self.second_model = (args.second_model or "").strip()
+        if self.second_model == args.model:
+            self.second_model = ""
+        self.second_limiter: Optional[RateLimiter] = None
+        if self.second_model:
+            # Each Gemini free-tier model has its own per-minute and per-day quota: the second extractor
+            # gets its own limiter (and state file), so it neither slows down nor stops the main extraction.
+            self.second_limiter = RateLimiter(rpm=args.rpm, tpm=args.tpm, daily_limit=args.daily_limit,
+                                              state_file=str(Path(args.state_file).with_suffix(".second.json")))
+
+    def call(self, batch: List[Tuple[Path, List[Path]]], extra: str = "", schema_key: str = "main", review_mode: bool = False,
+             second: bool = False) -> Optional[Dict[str, Any]]:
+        a = self.args
+        if second:
+            return process_batch(a.provider, self.api_key, self.client, self.second_model, batch, self.system_prompt,
+                                 self.second_limiter, a.base_url, a.timeout_sec, [], extra_instruction=extra,
+                                 schema_key=schema_key, review_mode=review_mode, stop_run_when_exhausted=False)
+        return process_batch(a.provider, self.api_key, self.client, a.model, batch, self.system_prompt, self.rate_limiter,
+                             a.base_url, a.timeout_sec, self.fallbacks, extra_instruction=extra, schema_key=schema_key,
+                             review_mode=review_mode)
+
+
+def finalize_article(ctx: ExtractionContext, pdata: Dict[str, Any], main_path: Path, supps: List[Path]) -> Dict[str, Any]:
+    """Completes the article's records, then runs the quality checks (and the optional second extraction
+    and review). Requests are only spent where they are needed, to respect free-tier daily quotas."""
+    batch = [(main_path, supps)]
+    files = [main_path] + list(supps)
+    pdata = complete_missing_records(pdata, main_path, lambda extra: ctx.call(batch, extra, "continuation"))
+    pdata["_model_a"] = LAST_USED_MODEL
+    scr = _main_screening_entry(pdata, main_path)
+    if str(scr.get("Screening_Category") or "Included").strip().lower() in ("out of scope", "review", "duplicate"):
+        return pdata
+    pdata["Evidence"] = _as_dict_list(pdata.get("Evidence"))
+    prepare_records(pdata)
+    if not pdata["Database"]:
+        return pdata
+
+    issues: List[Dict[str, Any]] = []
+    if ctx.second_model and ctx.second_model not in EXHAUSTED_MODELS:
+        if ctx.second_limiter.can_make_request() and not PAUSE_REQUESTED:
+            _log_step("Quality · Double extraction", f"Second, independent extraction with {_accent(ctx.second_model)}...")
+            pdata_b = ctx.call(batch, second=True)
+            if pdata_b:
+                pdata_b = complete_missing_records(pdata_b, main_path, lambda extra: ctx.call(batch, extra, "continuation", second=True))
+                issues += compare_extractions(pdata, pdata_b, ctx.second_model)
+            else:
+                _log_warn("Second extraction unavailable for this article", "The article is kept with a single extraction.")
+        else:
+            _log_warn(f"Daily limit reached for the second model '{ctx.second_model}'", "Continuing with single extraction.")
+    if ctx.second_model and ctx.second_model in EXHAUSTED_MODELS and not pdata.get("_dual"):
+        pdata["_dual"] = {"model": f"{ctx.second_model} (quota exhausted)", "compared": 0, "agreed": 0}
+
+    issues += source_and_rule_checks(pdata, files)
+    issues = merge_issues(issues)
+    for n, iss in enumerate(issues, 1):
+        iss["id"] = f"I-{n:02d}"
+
+    if issues:
+        to_review = issues[:MAX_REVIEW_ISSUES]
+        for iss in issues[MAX_REVIEW_ISSUES:]:
+            iss["resolution"] = "NOT_REVIEWED_LIMIT"
+        if ctx.review and not PAUSE_REQUESTED and ctx.rate_limiter.can_make_request():
+            _log_step("Quality · Review", f"{len(to_review)} flagged value(s) sent back to the AI for verification (1 request)...")
+            result = ctx.call(batch, build_review_instruction(to_review), "review", review_mode=True)
+            if result:
+                apply_review(pdata, to_review, result, files)
+                n_done = sum(1 for i in to_review if i["resolution"] not in ("NOT_REVIEWED", "NOT_REVIEWED_LIMIT"))
+                n_fixed = sum(1 for i in to_review if i["resolution"].startswith(("CORRECTED", "SET_TO_NAN", "REMOVED")))
+                _log_ok(f"Review: {n_done}/{len(to_review)} issue(s) decided · {n_fixed} value(s) corrected")
+            else:
+                _log_warn("Review request failed", "Flagged values are kept and marked FLAGGED for human audit.")
+        elif ctx.review:
+            _log_warn("Review skipped (daily limit or pause)", "Flagged values are marked FLAGGED for human audit.")
+    finish_quality(pdata, issues)
+    return pdata
+
+
+def build_audit_lessons_block(excel_path: str) -> str:
+    """Prompt block with the corrections reviewers made in the project's Audit sheet (few-shot feedback)."""
+    if not os.path.exists(excel_path):
+        return ""
+    wb = None
+    try:
+        wb = openpyxl.load_workbook(excel_path, read_only=False)
+        feedback = audit_feedback(wb)
+    except Exception:
+        return ""
+    finally:
+        if wb is not None:
+            try:
+                wb.close()
+            except Exception:
+                pass
+    lessons = feedback.get("lessons") or []
+    if not lessons:
+        return ""
+    _log_ok(f"Using {len(lessons)} lesson(s) from the human audit of earlier extractions")
+    return (
+        "\n\n================================================================================\n"
+        "LESSONS FROM THE HUMAN AUDIT OF EARLIER EXTRACTIONS IN THIS PROJECT\n"
+        "Reviewers checked earlier extractions against the articles and found these errors. Do not repeat them:\n"
+        + "\n".join(f"- {lesson}" for lesson in lessons) + "\n"
+    )
+
+
 def main():
     signal.signal(signal.SIGINT, _handle_pause_signal)
     signal.signal(signal.SIGTERM, _handle_pause_signal)
 
-    parser = argparse.ArgumentParser(description="Automated Academic Data Extractor (Multi-Provider AI + 6-Sheet Excel)")
+    parser = argparse.ArgumentParser(description="Automated Academic Data Extractor (Multi-Provider AI + Excel workbook)")
     parser.add_argument("--provider", type=str, default=DEFAULT_PROVIDER, choices=SUPPORTED_PROVIDERS)
     parser.add_argument("--base-url", type=str, default=DEFAULT_BASE_URL)
     parser.add_argument("--input-dir", type=str, default=DEFAULT_INPUT_DIR)
@@ -3123,7 +4145,19 @@ def main():
     parser.add_argument("--single-file", type=str, default=None)
     parser.add_argument("--trim-references", dest="trim_references", action="store_true", default=True)
     parser.add_argument("--no-trim-references", dest="trim_references", action="store_false")
+    parser.add_argument("--review", dest="review", action="store_true", default=True,
+                        help="Send values flagged by the automatic checks back to the AI (at most 1 request per article).")
+    parser.add_argument("--no-review", dest="review", action="store_false")
+    parser.add_argument("--second-model", type=str, default="",
+                        help="Double extraction: a second model extracts each article independently and the answers are compared.")
+    parser.add_argument("--audit-lessons", dest="audit_lessons", action="store_true", default=True,
+                        help="Add the corrections from the workbook's Audit sheet to the prompt.")
+    parser.add_argument("--no-audit-lessons", dest="audit_lessons", action="store_false")
+    parser.add_argument("--no-structured-output", action="store_true",
+                        help="Do not send the response JSON schema to the provider (plain JSON mode).")
     args = parser.parse_args()
+    if args.no_structured_output:
+        STRUCTURED_OUTPUT_OFF.add("*")
 
     global TRIM_PDF_REFERENCES
     TRIM_PDF_REFERENCES = bool(args.trim_references)
@@ -3170,7 +4204,10 @@ def main():
     rate_limiter = RateLimiter(rpm=args.rpm, tpm=args.tpm, daily_limit=args.daily_limit, state_file=args.state_file)
     excel_manager = ExcelManager(args.output)
     system_prompt = EMBEDDED_OPERATIONAL_PROMPT
+    if args.audit_lessons:
+        system_prompt += build_audit_lessons_block(args.output)
     fallback_list = [m.strip() for m in (args.fallback_models or "").split(",") if m.strip()]
+    ctx = ExtractionContext(args, api_key, gemini_client, system_prompt, rate_limiter, fallback_list)
 
     input_dir = Path(args.input_dir)
     if not args.single_file:
@@ -3215,6 +4252,12 @@ def main():
     print(f"    {_dim('AI Engine   ')} {_bold(args.provider.upper())} {_dim('→')} {_brand(args.model)}   {_dim('(Fallback: ' + (', '.join(fallback_list) if fallback_list else 'Disabled') + ')')}")
     print(f"    {_dim('Queue       ')} {_ok(f'{already_done} done')}  {_dim('·')}  {_bold(f'{len(pending_papers)} queued')}  {_dim(f'({len(batches)} batch(es))')}")
     print(f"    {_dim('Output      ')} {args.output}  {_dim('(+ .csv copy)')}")
+    checks = ["source check", "validation rules"]
+    if ctx.second_model:
+        checks.append(f"double extraction with {ctx.second_model}")
+    if ctx.review:
+        checks.append("AI review of flagged values")
+    print(f"    {_dim('Checks      ')} {', '.join(checks)}")
     print()
     print(_divider())
 
@@ -3241,6 +4284,8 @@ def main():
         return f"{bar}  {_dim(f'· Batches {done_batches}/{total_batches} ·')}  {eta_label}"
 
     for b_idx, batch in enumerate(batches, 1):
+        if gemini_client is not None:
+            release_gemini_uploads(gemini_client)
         if PAUSE_REQUESTED:
             stop_reason = "paused"
             break
@@ -3280,11 +4325,13 @@ def main():
                     _log_warn(f"No data returned for '{sanitize_filename_for_upload(fn)}' in batch", "Queued for an individual retry.")
                     skipped_for_retry.append((main_path, supps))
                     continue
-                pdata = complete_missing_records(pdata, main_path, lambda extra, _m=main_path, _s=supps: process_batch(
-                    args.provider, api_key, gemini_client, args.model, [(_m, _s)], system_prompt, rate_limiter,
-                    args.base_url, args.timeout_sec, fallback_list, extra_instruction=extra))
+                try:
+                    pdata = finalize_article(ctx, pdata, main_path, supps)
+                finally:
+                    if gemini_client is not None:
+                        release_gemini_uploads(gemini_client)
                 _log_step("Step 3/3 · Saving", f"Writing '{sanitize_filename_for_upload(fn)}' to Excel & CSV...")
-                excel_manager.append_data(pdata, main_path, supps, model_used=LAST_USED_MODEL or f"{args.provider} / {args.model}")
+                excel_manager.append_data(pdata, main_path, supps, model_used=pdata.get("_model_a") or LAST_USED_MODEL or f"{args.provider} / {args.model}")
                 rate_limiter.state["processed_files"][fn] = datetime.datetime.now().isoformat()
                 rate_limiter.state["last_completed_article"] = fn
                 rate_limiter.save_state()
@@ -3312,6 +4359,8 @@ def main():
         print(f"  {_bold(f'INDIVIDUAL RETRY PHASE')}  {_dim(f'({len(skipped_for_retry)} article(s) being retried one-by-one)')}")
         print(_divider())
         for main_path, supps in skipped_for_retry:
+            if gemini_client is not None:
+                release_gemini_uploads(gemini_client)
             if PAUSE_REQUESTED:
                 stop_reason = "paused"
                 break
@@ -3328,11 +4377,13 @@ def main():
             try:
                 single_ext = process_batch(args.provider, api_key, gemini_client, args.model, [(main_path, supps)], system_prompt, rate_limiter, args.base_url, args.timeout_sec, fallback_list)
                 if single_ext:
-                    single_ext = complete_missing_records(single_ext, main_path, lambda extra, _m=main_path, _s=supps: process_batch(
-                        args.provider, api_key, gemini_client, args.model, [(_m, _s)], system_prompt, rate_limiter,
-                        args.base_url, args.timeout_sec, fallback_list, extra_instruction=extra))
+                    try:
+                        single_ext = finalize_article(ctx, single_ext, main_path, supps)
+                    finally:
+                        if gemini_client is not None:
+                            release_gemini_uploads(gemini_client)
                     _log_step("Step 3/3 · Saving", f"Writing '{sanitize_filename_for_upload(fn)}' to Excel & CSV...")
-                    excel_manager.append_data(single_ext, main_path, supps, model_used=LAST_USED_MODEL or f"{args.provider} / {args.model}")
+                    excel_manager.append_data(single_ext, main_path, supps, model_used=single_ext.get("_model_a") or LAST_USED_MODEL or f"{args.provider} / {args.model}")
                     rate_limiter.state["processed_files"][fn] = datetime.datetime.now().isoformat()
                     rate_limiter.save_state()
                     clear_failed_file(args.failed_file, fn)
@@ -3350,6 +4401,8 @@ def main():
                 failed_session.append((fn, f"{cat}: {detail}"))
                 _log_err(f"Failed: '{sanitize_filename_for_upload(fn)}' ({cat})", detail)
 
+    if gemini_client is not None:
+        release_gemini_uploads(gemini_client)
     remaining_total = sum(1 for m in main_papers if m.name not in rate_limiter.state["processed_files"])
     stopped_early = PAUSE_REQUESTED or (stop_dt and datetime.datetime.now() >= stop_dt) or stop_reason in ("paused", "scheduled_stop", "daily_limit")
     all_completed = (len(main_papers) > 0 and remaining_total == 0 and not stopped_early)
@@ -3435,6 +4488,8 @@ def render_extractor_script(
         "__EMBEDDED_PROMPT_REPR__": repr(meta["operational_text"]),
         "__JSON_SCHEMA_REPR__": repr(json_schema),
         "__LOCAL_DICTIONARY_REPR__": repr(build_local_dictionary(meta)),
+        "__RESPONSE_SCHEMAS_REPR__": repr(build_response_schemas(meta)),
+        "__COLUMN_KINDS_REPR__": repr(build_column_kinds(meta)),
     }.items():
         code = code.replace(placeholder, val)
     return code
@@ -3486,7 +4541,7 @@ def main() -> None:
     print()
     print(f"  ✓ Extraction script ready: {out_path}")
     print(f"    Prompt   : {prompt_path.name}  ({len(meta['columns'])} canonical columns)")
-    print(f"    Output   : {args.excel_output or meta['excel_filename']}  (6 sheets + CSV)")
+    print(f"    Output   : {args.excel_output or meta['excel_filename']}  (Excel + CSV)")
     print(f"    AI Engine: {args.provider.upper()} -> {args.model}  (RPM={args.rpm} · TPM={args.tpm:,} · RPD={args.daily_limit})")
     print(f"    Fallback : {', '.join(fallback_models) if fallback_models else 'Disabled'}")
 
