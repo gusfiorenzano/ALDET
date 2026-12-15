@@ -86,11 +86,19 @@ EVIDENCE_PASS = True
 
 EVIDENCE_RECORDS_PER_CALL = 5
 
-# Articles extracted at the same time (--workers). 0 = automatic: about one article per 3
-# requests/min of the plan, so the RPM limit, not waiting for each answer, sets the pace.
+# Articles extracted at the same time (--workers). 0 = automatic: one article below
+# AUTO_PARALLEL_MIN_RPM, otherwise about one article per 3 requests/min of the plan, so the
+# RPM limit, not waiting for each answer, sets the pace.
 MAX_PARALLEL_ARTICLES = 8
 
 AUTO_PARALLEL_CAP = 4
+
+# Below this many requests/min, automatic mode extracts one article at a time: parallel articles
+# would only split the same small quota and collide on rate-limit waits and retries.
+AUTO_PARALLEL_MIN_RPM = 10
+
+# First wait after a busy-server (5xx) error; it doubles on each retry (about 15s, 30s, 60s).
+SERVER_BUSY_BACKOFF_BASE_SEC = 15.0
 
 # Articles that failed for a temporary reason (busy server, rate limit, timeout, network,
 # broken JSON) are tried again at the end of the run, after a growing pause.

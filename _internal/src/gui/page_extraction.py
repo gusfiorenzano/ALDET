@@ -161,7 +161,7 @@ class ExtractionPage:
         self.spn_parallel.setValue(0)
         self.spn_parallel.setToolTip(
             "How many articles the AI reads at the same time. Auto picks it from your plan's requests per minute "
-            "(about 1 article per 3 RPM, at most 4). The RPM, TPM and daily limits are always respected; "
+            "(1 article below 10 RPM, otherwise about 1 article per 3 RPM, at most 4). The RPM, TPM and daily limits are always respected; "
             "more articles at a time only helps while the plan has room for more requests."
         )
         par_lbl = QLabel("Articles at a time:")

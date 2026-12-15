@@ -19,7 +19,7 @@ from extractor.util import _upload_key, sanitize_filename_for_upload
 from extractor.console import _accent, _dim, _log_err, _log_ok, _log_step, _log_warn, _TS, print
 from extractor.config import (
     CUSTOM_VALIDATION_RULES, FALLBACK_OUTPUT_TOKENS, JSON_SCHEMA_INSTRUCTION, MAX_OUTPUT_TOKENS,
-    PROVIDER_DEFAULT_URLS, SUPPORTED_EXTENSIONS,
+    PROVIDER_DEFAULT_URLS, SERVER_BUSY_BACKOFF_BASE_SEC, SUPPORTED_EXTENSIONS,
 )
 from extractor.control import _daily_quota_note, _stop_new_work, describe_api_error, EXHAUSTED_MODELS
 from extractor.ratelimit import _ALL_LIMITERS, compute_backoff_seconds, estimate_batch_tokens, RateLimiter
@@ -199,7 +199,9 @@ def retry_after_api_error(err: Any, attempt: int, max_retries: int, err_text: st
     cat, detail = describe_api_error(err)
     _TS.last_api_error = f"{cat}: {detail}"
     if attempt < max_retries - 1:
-        wait_s = compute_backoff_seconds(err_text or str(err), attempt, retry_after_header=retry_after)
+        # An overloaded server needs longer to recover than a brief hiccup: waits of ~15/30/60s.
+        base = SERVER_BUSY_BACKOFF_BASE_SEC if "(5xx)" in cat else 4.0
+        wait_s = compute_backoff_seconds(err_text or str(err), attempt, retry_after_header=retry_after, base_delay=base)
         _log_warn(f"{cat} (Attempt {attempt + 1}/{max_retries})", f"{detail} Exponential backoff: {wait_s:.1f}s...")
         time.sleep(wait_s)
         return True

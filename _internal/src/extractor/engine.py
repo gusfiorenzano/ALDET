@@ -33,7 +33,7 @@ from extractor.console import (
     _banner, _bold, _brand, _dim, _divider, _err, _log_err, _log_ok, _log_step, _log_warn, _ok, _TS, print,
 )
 from extractor.config import (
-    AUDIT_SAMPLE_PERCENT, AUTO_PARALLEL_CAP, AUTO_RETRY_WAITS_SEC, DEFAULT_BASE_URL, DEFAULT_BATCH_SIZE,
+    AUDIT_SAMPLE_PERCENT, AUTO_PARALLEL_CAP, AUTO_PARALLEL_MIN_RPM, AUTO_RETRY_WAITS_SEC, DEFAULT_BASE_URL, DEFAULT_BATCH_SIZE,
     DEFAULT_FALLBACK_MODELS, DEFAULT_INPUT_DIR, DEFAULT_MODEL, DEFAULT_PROVIDER, EMBEDDED_OPERATIONAL_PROMPT,
     ENUMERATE_FIRST, EXCEL_OUTPUT, FAILED_FILE, FREE_TIER_DAILY_LIMIT, FREE_TIER_RPM, FREE_TIER_TPM,
     HTTP_TIMEOUT_MS, MAX_BATCH_EST_TOKENS, MAX_BATCH_SIZE_MB, MAX_PARALLEL_ARTICLES, PROVIDER_ENV_KEYS,
@@ -277,7 +277,7 @@ def main():
     print(f"    {_dim('Output      ')} {args.output}  {_dim('(+ .csv copy)')}")
     workers = int(args.workers or 0)
     if workers <= 0:
-        workers = min(AUTO_PARALLEL_CAP, max(1, int(args.rpm) // 3))
+        workers = 1 if int(args.rpm) < AUTO_PARALLEL_MIN_RPM else min(AUTO_PARALLEL_CAP, max(1, int(args.rpm) // 3))
     workers = max(1, min(MAX_PARALLEL_ARTICLES, workers, len(batches) or 1))
     if workers > 1:
         print(f"    {_dim('Parallel    ')} {_bold(f'{workers} articles at a time')}  {_dim(f'(within {args.rpm} requests/min · lines tagged [#batch])')}")
