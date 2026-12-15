@@ -1,0 +1,172 @@
+"""
+Run control: API error description, retry decisions, model fallback bookkeeping, Ctrl+C / pause
+file handling and the scheduled start time.
+"""
+
+import datetime
+import os
+import re
+import sys
+import time
+from typing import Any, List, Optional, Tuple
+
+from aldet_shared import redact_secrets
+from extractor import state
+from extractor.console import _log_err, _log_warn, _TS, print
+
+
+EXHAUSTED_MODELS: set = set()
+
+ACTIVE_FALLBACK_MODELS: List[str] = []
+
+def _daily_quota_note(model: str, err_text: str = "") -> str:
+    """What happens after a daily quota error, plus the quota the provider names."""
+    m = re.search(r"quota_?id['\"]?\s*[:=]\s*['\"]?([A-Za-z0-9_\-]+)", err_text or "", re.I)
+    v = re.search(r"quota_?value['\"]?\s*[:=]\s*['\"]?(\d+)", err_text or "", re.I)
+    quota = f"Provider quota: {m.group(1)}" + (f" (limit {v.group(1)})" if v else "") + ". " if m else ""
+    nxt = [f for f in ACTIVE_FALLBACK_MODELS if f != model and f not in EXHAUSTED_MODELS]
+    if nxt:
+        return quota + f"Trying the backup model '{nxt[0]}'."
+    return quota + ("No backup model is set, so the run stops here. Resume after the daily reset, "
+                    "or pick 'When: Start NOW and continue day after day' to wait for it automatically.")
+
+def describe_api_error(raw_err: Any) -> Tuple[str, str]:
+    """Classifies raw API/network/parse errors into a clear title and plain-English explanation."""
+    clean = redact_secrets(str(raw_err or "")).replace("\n", " ").strip()
+    low = clean.lower()
+    if any(k in low for k in ("perday", "requests_per_day", "requests per day", "daily limit", "quota exceeded for metric")):
+        return (
+            "Daily API Quota Reached",
+            "Your provider's daily request cap was reached. Progress is saved — resume tomorrow or switch model/plan in AI & API Key.",
+        )
+    if any(k in low for k in ("401", "403", "api_key_invalid", "invalid_api_key", "unauthorized", "permission_denied", "authentication")):
+        return (
+            "API Authentication Error (401/403)",
+            "Your API key was rejected or does not have access to this model. Verify your key in AI & API Key.",
+        )
+    if any(k in low for k in ("429", "resource_exhausted", "rate_limit", "too many requests")):
+        return (
+            "Rate Limit Reached (429)",
+            "Too many requests or tokens sent in a short window. ALDET will pause automatically and retry.",
+        )
+    if any(k in low for k in ("500", "502", "503", "529", "overloaded", "unavailable", "service unavailable", "internal error")):
+        return (
+            "AI Server Temporarily Busy (5xx)",
+            "The AI provider's server is overloaded or restarting. ALDET will wait and retry automatically.",
+        )
+    if any(k in low for k in ("404", "not found", "model_not_found")):
+        return (
+            "Model Not Found (404)",
+            "This model ID is unavailable for your account/provider. Choose another model in AI & API Key.",
+        )
+    if any(k in low for k in ("timeout", "timed out", "readtimeout", "deadline_exceeded")):
+        return (
+            "Request Timed Out",
+            "The AI took too long to finish this batch. ALDET will retry (or split multi-article batches into single papers).",
+        )
+    if any(k in low for k in ("json", "unterminated", "expecting", "extra data", "eof")):
+        return (
+            "Incomplete / Invalid JSON Response",
+            "The AI returned a truncated or malformed JSON response. ALDET will retry automatically.",
+        )
+    if any(k in low for k in ("connection", "nameresolution", "ssl", "socket", "network", "dns")):
+        return (
+            "Network / Connection Error",
+            "Could not reach the AI server. Check your internet connection or custom Base URL.",
+        )
+    return ("API / Extraction Error", clean[:240] if clean else "Unknown error occurred.")
+
+def sanitize_spreadsheet_cell(val: Any) -> Any:
+    """Prevents Excel/CSV formula injection on untrusted string values."""
+    if not isinstance(val, str) or not val:
+        return val
+    if val[0] in ("=", "@", "\t", "\r"):
+        return "'" + val
+    if val[0] in ("+", "-"):
+        try:
+            float(val)
+        except ValueError:
+            return "'" + val
+    return val
+
+def is_retryable_failure(reason: str) -> bool:
+    """False for failures that waiting cannot fix (bad key, unknown model, daily quota)."""
+    low = (reason or "").lower()
+    return not any(k in low for k in ("authentication", "model not found", "daily api quota"))
+
+def _stop_new_work() -> bool:
+    """True once a pause is requested, except for articles already in progress: those are
+    finished (retries and record completion included) and saved before the run stops."""
+    return state.PAUSE_REQUESTED and not _TS.finishing
+
+def _handle_pause_signal(_signum=None, _frame=None):
+
+    if not state.PAUSE_REQUESTED:
+        state.PAUSE_REQUESTED = True
+        print()
+        _log_warn(
+            "PAUSE REQUESTED — no new article will start",
+            "Articles already in progress are finished and saved to Excel, then the extraction stops. "
+            "Everything saved so far is safe. Pause again to stop at once (articles in progress are then redone next time).",
+        )
+    else:
+        print()
+        _log_err("STOPPED IMMEDIATELY", "Articles that were in progress were not saved; they will be extracted again when you resume.")
+        sys.stdout.flush()
+        os._exit(130)  # worker threads would keep sys.exit() waiting
+
+def _count_pause_requests(path: str) -> int:
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return len(f.read().split())
+    except OSError:
+        return 0
+
+def _watch_pause_file(path: str) -> None:
+    """ALDET's window asks for a pause by adding a line to this file (on Windows a signal
+    cannot reach a windowless process): each new line counts as one press of Pause."""
+    seen = _count_pause_requests(path)
+    while True:
+        time.sleep(0.5)
+        n = _count_pause_requests(path)
+        while seen < n:
+            seen += 1
+            _handle_pause_signal()
+
+def parse_schedule_time(time_str: str, reference: Optional[datetime.datetime] = None) -> datetime.datetime:
+    ref = reference or datetime.datetime.now()
+    s = time_str.strip()
+    for fmt in ("%Y-%m-%d %H:%M", "%Y-%m-%d %H:%M:%S"):
+        try:
+            return datetime.datetime.strptime(s, fmt)
+        except ValueError:
+            pass
+    for fmt in ("%H:%M", "%H:%M:%S"):
+        try:
+            parsed_t = datetime.datetime.strptime(s, fmt).time()
+            candidate = datetime.datetime.combine(ref.date(), parsed_t)
+            if candidate <= ref:
+                candidate += datetime.timedelta(days=1)
+            return candidate
+        except ValueError:
+            pass
+    raise ValueError(f"Invalid schedule time format '{time_str}'. Use 'HH:MM' or 'YYYY-MM-DD HH:MM'.")
+
+def wait_until_start_time(start_dt: datetime.datetime) -> bool:
+    last_print = 0.0
+    print(f"[Schedule] Extraction scheduled to start at: {start_dt.strftime('%Y-%m-%d %H:%M:%S')}")
+    print("[Schedule] Waiting... (Press Ctrl+C anytime to cancel)")
+    while datetime.datetime.now() < start_dt:
+        if state.PAUSE_REQUESTED:
+            print("[Schedule] Cancelled before start.")
+            return False
+        remaining = (start_dt - datetime.datetime.now()).total_seconds()
+        now_t = time.time()
+        if now_t - last_print >= 60.0 or remaining <= 10:
+            mins, secs = divmod(max(0, int(remaining)), 60)
+            hrs, mins = divmod(mins, 60)
+            print(f"  -> [Schedule] Starts in {hrs:02d}h {mins:02d}m {secs:02d}s...", flush=True)
+            last_print = now_t
+        time.sleep(min(1.0, max(0.1, remaining)))
+    print(f"[Schedule] Start time reached ({datetime.datetime.now().strftime('%H:%M:%S')}). Starting extraction!")
+    return True

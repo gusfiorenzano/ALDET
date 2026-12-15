@@ -422,7 +422,7 @@ def count_cached_article_extractions() -> int:
     return sum(1 for f in d.glob("*.json") if f.is_file()) if d.is_dir() else 0
 
 
-# Requests the extractor makes per article (see generate_extractor): record list, completeness
+# Requests the extractor makes per article (see extractor/engine.py): record list, completeness
 # check, records RECORDS_PER_CALL at a time, Evidence EVIDENCE_PER_CALL records at a time, and
 # about one schema correction every few articles.
 EST_RECORDS_PER_CALL = 8

@@ -211,7 +211,7 @@ This is the data folder you chose on first start (see **Where your data lives**)
 ### Source Code (Repository)
 | Item | Purpose |
 | :--- | :--- |
-| **`_internal/src/`** | Application source code (`aldet_app.py` is the executable's entry point, `gui_app.py` the interface). |
+| **`_internal/src/`** | Application source code: `aldet_app.py` (entry point), `gui_app.py` + `gui/` (interface), `extractor/` (extraction engine). Map: [ARCHITECTURE.md](ARCHITECTURE.md). |
 | **`_internal/bin/`** | Linux source launcher (`START_ALDET.sh`), the PyInstaller recipe (`aldet.spec`) and `build_release.py`. |
 | **`_internal/assets/`**, **`_internal/templates/`** | Icons and the starter prompt guide (bundled into the executable). |
 | **`_internal/requirements.txt`** / **`requirements-build.txt`** | Runtime packages / packages to build the executable. |

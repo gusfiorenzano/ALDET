@@ -1,9 +1,6 @@
 """
-Helpers shared by ALDET's interface and the extraction scripts it generates.
-
-The generated scripts (rendered from generate_extractor.EXTRACTOR_TEMPLATE) import
-this module, so both sides apply exactly the same rules. ALDET regenerates a
-project's script before every run, so a script always matches this module.
+Helpers shared by ALDET's interface and the extraction engine (extractor/engine.py),
+so both sides apply exactly the same rules.
 Standard library only, except add_audit_sheet() (openpyxl, imported lazily).
 """
 

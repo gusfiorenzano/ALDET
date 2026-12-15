@@ -29,6 +29,7 @@ SELF_TEST_MODULES = (
     "launcher",
     "gui_app",
     "generate_extractor",
+    "extractor.engine",
     "location_dialog",
 )
 
