@@ -10,10 +10,10 @@ PyInstaller from _internal/bin/aldet.spec):
     the user's data (Projects/, .env, _internal/state, _internal/logs) lives in an
     ALDET data folder the user chooses on first start (location_dialog.py). The
     choice is remembered per user (location_file()); the suggested folder is an
-    "ALDET" folder next to the executable. ALDET_HOME overrides the choice.
+    "ALDET" folder next to the executable. If the remembered folder no longer
+    exists, ALDET asks again. ALDET_HOME overrides the choice.
 
-The executable also runs ALDET's helper scripts (the script generator and the
-generated extraction scripts): see python_command() and aldet_app.py.
+The executable also runs the generated extraction scripts: see python_command() and aldet_app.py.
 """
 
 import os
@@ -25,7 +25,6 @@ FROZEN = bool(getattr(sys, "frozen", False))
 
 # Flags understood by the packaged executable (handled in aldet_app.py)
 RUN_SCRIPT_FLAG = "--aldet-run-script"
-RUN_MODULE_FLAG = "--aldet-run-module"
 
 SRC_DIR = Path(__file__).resolve().parent
 
@@ -78,12 +77,17 @@ def set_data_dir(path: Path) -> None:
 if FROZEN:
     RESOURCE_DIR = Path(sys._MEIPASS) / "_internal"
     _override = os.environ.get("ALDET_HOME", "").strip()
-    _chosen = Path(_override) if _override else saved_data_dir()
+    _saved = saved_data_dir()
+    # A remembered folder that was deleted or moved (or is on a drive that is not connected) is not
+    # recreated silently: ALDET asks again, and says which folder it could not find.
+    MISSING_SAVED_DIR = _saved if (_saved is not None and not _override and not _saved.expanduser().is_dir()) else None
+    _chosen = Path(_override) if _override else (_saved if MISSING_SAVED_DIR is None else None)
     # No folder chosen yet: aldet_app.py asks before the interface starts.
     DATA_DIR_CHOSEN = _chosen is not None
     BASE_DIR = (_chosen or default_data_dir()).expanduser().resolve()
 else:
     RESOURCE_DIR = SRC_DIR.parent
+    MISSING_SAVED_DIR = None
     DATA_DIR_CHOSEN = True
     BASE_DIR = RESOURCE_DIR.parent
 
@@ -100,8 +104,22 @@ def python_command(script: Path, *args: str) -> List[str]:
     return [sys.executable, "-u", str(script), *args]
 
 
-def module_command(module: str, *args: str) -> List[str]:
-    """Command line that runs one of ALDET's own modules (e.g. generate_extractor) as a script."""
-    if FROZEN:
-        return [sys.executable, RUN_MODULE_FLAG, module, *args]
-    return [sys.executable, "-u", str(SRC_DIR / f"{module}.py"), *args]
+def close_boot_splash() -> None:
+    """Closes the bootloader's loading screen (see aldet.spec), if this run has one."""
+    try:
+        import pyi_splash  # only present in a frozen build with a splash screen
+
+        if pyi_splash.is_alive():
+            pyi_splash.close()
+    except Exception:
+        pass
+
+
+def boot_splash_text(text: str) -> None:
+    try:
+        import pyi_splash
+
+        if pyi_splash.is_alive():
+            pyi_splash.update_text(text)
+    except Exception:
+        pass

@@ -17,8 +17,8 @@ import io
 import json
 import os
 import re
+import codecs
 import shutil
-import signal
 import sys
 import tempfile
 import time
@@ -30,7 +30,9 @@ SRC_DIR = Path(__file__).resolve().parent
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
-from PySide6.QtCore import QDateTime, QEvent, QProcess, QProcessEnvironment, QRect, Qt, QThread, QTimer, QUrl, Signal
+from PySide6.QtCore import (
+    QDateTime, QEvent, QObject, QProcess, QProcessEnvironment, QRect, QSize, Qt, QThread, QTimer, QUrl, Signal,
+)
 from PySide6.QtGui import (
     QCloseEvent,
     QColor,
@@ -50,6 +52,8 @@ from PySide6.QtGui import (
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QCompleter,
+    QStyledItemDelegate,
     QApplication,
     QCheckBox,
     QComboBox,
@@ -74,6 +78,7 @@ from PySide6.QtWidgets import (
     QScrollArea,
     QSizePolicy,
     QSpinBox,
+    QSystemTrayIcon,
     QSplashScreen,
     QSplitter,
     QStackedWidget,
@@ -86,6 +91,7 @@ from PySide6.QtWidgets import (
 
 import aldet_shared
 import app_paths
+import audit_session
 import diagnostics
 import filenames
 import launcher
@@ -99,8 +105,11 @@ ICON_SVG = ASSETS_DIR / "aldet_icon.svg"
 
 MAX_PROMPT_EDIT_BYTES = 5 * 1024 * 1024
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+_LINE_BREAK_RE = re.compile(r"\r\n|\r|\n")
 _PROG_RE = re.compile(r"(\d+(?:\.\d+)?)%\s*\((\d+)/(\d+)\)")
 _ETA_RE = re.compile(r"ETA:\s*(.+?)\s*$")
+_SAVED_RE = re.compile(r"(?:Saved|Recovered) '(.+?)' — (\d+) record\(s\).*?· (\d+)/(\d+) articles saved")
+_PAUSING_RE = re.compile(r"PAUSING — finishing (\d+) article")
 
 # --------------------------------------------------------------------------
 # DESIGN TOKENS — every colour, size and radius used by the app comes from here.
@@ -199,6 +208,11 @@ QPushButton#NavBtn[active="true"] { background-color: $accent_bg; color: $accent
 QPushButton#StepPill { padding: 5px 6px; border-radius: ${control_r}px; font-size: ${caption}px; }
 QPushButton#StepPill[active="true"] { background-color: $primary; color: #FFFFFF; border-color: $accent; }
 QPushButton#IconBtn { padding: 4px; }
+QPushButton#SidebarToggle {
+    background-color: $accent_bg; color: $accent; border: 1px solid $accent;
+    padding: 4px 12px 4px 8px; font-weight: 700;
+}
+QPushButton#SidebarToggle:hover { background-color: $primary; color: #FFFFFF; }
 QPushButton#WizNavBtn { border: 2px solid $accent; color: $accent; }
 QPushButton#PrimaryBtn[attention="true"] { border: 3px solid #FBBF24; }
 QPushButton#WizNavBtn:hover { background-color: $accent_bg; }
@@ -249,7 +263,15 @@ QCheckBox::indicator {
 }
 QCheckBox::indicator:hover { border-color: $accent; }
 QCheckBox::indicator:checked { background-color: $primary; border-color: $primary; image: url("$check"); }
+QCheckBox::indicator:indeterminate { background-color: $accent_bg; border: 2px solid $primary; }
 QCheckBox:focus { color: $accent; }
+QRadioButton { spacing: 8px; color: $text; }
+QRadioButton::indicator {
+    width: 16px; height: 16px; border-radius: 9px;
+    border: 1px solid $border_control; background-color: $surface_alt;
+}
+QRadioButton::indicator:hover { border-color: $accent; }
+QRadioButton::indicator:checked { background-color: $accent; border: 4px solid $primary; }
 
 QProgressBar {
     background-color: $raised; border: 1px solid $border_control; border-radius: ${control_r}px;
@@ -265,6 +287,14 @@ QTableWidget, QListWidget {
     gridline-color: $border; border: 1px solid $border; border-radius: ${card_r}px;
 }
 QTableWidget::item, QListWidget::item { padding: 6px; }
+/* Cell editor: the regular input padding is taller than a table row and would cut the text. */
+QTableView QLineEdit { padding: 0px 6px; border-radius: 0px; }
+QTableView::indicator {
+    width: 16px; height: 16px; border-radius: 4px;
+    border: 1px solid $border_control; background-color: $surface_alt;
+}
+QTableView::indicator:hover { border-color: $accent; }
+QTableView::indicator:checked { background-color: $primary; border-color: $primary; image: url("$check"); }
 QTableWidget::item:selected, QListWidget::item:selected { background-color: $accent_bg; color: #FFFFFF; }
 QHeaderView::section {
     background-color: $raised; color: $text; padding: 7px; border: none;
@@ -330,7 +360,7 @@ def build_sidebar_toggle_icon(collapsed: bool) -> QIcon:
     pm.fill(Qt.transparent)
     p = QPainter(pm)
     p.setRenderHint(QPainter.Antialiasing, True)
-    pen_color = QColor("#22D3EE") if not collapsed else QColor("#94A3B8")
+    pen_color = QColor("#22D3EE")
     p.setPen(QPen(pen_color, 1.4))
     p.drawRoundedRect(2, 3, 14, 12, 2.2, 2.2)
     p.drawLine(7, 3, 7, 15)
@@ -498,7 +528,6 @@ TOOL_PAGES = [(PAGE_HOURS, "Free API Schedule"), (PAGE_MANAGE, "Files & Error Lo
 WORKFLOW_STEPS = [p for p, _ in WORKFLOW_ORDER if p != PAGE_OVERVIEW]
 SIDEBAR_AUTO_HIDE_WIDTH = 1100
 SIDEBAR_WIDTH = 220
-SIDEBAR_RAIL_WIDTH = 48
 
 
 def step_no(page: int) -> int:
@@ -531,6 +560,55 @@ def _page_header(lay: QVBoxLayout, page: int, subtitle: str) -> QLabel:
     lay.addWidget(t)
     lay.addWidget(s)
     return s
+
+
+class ColumnTableDelegate(QStyledItemDelegate):
+    """Cell editor of the Prompt Designer's column table: a hint in every empty cell and,
+    in the Group cell, suggestions taken from the groups already in the table."""
+
+    PLACEHOLDERS = {
+        1: "Group, e.g. Outcomes",
+        2: "Column name, e.g. Temperature (°C)",
+        3: "Empty = automatic from the column name",
+        5: "e.g. Yes; No; Not_reported",
+        6: "What goes in and what does NOT",
+        7: "e.g. Design = RCT",
+    }
+    TYPE_COLUMN = 4
+
+    def createEditor(self, parent, option, index):  # noqa: N802 - Qt override
+        if index.column() == self.TYPE_COLUMN:
+            combo = QComboBox(parent)
+            combo.addItems(list(prompt_builder.SCHEMA_TYPES))
+            return combo
+        editor = super().createEditor(parent, option, index)
+        if isinstance(editor, QLineEdit):
+            editor.setPlaceholderText(self.PLACEHOLDERS.get(index.column(), ""))
+            if index.column() == 1:
+                model = index.model()
+                groups = sorted({
+                    str(model.index(r, 1).data() or "").strip() for r in range(model.rowCount())
+                } - {""}, key=str.lower)
+                completer = QCompleter(groups, editor)
+                completer.setCaseSensitivity(Qt.CaseInsensitive)
+                completer.setFilterMode(Qt.MatchContains)
+                editor.setCompleter(completer)
+        return editor
+
+    def setEditorData(self, editor, index):  # noqa: N802 - Qt override
+        if isinstance(editor, QComboBox) and index.column() == self.TYPE_COLUMN:
+            i = editor.findText(str(index.data() or "text"))
+            editor.setCurrentIndex(max(0, i))
+            return
+        super().setEditorData(editor, index)
+        if isinstance(editor, QLineEdit) and index.column() == 3 and str(index.data(Qt.UserRole) or "") == "auto":
+            editor.setText("")  # an automatic key is shown grey; typing replaces it, leaving it empty keeps it automatic
+
+    def setModelData(self, editor, model, index):  # noqa: N802 - Qt override
+        if isinstance(editor, QComboBox) and index.column() == self.TYPE_COLUMN:
+            model.setData(index, editor.currentText())
+            return
+        super().setModelData(editor, model, index)
 
 
 class FitComboBox(QComboBox):
@@ -590,6 +668,66 @@ class FileDropFrame(QFrame):
             self.files_dropped.emit(paths)
 
 
+class AttentionNotifier(QObject):
+    """Makes ALDET ask for attention while it is minimized or behind other windows.
+
+    Whenever a dialog or message box appears and the user is not looking at ALDET, the taskbar
+    entry flashes (Windows) / gets the "urgent" mark (Linux) until ALDET is brought back, and a
+    desktop notification is shown. Clicking the notification brings ALDET to the front.
+    """
+
+    def __init__(self, win: QMainWindow, icon: Optional[QIcon] = None) -> None:
+        super().__init__(win)
+        self._win = win
+        self._icon = icon if icon and not icon.isNull() else QIcon()
+        self._tray: Optional[QSystemTrayIcon] = None
+        self._last_msg_at = 0.0
+        QApplication.instance().installEventFilter(self)
+
+    def user_is_away(self) -> bool:
+        return (
+            self._win.isMinimized()
+            or not self._win.isVisible()
+            or QGuiApplication.applicationState() != Qt.ApplicationState.ApplicationActive
+        )
+
+    def request(self, title: str, message: str = "") -> None:
+        if not self.user_is_away():
+            return
+        QApplication.alert(self._win, 0)  # keeps flashing until ALDET is activated
+        if not QSystemTrayIcon.isSystemTrayAvailable() or self._icon.isNull():
+            return
+        if time.monotonic() - self._last_msg_at < 3:
+            return  # one event often opens a dialog right after its status update: one notification is enough
+        self._last_msg_at = time.monotonic()
+        if self._tray is None:
+            self._tray = QSystemTrayIcon(self._icon, self)
+            self._tray.setToolTip("ALDET")
+            self._tray.activated.connect(lambda *_: self.bring_forward())
+            self._tray.messageClicked.connect(self.bring_forward)
+        self._tray.show()
+        self._tray.showMessage(title or "ALDET", message or "ALDET needs your attention.", self._icon, 15000)
+
+    def bring_forward(self) -> None:
+        if self._win.isMinimized():
+            self._win.showNormal()
+        self._win.show()
+        self._win.raise_()
+        self._win.activateWindow()
+
+    def eventFilter(self, obj: QObject, event: QEvent) -> bool:
+        et = event.type()
+        if et == QEvent.Type.Show and isinstance(obj, QDialog) and obj.isWindow():
+            if isinstance(obj, QMessageBox):
+                text = re.sub(r"<[^>]+>", "", obj.text() or "").strip()
+                QTimer.singleShot(0, lambda t=obj.windowTitle(), m=text: self.request(t, m))
+            else:
+                QTimer.singleShot(0, lambda t=obj.windowTitle(): self.request(t, "ALDET is waiting for you."))
+        elif et == QEvent.Type.ApplicationActivate and self._tray is not None:
+            self._tray.hide()  # the user is back: the tray icon was only there for the notification
+        return False
+
+
 class MainWindow(QMainWindow):
     def __init__(self, app_icon: Optional[QIcon] = None) -> None:
         super().__init__()
@@ -603,12 +741,13 @@ class MainWindow(QMainWindow):
         self._fit_to_screen()
         if app_icon and not app_icon.isNull():
             self.setWindowIcon(app_icon)
+        self.attention = AttentionNotifier(self, app_icon or QApplication.windowIcon())
 
         self.proc: Optional[QProcess] = None
         self.pip_proc: Optional[QProcess] = None
         self.ping_thread: Optional[ApiPingThread] = None
         self.wizard_cfg: Dict[str, Any] = prompt_builder.get_default_config()
-        self.wizard_filename: str = "prompt_data_extraction_custom.docx"
+        self.wizard_filename: str = "prompt_data_extraction_custom.md"
         self.wizard_step: int = 0
         self.editor_current_docx: Optional[Path] = None
         self._editor_loaded_mtime: float = 0.0
@@ -616,6 +755,16 @@ class MainWindow(QMainWindow):
         self._sidebar_user_hidden: bool = False
         self._ext_log_file_path: Optional[Path] = None
         self._ext_last_eta: str = "calculating..."
+        self._ext_pause_state: str = ""  # "", "pausing" (finish articles in progress) or "stopping"
+        self._ext_saved_n: int = 0
+        self._ext_total_n: int = 0
+        self._ext_output_name: str = ""
+        self._ext_state_file: Optional[Path] = None
+        self._ext_pick_prompt: Optional[Path] = None  # newly saved prompt, selected on the Extraction page
+        self._ext_failed_file: Optional[Path] = None
+        self._ext_pause_file: Optional[Path] = None  # the running script watches it (see _send_pause_signal)
+        self._ext_out_decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        self._ext_out_partial: str = ""
 
         self.editor_analyze_timer = QTimer(self)
         self.editor_analyze_timer.setSingleShot(True)
@@ -647,6 +796,29 @@ class MainWindow(QMainWindow):
         tb_h = QHBoxLayout(topbar)
         tb_h.setContentsMargins(10, 6, 14, 6)
         tb_h.setSpacing(10)
+
+        # Show/hide the step list: first thing in the top bar, with a text label, so it is easy to find
+        # and never moves when the list folds away.
+        self.btn_toggle_sidebar = QPushButton()
+        self.btn_toggle_sidebar.setObjectName("SidebarToggle")
+        self.btn_toggle_sidebar.setFixedHeight(34)
+        self.btn_toggle_sidebar.setIconSize(QSize(18, 18))
+        self.btn_toggle_sidebar.setCursor(Qt.PointingHandCursor)
+        self.btn_toggle_sidebar.setAccessibleName("Show or hide the step list")
+        self.btn_toggle_sidebar.setIcon(build_sidebar_toggle_icon(False))
+        self.btn_toggle_sidebar.setText("Hide Steps")
+        self.btn_toggle_sidebar.setMinimumWidth(  # same width for both labels: the top bar never shifts
+            self.btn_toggle_sidebar.fontMetrics().horizontalAdvance("Show Steps") + 64
+        )
+        self.btn_toggle_sidebar.setToolTip("Hide the step list on the left (Ctrl+B)")
+        self.btn_toggle_sidebar.clicked.connect(self.toggle_sidebar)
+        self.shortcut_sidebar = QShortcut(QKeySequence("Ctrl+B"), self)
+        self.shortcut_sidebar.activated.connect(self.toggle_sidebar)
+        tb_h.addWidget(self.btn_toggle_sidebar)
+        tb_sep = QFrame()
+        tb_sep.setFrameShape(QFrame.VLine)
+        tb_sep.setStyleSheet(f"color: {COLORS['border_control']};")
+        tb_h.addWidget(tb_sep)
 
         if ICON_PNG_32.exists():
             logo_top = QLabel()
@@ -691,8 +863,7 @@ class MainWindow(QMainWindow):
         body_h.setContentsMargins(0, 0, 0, 0)
         body_h.setSpacing(0)
 
-        # The show/hide toggle lives inside the sidebar itself. Collapsed, the sidebar becomes a slim
-        # rail that keeps only the toggle, so the button never jumps somewhere else.
+        # The show/hide toggle lives in the top bar (see above); hidden, the step list folds away completely.
         self.sidebar = QFrame()
         self.sidebar.setObjectName("Sidebar")
         self.sidebar.setFixedWidth(SIDEBAR_WIDTH)
@@ -700,31 +871,16 @@ class MainWindow(QMainWindow):
         sb_outer.setContentsMargins(8, 8, 8, 12)
         sb_outer.setSpacing(4)
 
-        sb_head = QHBoxLayout()
-        sb_head.setContentsMargins(0, 0, 0, 0)
-        sb_head.setSpacing(6)
-        self.btn_toggle_sidebar = QPushButton()
-        self.btn_toggle_sidebar.setObjectName("IconBtn")
-        self.btn_toggle_sidebar.setIcon(build_sidebar_toggle_icon(False))
-        self.btn_toggle_sidebar.setFixedSize(32, 30)
-        self.btn_toggle_sidebar.setCursor(Qt.PointingHandCursor)
-        self.btn_toggle_sidebar.setToolTip("Hide the step list (Ctrl+B)")
-        self.btn_toggle_sidebar.setAccessibleName("Show or hide the step list")
-        self.btn_toggle_sidebar.clicked.connect(self.toggle_sidebar)
-        self.shortcut_sidebar = QShortcut(QKeySequence("Ctrl+B"), self)
-        self.shortcut_sidebar.activated.connect(self.toggle_sidebar)
         self.lbl_sidebar_title = QLabel("STEPS")
         self.lbl_sidebar_title.setObjectName("SectionLabel")
-        sb_head.addWidget(self.btn_toggle_sidebar)
-        sb_head.addWidget(self.lbl_sidebar_title, 1)
-        sb_outer.addLayout(sb_head)
+        self.lbl_sidebar_title.setContentsMargins(4, 4, 0, 0)
+        sb_outer.addWidget(self.lbl_sidebar_title)
 
         self.sidebar_content = QWidget()
         sb = QVBoxLayout(self.sidebar_content)
         sb.setContentsMargins(2, 0, 2, 0)
         sb.setSpacing(3)
         sb_outer.addWidget(self.sidebar_content, 1)
-        sb_outer.addStretch(0)  # keeps the toggle at the top when the rail is collapsed
         self._sidebar_expanded = True
 
         self.nav_buttons: Dict[int, QPushButton] = {}
@@ -840,13 +996,12 @@ class MainWindow(QMainWindow):
         self.resize(max(w, self.minimumWidth()), max(h, self.minimumHeight()))
 
     def _apply_sidebar_visibility(self, visible: bool) -> None:
-        """Expanded: full step list. Collapsed: a slim rail with only the toggle button."""
+        """Shown: the full step list. Hidden: the list folds away; the top-bar button brings it back."""
         self._sidebar_expanded = visible
-        self.sidebar_content.setVisible(visible)
-        self.lbl_sidebar_title.setVisible(visible)
-        self.sidebar.setFixedWidth(SIDEBAR_WIDTH if visible else SIDEBAR_RAIL_WIDTH)
+        self.sidebar.setVisible(visible)
         self.btn_toggle_sidebar.setIcon(build_sidebar_toggle_icon(not visible))
-        self.btn_toggle_sidebar.setToolTip(("Hide" if visible else "Show") + " the step list (Ctrl+B)")
+        self.btn_toggle_sidebar.setText("Hide Steps" if visible else "Show Steps")
+        self.btn_toggle_sidebar.setToolTip(("Hide" if visible else "Show") + " the step list on the left (Ctrl+B)")
 
     def toggle_sidebar(self) -> None:
         visible = not self._sidebar_expanded
@@ -1039,13 +1194,7 @@ class MainWindow(QMainWindow):
                 event.ignore()
                 return
             if clicked == btn_save_close:
-                pid = self.proc.processId()
-                if pid > 0 and os.name != "nt":
-                    try:
-                        os.kill(pid, signal.SIGINT)
-                    except OSError:
-                        self.proc.terminate()
-                else:
+                if not self._send_pause_signal():
                     self.proc.terminate()
                 self.proc.waitForFinished(4000)
                 if self.proc.state() != QProcess.NotRunning:
@@ -1319,9 +1468,10 @@ class MainWindow(QMainWindow):
     def _reset_project_ui_state(self) -> None:
         """Forgets what belonged to the previous project (editor file, designer draft, extraction log)."""
         self.wizard_cfg = prompt_builder.get_default_config()
-        self.wizard_filename = "prompt_data_extraction_custom.docx"
+        self.wizard_filename = "prompt_data_extraction_custom.md"
         self.wizard_step = 0
         self.editor_current_docx = None
+        self._ext_pick_prompt = None
         self._clear_editor_silently()
         self.ext_log.clear()
         self._ext_log_file_path = None
@@ -1683,8 +1833,14 @@ class MainWindow(QMainWindow):
         btn_folder = QPushButton("Open Folder")
         btn_folder.setToolTip("You can also copy files straight into this folder.")
         btn_folder.clicked.connect(lambda: _open_local_path(launcher.ARTICLES_DIR))
+        btn_find = QPushButton("Find Articles Online...")
+        btn_find.setToolTip(
+            "Search Europe PMC, PubMed and OpenAlex, download the open-access PDFs and supplementary files, "
+            "and get the paywalled ones through CAPES / your institution.")
+        btn_find.clicked.connect(self.action_find_articles)
         dl.addWidget(d_txt, 1)
         dl.addWidget(btn_add)
+        dl.addWidget(btn_find)
         dl.addWidget(btn_folder)
         drop.files_dropped.connect(self._add_article_paths)
         lay.addWidget(drop)
@@ -1723,6 +1879,21 @@ class MainWindow(QMainWindow):
         sl.addWidget(self.btn_unmark_supp)
         lay.addWidget(card_supp)
 
+        card_prisma = _make_card()
+        pl = QHBoxLayout(card_prisma)
+        pl.setContentsMargins(18, 12, 18, 12)
+        pl.setSpacing(12)
+        self.lbl_prisma_status = QLabel("")
+        self.lbl_prisma_status.setTextFormat(Qt.RichText)
+        self.lbl_prisma_status.setWordWrap(True)
+        btn_prisma = QPushButton("PRISMA Records...")
+        btn_prisma.setToolTip("Searches, imported lists and full texts retrieved, with the numbers for the PRISMA "
+                              "flow diagram. Saved in the project's Search folder.")
+        btn_prisma.clicked.connect(self.action_prisma_records)
+        pl.addWidget(self.lbl_prisma_status, 1)
+        pl.addWidget(btn_prisma)
+        lay.addWidget(card_prisma)
+
         self.lbl_articles_count = QLabel("")
         self.lbl_articles_count.setObjectName("SectionLabel")
         lay.addWidget(self.lbl_articles_count)
@@ -1746,7 +1917,38 @@ class MainWindow(QMainWindow):
         lay.addWidget(self.tbl_articles, 1)
         return container
 
+    def action_find_articles(self) -> None:
+        from article_search_dialog import ArticleSearchDialog
+        dlg = ArticleSearchDialog(self)
+        self._polish_interaction(dlg)
+        dlg.exec()
+        self.refresh_articles_page()
+
+    def action_prisma_records(self) -> None:
+        from prisma_dialog import PrismaRecordsDialog
+        dlg = PrismaRecordsDialog(self)
+        self._polish_interaction(dlg)
+        dlg.exec()
+
+    def _refresh_prisma_card(self) -> None:
+        import prisma_records
+        d = prisma_records.collect(launcher.PROJECT_DIR, launcher.STATE_DIR)
+        n_s = sum(1 for e in d["entries"] if e["kind"] == "Online search")
+        n_i = len(d["entries"]) - n_s
+        r = d["retrieval"]
+        if d["entries"] or r["sought"]:
+            self.lbl_prisma_status.setText(
+                f"<b>4 · PRISMA records</b><br><span style='color:#94A3B8;'>{n_s} database search(es) and {n_i} "
+                f"imported file(s) logged · {r['retrieved']} of {r['sought']} full texts retrieved. ALDET records "
+                "them for the PRISMA flow diagram in the project's <b>Search</b> folder.</span>")
+        else:
+            self.lbl_prisma_status.setText(
+                "<b>4 · PRISMA records</b><br><span style='color:#94A3B8;'>Searches and imported lists made in "
+                "<b>Find Articles Online</b> are logged automatically, with the records per database and the full "
+                "texts retrieved, for the PRISMA flow diagram.</span>")
+
     def refresh_articles_page(self) -> None:
+        self._refresh_prisma_card()
         files = sorted(launcher._list_input_article_files(launcher.ARTICLES_DIR), key=lambda p: p.name.lower())
         unsafe = {old for old, _ in filenames.plan_renames(launcher.ARTICLES_DIR)}
         links = filenames.match_supplements([p.name for p in files])
@@ -2171,7 +2373,7 @@ class MainWindow(QMainWindow):
             return
         self.req_console.clear()
         prov = launcher.load_settings().get("provider", "gemini")
-        pkgs = [dist_name for dist_name, _, _ in diagnostics.get_packages_for_provider(prov)]
+        pkgs = [diagnostics.pip_requirement(dist_name) for dist_name, _, _ in diagnostics.get_packages_for_provider(prov)]
         cmd_args = ["-m", "pip", "install", "--upgrade"] + pkgs
 
         self.req_console.appendPlainText(f"Running: {sys.executable} {' '.join(cmd_args)}\n")
@@ -2458,13 +2660,6 @@ class MainWindow(QMainWindow):
                 "tpm": self.spn_tpm.value(),
                 "rpd": self.spn_rpd.value(),
             }
-            # Keep the quality-check choices made in Run Extraction (a second model of another provider is dropped).
-            previous = launcher.load_settings()
-            for key in ("quality_review", "quality_audit_lessons"):
-                if key in previous:
-                    settings[key] = previous[key]
-            if previous.get("provider") == pkey and previous.get("quality_second_model") not in (None, mid):
-                settings["quality_second_model"] = previous["quality_second_model"]
             launcher.save_settings(settings)
             entered_k = self.inp_apikey.text().strip()
             if entered_k:
@@ -2506,10 +2701,15 @@ class MainWindow(QMainWindow):
     # PAGE 3: STEP 03 · PROMPT DESIGNER (ZERO HORIZONTAL OVERFLOW)
     # ==========================================================================
 
-    WIZ_STEPS = [
-        "1 Topic", "2 Goal", "3 Include", "4 Exclude", "5 Rows", "6 Special cases", "7 Columns",
-        "8 Keep apart", "9 Derived", "10 Rigor", "11 Units", "12 Sources", "13 Pitfalls", "14 File names",
-    ]
+    WIZ_STEPS = ["1 Topic", "2 Columns", "3 Rows · optional", "4 Articles · optional",
+                 "5 Rules · optional", "6 Save"]
+    WIZ_COLUMNS_STEP = 1
+    # Columns of the schema table (column 0 is the row checkbox).
+    COL_HEADERS = ["", "Group", "Column name (unit)", "Key", "Type", "Only these values ('; ')",
+                   "What the AI should write here", "Required only if"]
+    COL_GROUP, COL_NAME, COL_KEY, COL_TYPE, COL_ALLOWED, COL_RULE, COL_REQ = range(1, 8)
+    # Shown only with "Show advanced settings": the simple view is just name + instruction.
+    COL_ADVANCED = (COL_GROUP, COL_KEY, COL_TYPE, COL_ALLOWED, COL_REQ)
 
     def _build_wizard_page(self) -> QWidget:
         # No scroll area: the page is laid out to fit the window; text boxes grow and shrink with it.
@@ -2519,8 +2719,9 @@ class MainWindow(QMainWindow):
         lay.setSpacing(8)
         _page_header(
             lay, PAGE_DESIGNER,
-            f"Answer {len(self.WIZ_STEPS)} short questions about your research; ALDET turns them into a precise, "
-            "AI-optimized extraction prompt. Unanswered questions keep sensible defaults.",
+            "Answer a few questions in plain words and ALDET writes the instructions (the <i>prompt</i>) for the AI. "
+            "<b>Only steps 1 and 2 are needed</b>; the optional steps already have safe defaults. "
+            "Every box shows a short example in grey: write your own answer in its place.",
         )
 
         bar = QHBoxLayout()
@@ -2528,10 +2729,13 @@ class MainWindow(QMainWindow):
         bar.addWidget(QLabel("Start from:"))
         self.cmb_start_from = FitComboBox()
         self.cmb_start_from.setToolTip(
-            "A discipline template (fills rows, columns, pitfalls...), a worked example, one of your saved prompts, or a blank form."
+            "One of your saved prompts or drafts, or a blank form."
         )
-        btn_load = QPushButton("Load")
+        btn_load = QPushButton("Use")
+        btn_load.setToolTip("Fill the form with the choice on the left.")
         btn_load.clicked.connect(self.action_wizard_start_from)
+        btn_help = QPushButton("How does it work?")
+        btn_help.clicked.connect(self._show_designer_help)
         self.lbl_wiz_loaded = QLabel("")
         self.lbl_wiz_loaded.setObjectName("Muted")
         self.lbl_wiz_loaded.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
@@ -2542,21 +2746,29 @@ class MainWindow(QMainWindow):
         self.btn_wiz_save.setObjectName("PrimaryBtn")
         self.btn_wiz_save.setToolTip("Save to Prompts/. You can save at any question; unanswered ones keep sensible defaults.")
         self.btn_wiz_save.clicked.connect(self.action_save_wizard_prompt)
+        btn_save_answers = QPushButton("Save Draft")
+        btn_save_answers.setToolTip(
+            "Not finished yet? Save your answers as a draft and come back later "
+            "(reopen it from 'Start from'). The prompt is only built by Save Prompt."
+        )
+        btn_save_answers.clicked.connect(self.action_save_wizard_answers)
         bar.addWidget(self.cmb_start_from, 2)
         bar.addWidget(btn_load)
+        bar.addWidget(btn_help)
         bar.addWidget(self.lbl_wiz_loaded, 1)
         self.lbl_wiz_saved = QLabel("")
         self.lbl_wiz_saved.setTextFormat(Qt.RichText)
         bar.addWidget(self.lbl_wiz_saved)
         bar.addWidget(btn_preview)
+        bar.addWidget(btn_save_answers)
         bar.addWidget(self.btn_wiz_save)
         lay.addLayout(bar)
 
-        # Question tabs (2 rows of 7). They also show where you are, so no separate progress bar.
+        # Step tabs (one row). They also show where you are, so no separate progress bar.
         pills_grid = QGridLayout()
         pills_grid.setSpacing(4)
         self.step_pills: List[QPushButton] = []
-        per_row = (len(self.WIZ_STEPS) + 1) // 2
+        per_row = len(self.WIZ_STEPS)
         for idx, slbl in enumerate(self.WIZ_STEPS):
             b = QPushButton(slbl)
             b.setObjectName("StepPill")
@@ -2573,8 +2785,7 @@ class MainWindow(QMainWindow):
         self._populate_wizard_cards()
         for box in (
             self.inp_goal, self.inp_inc, self.inp_exc, self.inp_borderline, self.inp_newrow, self.inp_notnewrow,
-            self.inp_special, self.inp_confusable, self.inp_assumptions, self.inp_pitfalls, self.inp_fewshot,
-            self.tbl_cols, self.tbl_derived,
+            self.inp_special, self.tbl_cols,
         ):
             box.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Ignored)
             box.setMinimumHeight(56)
@@ -2582,17 +2793,17 @@ class MainWindow(QMainWindow):
         # Question navigation: large, high-contrast buttons on both sides, with the position in between.
         nav_h = QHBoxLayout()
         nav_h.setSpacing(12)
-        self.btn_wiz_prev = QPushButton("←  Previous Question")
+        self.btn_wiz_prev = QPushButton("←  Previous Step")
         self.btn_wiz_prev.setObjectName("WizNavBtn")
         self.btn_wiz_prev.setStyleSheet("font-size: 15px;")
         self.btn_wiz_prev.setMinimumSize(220, 42)
-        self.btn_wiz_prev.setToolTip("Previous question (Ctrl+PgUp)")
+        self.btn_wiz_prev.setToolTip("Previous step (Ctrl+PgUp)")
         self.btn_wiz_prev.clicked.connect(lambda: self._goto_wizard_step(max(0, self.wizard_step - 1)))
-        self.btn_wiz_next = QPushButton("Next Question  →")
+        self.btn_wiz_next = QPushButton("Next Step  →")
         self.btn_wiz_next.setObjectName("PrimaryBtn")
         self.btn_wiz_next.setStyleSheet("font-size: 15px;")
         self.btn_wiz_next.setMinimumSize(220, 42)
-        self.btn_wiz_next.setToolTip("Next question (Ctrl+PgDown)")
+        self.btn_wiz_next.setToolTip("Next step (Ctrl+PgDown)")
         self.btn_wiz_next.clicked.connect(self._on_wizard_next)
         self.lbl_wiz_pos = QLabel("")
         self.lbl_wiz_pos.setObjectName("Muted")
@@ -2612,16 +2823,23 @@ class MainWindow(QMainWindow):
         self._goto_wizard_step(0)
         return container
 
-    def _make_step_card(self, step_num: int, title: str, desc: str, examples: List[str], why: str = "") -> Tuple[QWidget, QVBoxLayout]:
+    def _make_step_card(self, step_num: int, title: str, desc: str, examples: List[str], why: str = "",
+                        optional: bool = False) -> Tuple[QWidget, QVBoxLayout]:
         card = _make_card()
         cl = QVBoxLayout(card)
         cl.setContentsMargins(18, 12, 18, 12)
         cl.setSpacing(8)
 
-        hdr = QLabel(f"{step_num}. {title}")
+        badge = (
+            " &nbsp;<span style='font-size:12px; color:#34D399; font-weight:600;'>OPTIONAL — the defaults work; "
+            "skip it with Next Step if you are unsure</span>" if optional else ""
+        )
+        hdr = QLabel(f"{step_num}. {html_escape(title)}{badge}")
+        hdr.setTextFormat(Qt.RichText)
         hdr.setStyleSheet("font-size: 15px; font-weight: 700; color: #22D3EE;")
         hdr.setWordWrap(True)
         d_lbl = QLabel(desc)
+        d_lbl.setTextFormat(Qt.RichText)
         d_lbl.setWordWrap(True)
         cl.addWidget(hdr)
         cl.addWidget(d_lbl)
@@ -2633,7 +2851,7 @@ class MainWindow(QMainWindow):
             cl.addWidget(w_lbl)
 
         if examples:
-            ex_lbl = QLabel("<b>Examples:</b><br>" + "<br>".join(f"• {html_escape(e)}" for e in examples))
+            ex_lbl = QLabel("<b>For example:</b><br>" + "<br>".join(f"• {html_escape(e)}" for e in examples))
             ex_lbl.setObjectName("Muted")
             ex_lbl.setTextFormat(Qt.RichText)
             ex_lbl.setWordWrap(True)
@@ -2647,208 +2865,202 @@ class MainWindow(QMainWindow):
         return box
 
     def _populate_wizard_cards(self) -> None:
-        # 1 · Topic --------------------------------------------------------------------------
+        # 1 · Topic and goal -----------------------------------------------------------------
         w, l = self._make_step_card(
-            1, "Research field and exact topic",
-            "Name your academic field and the precise subject of the articles you will extract.",
-            [
-                "Clinical Psychology — CBT interventions for adolescent anxiety",
-                "Ecology — effects of urbanization on pollinator diversity",
-                "Economics — minimum wage increases and employment",
-                "Materials Science — biodegradable polymer films for food packaging",
-            ],
-            why="The field sets the AI's expert vocabulary; the topic is how it recognizes relevant data.",
+            1, "What are your articles about?",
+            "Describe your research in your own words, as you would to a colleague. Short answers are fine.",
+            [],
+            why="The AI reads every article with this in mind: it uses your area's vocabulary and "
+                "recognizes which data matter for your question.",
         )
         self.inp_field = QLineEdit()
-        self.inp_field.setPlaceholderText("e.g. Public Health")
+        self.inp_field.setPlaceholderText("e.g. Food Science, Nursing, Economics, Materials Science")
         self.inp_domain = QLineEdit()
-        self.inp_domain.setPlaceholderText("e.g. School-based physical activity programs for children")
-        f = QFormLayout()
-        f.setSpacing(10)
-        f.addRow("Academic field:", self.inp_field)
-        f.addRow("Specific topic:", self.inp_domain)
-        l.addLayout(f)
-        l.addStretch(1)
-        self.wiz_stack.addWidget(_wrap_vertical_scroll(w))
-
-        # 2 · Goal ---------------------------------------------------------------------------
-        w, l = self._make_step_card(
-            2, "Research goal and how the data will be used",
-            "Which question must the finished table answer, and what analysis will you run on it?",
-            [
-                "Compare treatment effectiveness, dosage, and dropout rates across randomized trials.",
-                "Relate processing conditions to the mechanical properties of the produced material.",
-                "Map which theories and methods are used to study a policy across countries.",
-            ],
-            why="The intended analysis changes what the AI must preserve: effect sizes and n for meta-analysis, "
-                "one clean numeric variable per column for modeling, verbatim quotes for qualitative synthesis.",
+        self.inp_domain.setPlaceholderText("e.g. Effect of physical exercise on blood pressure in older adults")
+        self.inp_goal = self._lines_box(
+            "e.g. Compare how the type, dose and duration of the intervention change the main outcome."
         )
-        self.inp_goal = self._lines_box("One or two sentences: what you want to learn or compare.")
         self.cmb_analysis = FitComboBox()
         for key, (label, _) in prompt_builder.INTENDED_ANALYSIS.items():
             self.cmb_analysis.addItem(label, key)
-        l.addWidget(QLabel("Research goal:"))
-        l.addWidget(self.inp_goal, 1)
+        self.inp_field.textChanged.connect(self._autofill_file_names)
+        self.inp_domain.textChanged.connect(self._autofill_file_names)
         f = QFormLayout()
-        f.addRow("The data will be used for:", self.cmb_analysis)
+        f.setSpacing(10)
+        f.addRow("Your research area:", self.inp_field)
+        f.addRow("Topic of the articles:", self.inp_domain)
+        f.addRow("What will you do with the table?", self.cmb_analysis)
         l.addLayout(f)
+        l.addWidget(QLabel("What do you want to find out? (one or two sentences)"))
+        l.addWidget(self.inp_goal, 1)
         self.wiz_stack.addWidget(_wrap_vertical_scroll(w))
 
-        # 3 · Inclusion ----------------------------------------------------------------------
+        # 2 · Columns (the heart of the prompt) ---------------------------------------------
         w, l = self._make_step_card(
-            3, "Which articles to INCLUDE",
-            "Objective eligibility rules: study type, population or material, design, and the minimum data an article must report.",
-            [
-                "Original clinical studies reporting quantitative patient outcomes, published after 2015.",
-                "Field studies measuring species richness in urban and rural sites.",
-                "Laboratory studies reporting at least one measured property of the produced material.",
-            ],
-            why="Clear criteria let the AI classify every file in the Screening sheet instead of extracting off-topic papers.",
+            2, "What information do you want from each article?",
+            "Each line below becomes <b>one column of your Excel table</b>. Write the column name (with the unit in "
+            "parentheses) and, in plain words, what the AI should write there. The AI fills only these columns. "
+            "<span style='color:#94A3B8;'>Title, authors, year, DOI and IDs are added automatically: no need to list them.</span>",
+            ["Temperature (°C)  →  The temperature of the test, as a single number.",
+             "Country  →  The country where the data were collected, exactly as written in the article."],
         )
-        self.inp_inc = self._lines_box("Default if empty: primary studies reporting original findings on the topic.")
-        l.addWidget(QLabel("Inclusion criteria:"))
-        l.addWidget(self.inp_inc, 1)
-        self.wiz_stack.addWidget(_wrap_vertical_scroll(w))
-
-        # 4 · Exclusion + borderline --------------------------------------------------------
-        w, l = self._make_step_card(
-            4, "Which articles to SKIP, and borderline cases",
-            "Excluded studies are logged in Screening with zero Database rows. Then list the near-misses that look "
-            "relevant but are not (or are), with the decision you want — one per line.",
-            [
-                "Conference abstracts that repeat a full paper in the batch -> Duplicate.",
-                "Modeling studies that only reuse data from another included study -> Out of scope.",
-                "Mixed populations where the target group is reported separately -> Included (target group only).",
-            ],
-            why="Models are least consistent on borderline papers; an explicit decision for each makes screening reproducible.",
+        # Column 0 holds a checkbox per row; the others are the column definition (one schema row).
+        self.tbl_cols = QTableWidget(0, len(self.COL_HEADERS))
+        self.tbl_cols.setAlternatingRowColors(True)
+        self.tbl_cols.setHorizontalHeaderLabels(self.COL_HEADERS)
+        for c, tip in (
+            (self.COL_NAME, "The column title in Excel. Put the unit in parentheses, e.g. 'Temperature (°C)'."),
+            (self.COL_RULE, "In plain words: what the AI should write here, and how (e.g. 'as a single number')."),
+            (self.COL_GROUP, "Optional heading that groups related columns (e.g. 'Sample', 'Results')."),
+            (self.COL_KEY, "JSON key the AI writes. Filled from the column name (grey) unless you type your own."),
+            (self.COL_TYPE, "text, number (decimal) or integer. Number columns accept a single number only: no units, ±, ranges."),
+            (self.COL_ALLOWED, "Closed list of values separated by '; '. Empty = free text or number."),
+            (self.COL_REQ, "Optional condition checked by ALDET, e.g. 'Design = RCT', 'Comparator != None' or 'Dose filled'."),
+        ):
+            self.tbl_cols.horizontalHeaderItem(c).setToolTip(tip)
+        hh = self.tbl_cols.horizontalHeader()
+        hh.setSectionResizeMode(0, QHeaderView.Fixed)
+        for c in range(1, len(self.COL_HEADERS)):
+            hh.setSectionResizeMode(c, QHeaderView.Interactive)
+        hh.setStretchLastSection(True)  # Required if takes the rest; the rule gets a wide fixed share
+        for c, width in ((0, 34), (self.COL_GROUP, 120), (self.COL_NAME, 240), (self.COL_KEY, 150),
+                         (self.COL_TYPE, 72), (self.COL_ALLOWED, 140), (self.COL_RULE, 360), (self.COL_REQ, 150)):
+            self.tbl_cols.setColumnWidth(c, width)
+        self.tbl_cols.setSelectionBehavior(QAbstractItemView.SelectRows)
+        # Click a selected cell, press F2 or just start typing to edit; Tab moves to the next cell.
+        self.tbl_cols.setEditTriggers(
+            QAbstractItemView.DoubleClicked | QAbstractItemView.SelectedClicked
+            | QAbstractItemView.EditKeyPressed | QAbstractItemView.AnyKeyPressed
         )
-        self.inp_exc = self._lines_box("Default if empty: reviews without original data, editorials, and off-topic studies.")
-        self.inp_borderline = self._lines_box("Near-miss case -> decision   (one per line, optional)")
-        l.addWidget(QLabel("Exclusion criteria:"))
-        l.addWidget(self.inp_exc, 1)
-        l.addWidget(QLabel("Borderline cases and their decision (optional, one per line):"))
-        l.addWidget(self.inp_borderline, 1)
-        self.wiz_stack.addWidget(_wrap_vertical_scroll(w))
+        self.tbl_cols.setItemDelegate(ColumnTableDelegate(self.tbl_cols))
+        self.tbl_cols.verticalHeader().setDefaultSectionSize(34)
+        self.tbl_cols.itemChanged.connect(self._on_col_item_changed)
+        for c in self.COL_ADVANCED:
+            self.tbl_cols.setColumnHidden(c, True)
+        col_btns = QHBoxLayout()
+        self.chk_cols_all = QCheckBox("Select all")
+        self.chk_cols_all.setToolTip("Check or uncheck every column in the table.")
+        self.chk_cols_all.clicked.connect(self._on_select_all_cols)
+        b_add_c = QPushButton("+ Add Column")
+        b_add_c.clicked.connect(self._add_blank_col_row)
+        self.btn_rem_cols = QPushButton("Remove Checked")
+        self.btn_rem_cols.setToolTip("Removes the checked columns (or, if none is checked, the selected rows).")
+        self.btn_rem_cols.clicked.connect(self._remove_selected_col_rows)
+        b_add_c.setObjectName("PrimaryBtn")
+        self.chk_cols_advanced = QCheckBox("Show advanced settings")
+        self.chk_cols_advanced.setToolTip(
+            "Also show Group, Key, Type (text / number), a closed list of allowed values and "
+            "'Required only if' conditions. ALDET checks them after every answer."
+        )
+        self.chk_cols_advanced.toggled.connect(self._on_cols_advanced_toggled)
+        self.lbl_cols_count = QLabel("")
+        self.lbl_cols_count.setObjectName("Muted")
+        self.lbl_cols_count.setTextFormat(Qt.RichText)
+        self.lbl_cols_count.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        col_btns.addWidget(b_add_c)
+        col_btns.addWidget(self.btn_rem_cols)
+        col_btns.addWidget(self.chk_cols_all)
+        col_btns.addStretch(1)
+        col_btns.addWidget(self.chk_cols_advanced)
+        l.addLayout(col_btns)
+        l.addWidget(self.tbl_cols, 1)
+        l.addWidget(self.lbl_cols_count)
+        self.wiz_stack.addWidget(w)  # no scroll wrapper: the table scrolls itself and takes all the height
 
-        # 5 · Rows ---------------------------------------------------------------------------
+        # 3 · Records ------------------------------------------------------------------------
         w, l = self._make_step_card(
-            5, "What is ONE row of your table?",
-            "Define the unit of one row, what makes a new row, and what must NOT become a new row.",
-            [
-                "One row = one treatment arm (prefix ARM) / one sampling site (SITE) / one tested sample (EXP)",
-                "New row when: the intervention, dose, population subgroup, site, or experimental condition changes",
-                "Not a new row: the same unit measured at several time points (time-qualified columns), replicates",
-            ],
-            why="This is the most common source of extraction errors: collapsed series or replicates split into rows.",
+            3, "What does one row of your table represent?",
+            "One article often reports several samples, groups or conditions. Tell the AI when to write a separate row.",
+            ["Drug trial: one row = one patient group (a new row for each dose).",
+             "Lab study: one row = one tested sample (a new row when the recipe or test conditions change).",
+             "Survey study: one row = one article (one summary row)."],
+            why="Mixing several samples in one row, or splitting repeated measurements into many rows, "
+                "are the most common extraction errors.",
+            optional=True,
         )
         self.inp_unit = QLineEdit()
+        self.inp_unit.setPlaceholderText("e.g. patient group, tested sample, interview participant, policy case")
         self.inp_prefix = QLineEdit()
+        self.inp_prefix.setPlaceholderText("REC")
         self.inp_prefix.setMaximumWidth(160)
         self.cmb_arm_split = FitComboBox()
         self.cmb_arm_split.addItem("One row for EVERY group, dose & condition (Recommended)", "disaggregate_all")
         self.cmb_arm_split.addItem("Only primary groups + controls", "primary_and_control")
         self.cmb_arm_split.addItem("One summary row per article", "study_level_summary")
-        self.inp_newrow = self._lines_box("Create a new row only when ... changes")
-        self.inp_notnewrow = self._lines_box("Do NOT create a new row for ...")
+        self.inp_newrow = self._lines_box(
+            "e.g. the dose, the material or the patient group changes. Empty = a general rule that fits any study."
+        )
+        self.inp_notnewrow = self._lines_box(
+            "e.g. the same sample measured at several times; replicates. Empty = a general rule that fits any study."
+        )
+        self.inp_special = self._lines_box(
+            "One rule per line, e.g. Keep control groups as their own rows. "
+            "Empty = general rules (controls, null results, missing data)."
+        )
         f = QFormLayout()
         f.setSpacing(8)
-        f.addRow("Each row is one:", self.inp_unit)
+        f.addRow("One row = one:", self.inp_unit)
+        f.addRow("Articles with several groups:", self.cmb_arm_split)
         f.addRow("Row ID prefix (2–5 letters):", self.inp_prefix)
-        f.addRow("Studies with several groups:", self.cmb_arm_split)
         l.addLayout(f)
-        l.addWidget(QLabel("A new row is created when:"))
-        l.addWidget(self.inp_newrow, 1)
-        l.addWidget(QLabel("NOT a new row:"))
-        l.addWidget(self.inp_notnewrow, 1)
+        for label, box in (("Start a new row when this changes:", self.inp_newrow),
+                           ("Do NOT start a new row for:", self.inp_notnewrow),
+                           ("Special cases (one per line):", self.inp_special)):
+            l.addWidget(QLabel(label))
+            l.addWidget(box, 1)
         self.wiz_stack.addWidget(_wrap_vertical_scroll(w))
 
-        # 6 · Special cases ------------------------------------------------------------------
+        # 4 · Screening ----------------------------------------------------------------------
         w, l = self._make_step_card(
-            6, "Special cases and boundary rules",
-            "How to handle controls, failed or negative results, and systems at the edge of your scope — one rule per line.",
-            [
-                "Keep control and placebo groups as their own rows, tagged in Record_Type.",
-                "Keep failed or null results as rows (outcome recorded as failure, not NaN).",
-                "When a sample is later processed into another product, extract only the stage your topic covers.",
-            ],
-            why="Without these rules the AI drops controls and failures (biasing your data) or extracts the wrong stage of a process.",
+            4, "Which articles count for your review?",
+            "Articles that do not fit are skipped and listed in the <b>Screening</b> sheet, so you can check them. "
+            "Leave a box empty to keep the default shown in grey.",
+            ["Include: original studies that measure the outcome you are studying.",
+             "Skip: review articles, editorials, conference abstracts.",
+             "Borderline: only a subgroup matches your topic -> include, extract that subgroup only"],
+            optional=True,
         )
-        self.inp_special = self._lines_box("One rule per line")
-        l.addWidget(self.inp_special, 1)
+        self.inp_inc = self._lines_box("Default if empty: primary studies reporting original findings on the topic.")
+        self.inp_exc = self._lines_box("Default if empty: reviews without original data, editorials, and off-topic studies.")
+        self.inp_borderline = self._lines_box("e.g. Only the abstract is available -> Out of scope")
+        for label, box in (("Include articles that:", self.inp_inc), ("Skip articles that:", self.inp_exc),
+                           ("Doubtful cases, one per line as 'case -> decision':", self.inp_borderline)):
+            l.addWidget(QLabel(label))
+            l.addWidget(box, 1)
         self.wiz_stack.addWidget(_wrap_vertical_scroll(w))
 
-        # 7 · Columns ------------------------------------------------------------------------
+        # 5 · Rules --------------------------------------------------------------------------
         w, l = self._make_step_card(
-            7, "Columns of the Database (variables to extract)",
-            "IDs, title, authors, year, DOI, summary, replicates and provenance columns are added automatically. "
-            "Group related columns (each group becomes a section of the prompt). Put units in parentheses, "
-            "e.g. 'Temperature (°C)', and for categories list the allowed values in the rule.",
-            [
-                "Group: Study Design | Study_Design | Allowed values: RCT, Cohort, Case-control, Cross-sectional, or NaN.",
-                "Group: Outcomes | Follow_Up (months) | Time from baseline to the outcome measurement for this row.",
-            ],
+            5, "Rules of your field",
+            "Choose how careful the AI must be. The other rules are for when a pilot run shows a recurring "
+            "mistake: write one rule per line, in plain words.",
+            [],
+            why="Telling the AI what it must never assume, and which look-alike measurements it must never mix, "
+                "removes the errors AI models make most often.",
+            optional=True,
         )
-        self.tbl_cols = QTableWidget(0, 3)
-        self.tbl_cols.setAlternatingRowColors(True)
-        self.tbl_cols.setHorizontalHeaderLabels(["Group", "Column name(s) ('; ' separates)", "Extraction rule (what goes in, what does NOT, allowed values)"])
-        hh = self.tbl_cols.horizontalHeader()
-        hh.setSectionResizeMode(0, QHeaderView.Interactive)
-        hh.setSectionResizeMode(1, QHeaderView.Interactive)
-        hh.setSectionResizeMode(2, QHeaderView.Stretch)
-        self.tbl_cols.setColumnWidth(0, 170)
-        self.tbl_cols.setColumnWidth(1, 300)
-        self.tbl_cols.setSelectionBehavior(QAbstractItemView.SelectRows)
-        col_btns = QHBoxLayout()
-        b_add_c = QPushButton("+ Add Column")
-        b_add_c.clicked.connect(self._add_blank_col_row)
-        b_rem_c = QPushButton("Remove Selected")
-        b_rem_c.clicked.connect(self._remove_selected_col_rows)
-        col_hint = QLabel("Double-click a cell to edit it.")
-        col_hint.setObjectName("Muted")
-        col_btns.addWidget(b_add_c)
-        col_btns.addWidget(b_rem_c)
-        col_btns.addStretch(1)
-        col_btns.addWidget(col_hint)
-        l.addLayout(col_btns)
-        l.addWidget(self.tbl_cols, 1)
-        self.wiz_stack.addWidget(_wrap_vertical_scroll(w))
-
-        # 8 · Keep apart / prohibited --------------------------------------------------------
-        w, l = self._make_step_card(
-            8, "Measurements that must never be mixed, and columns never to create",
-            "List look-alike measurements that belong to different entities, methods, or moments (one per line). "
-            "Then list columns the AI must never add, separated by ';'.",
-            [
-                "Baseline value vs. follow-up value vs. change from baseline.",
-                "Property of the raw material vs. property of the final product.",
-                "Prohibited columns: Funding_Source; Journal_Impact_Factor",
-            ],
-            why="Putting a value in a right-sounding but wrong column is the error models make most often.",
+        self.cmb_rigor = FitComboBox()
+        self.cmb_rigor.addItem("Strict literal only — zero inference (Recommended)", "strict_literal")
+        self.cmb_rigor.addItem("Allow exact calculations (formula noted)", "deterministic_math")
+        self.cmb_rigor.addItem("Anchored qualitative synthesis (each tied to a verbatim quote)", "qualitative_synthesis")
+        self.inp_assumptions = self._lines_box(
+            "e.g. Never assume 'room temperature' means 25 °C. Empty = general rules (no unstated defaults, "
+            "no outside knowledge)."
         )
-        self.inp_confusable = self._lines_box("Measurement A vs. measurement B (one pair per line)")
-        self.inp_excluded = QLineEdit()
-        self.inp_excluded.setPlaceholderText("Column_A; Column_B (optional)")
-        l.addWidget(QLabel("Measurements that must never be mixed:"))
-        l.addWidget(self.inp_confusable, 1)
-        f = QFormLayout()
-        f.addRow("Prohibited columns:", self.inp_excluded)
-        l.addLayout(f)
-        self.wiz_stack.addWidget(_wrap_vertical_scroll(w))
-
-        # 9 · Derived outcomes ---------------------------------------------------------------
-        w, l = self._make_step_card(
-            9, "Derived or standardized outcomes (optional)",
-            "Columns the AI computes from extracted values with a fixed decision rule, e.g. a yes/no outcome. "
-            "Write the rule so two people would always get the same answer, including when to write NaN.",
-            [
-                "Responder | 1 = symptom score reduced by >= 50% at the primary time point; 0 = less; NaN = not reported.",
-                "Meets_Standard | 1 = measured value within the regulatory limit stated in the study; 0 = above it; NaN = limit or value not reported.",
-            ],
-            why="An explicit decision matrix turns a subjective judgement into a reproducible variable for analysis.",
+        self.inp_confusable = self._lines_box("Measurement A vs. measurement B (e.g. baseline value vs. follow-up value)")
+        self.inp_domain_rules = self._lines_box(
+            "e.g. Treatment failure = relapse or death within 12 months; loss to follow-up is not failure."
+        )
+        self.inp_pitfalls = self._lines_box(
+            "Traps specific to your field, e.g. Never mix values per person with values per household. "
+            "Empty = general rules (no cited results, no merged groups)."
+        )
+        self.inp_fewshot = self._lines_box(
+            "Optional worked example: a tricky source sentence and the exact values you expect."
         )
         self.tbl_derived = QTableWidget(0, 2)
         self.tbl_derived.setAlternatingRowColors(True)
-        self.tbl_derived.setHorizontalHeaderLabels(["Column name", "Decision rule (values, conditions, NaN cases)"])
+        self.tbl_derived.setHorizontalHeaderLabels(["Derived column", "Decision rule (values, conditions, null cases)"])
         self.tbl_derived.horizontalHeader().setSectionResizeMode(0, QHeaderView.Interactive)
         self.tbl_derived.setColumnWidth(0, 220)
         self.tbl_derived.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
@@ -2861,125 +3073,98 @@ class MainWindow(QMainWindow):
         d_btns.addWidget(b_add_d)
         d_btns.addWidget(b_rem_d)
         d_btns.addStretch(1)
-        l.addLayout(d_btns)
-        l.addWidget(self.tbl_derived, 1)
-        self.wiz_stack.addWidget(_wrap_vertical_scroll(w))
-
-        # 10 · Rigor -------------------------------------------------------------------------
-        w, l = self._make_step_card(
-            10, "Inference rules and forbidden assumptions",
-            "May the AI compute values (e.g. a percentage from counts)? Which 'reasonable defaults' must it never assume?",
-            [
-                "Never assume room temperature = 25 °C or any other unstated default condition.",
-                "Never infer the age, sex, or country of participants from the authors' affiliations.",
-                "Never assume an SD when only an SE or CI is reported.",
-            ],
-            why="Models fill gaps with plausible defaults; naming them is the most effective way to stop it.",
-        )
-        self.cmb_rigor = FitComboBox()
-        self.cmb_rigor.addItem("Strict literal only — zero inference (Recommended)", "strict_literal")
-        self.cmb_rigor.addItem("Allow exact calculations (formula logged in Evidence)", "deterministic_math")
-        self.cmb_rigor.addItem("Anchored qualitative synthesis (each tied to a verbatim quote)", "qualitative_synthesis")
-        self.chk_autocol = QCheckBox("Let the AI add new columns for important variables that fit no existing column")
-        self.inp_assumptions = self._lines_box("Never assume ... (one per line)")
         f = QFormLayout()
-        f.addRow("Inference level:", self.cmb_rigor)
+        f.addRow("How careful should the AI be?", self.cmb_rigor)
         l.addLayout(f)
-        l.addWidget(self.chk_autocol)
-        l.addWidget(QLabel("Forbidden assumptions (one per line):"))
-        l.addWidget(self.inp_assumptions, 1)
-        self.wiz_stack.addWidget(_wrap_vertical_scroll(w))
-
-        # 11 · Units -------------------------------------------------------------------------
-        w, l = self._make_step_card(
-            11, "Units, numbers and terminology",
-            "How numbers, spread (SD, SE, CI) and synonymous terms are standardized across papers.",
-            [],
-            why="Consistent units and labels are what make rows from different papers comparable.",
-        )
-        self.chk_units = QCheckBox("Convert units automatically when the conversion is exact (e.g. h → days), logged in Evidence")
-        self.cmb_vocab = FitComboBox()
-        self.cmb_vocab.addItem("Standardize synonyms into one label (keep the original in Dictionary)", "controlled_synonyms")
-        self.cmb_vocab.addItem("Keep each paper's exact terms", "verbatim_terms")
-        self.cmb_focus = FitComboBox()
-        self.cmb_focus.addItems(["Mixed (both quantitative and qualitative)", "Quantitative", "Qualitative"])
-        self.cmb_dispersion = FitComboBox()
-        self.cmb_dispersion.addItem("Value + typed dispersion columns (SD / SE / 95% CI / IQR)", "explicit_typed")
-        self.cmb_dispersion.addItem("Value only; spread noted in Evidence", "point_only")
-        l.addWidget(self.chk_units)
-        f = QFormLayout()
-        f.setSpacing(10)
-        f.addRow("Terminology:", self.cmb_vocab)
-        f.addRow("Main type of data:", self.cmb_focus)
-        f.addRow("Spread (± values):", self.cmb_dispersion)
-        l.addLayout(f)
+        more, ml = self._collapsible(l, "More rules (for experienced users, or after a pilot run)")
+        for label, box in (
+            ("Never assume (e.g. 'room temperature' does not mean 25 °C):", self.inp_assumptions),
+            ("Measurements that must never be mixed up:", self.inp_confusable),
+            ("Definitions of your field (e.g. what counts as a failure):", self.inp_domain_rules),
+            ("Other common mistakes to avoid:", self.inp_pitfalls),
+        ):
+            ml.addWidget(QLabel(label))
+            ml.addWidget(box)
+        ml.addWidget(QLabel("Columns calculated from other columns, with a fixed rule:"))
+        ml.addLayout(d_btns)
+        ml.addWidget(self.tbl_derived)
+        ml.addWidget(QLabel("A worked example (a tricky sentence and the values you expect):"))
+        ml.addWidget(self.inp_fewshot)
+        for box in (self.inp_assumptions, self.inp_confusable, self.inp_domain_rules, self.inp_pitfalls, self.inp_fewshot):
+            box.setMinimumHeight(74)
+            box.setMaximumHeight(120)
+        self.tbl_derived.setMinimumHeight(110)
+        self.tbl_derived.setMaximumHeight(180)
         l.addStretch(1)
         self.wiz_stack.addWidget(_wrap_vertical_scroll(w))
 
-        # 12 · Sources -----------------------------------------------------------------------
+        # 6 · Options and save ---------------------------------------------------------------
         w, l = self._make_step_card(
-            12, "Figures, supplements and contradictions",
-            "Where the AI may take values from, and what it does when sources disagree.",
+            6, "Name your files and save",
+            "Give the Excel table and the prompt a name, then click <b>Save Prompt</b>. "
+            "The other options already have safe defaults.",
             [],
-            why="Supplements often hold the exact values; contradictions handled silently are invisible errors.",
         )
+        self.chk_units = QCheckBox("Convert units automatically when the conversion is exact (e.g. h → days)")
         self.chk_figs = QCheckBox("Read numbers printed on figures and diagrams")
-        self.chk_charts = QCheckBox("Estimate values from plotted charts (tagged DIGITIZED for human review)")
+        self.chk_charts = QCheckBox("Estimate values from plotted charts (noted for human review)")
+        self.cmb_vocab = FitComboBox()
+        self.cmb_vocab.addItem("Standardize synonyms into one label", "controlled_synonyms")
+        self.cmb_vocab.addItem("Keep each paper's exact terms", "verbatim_terms")
+        self.cmb_dispersion = FitComboBox()
+        self.cmb_dispersion.addItem("Value + typed dispersion columns (SD / SE / 95% CI / IQR)", "explicit_typed")
+        self.cmb_dispersion.addItem("Value only; spread noted in Notes", "point_only")
         self.cmb_supp = FitComboBox()
         self.cmb_supp.addItem("Read main text + supplements together (prefer exact tables)", "cross_check_prefer_tables")
         self.cmb_supp.addItem("Main article first; supplements only to fill gaps", "main_primary_supp_fill")
         self.cmb_conflict = FitComboBox()
-        self.cmb_conflict.addItem("Flag as CONFLICT (NaN + all values in Evidence)", "flag_never_guess")
+        self.cmb_conflict.addItem("Flag as conflict (null + note in Pending_Issues)", "flag_never_guess")
         self.cmb_conflict.addItem("Prefer the Results table; note the discrepancy", "prefer_results_table")
-        l.addWidget(self.chk_figs)
-        l.addWidget(self.chk_charts)
-        f = QFormLayout()
-        f.setSpacing(10)
-        f.addRow("Supplementary files:", self.cmb_supp)
-        f.addRow("Contradictions:", self.cmb_conflict)
-        l.addLayout(f)
-        l.addStretch(1)
-        self.wiz_stack.addWidget(_wrap_vertical_scroll(w))
-
-        # 13 · Pitfalls + example ------------------------------------------------------------
-        w, l = self._make_step_card(
-            13, "Domain pitfalls and one worked example",
-            "Traps specific to your field (one per line), and ideally one example: a tricky source sentence and the exact values you expect.",
-            [],
-            why="A single worked example is the biggest accuracy boost for edge cases; pitfalls are repeated to the AI with every batch.",
-        )
-        self.inp_pitfalls = self._lines_box("One pitfall per line")
-        self.inp_fewshot = self._lines_box(
-            "Example: Table 2 reports 'Group B (n = 42): 12.3 ± 2.1 mg/L at 6 weeks'. Expected: Sample_Size = 42; "
-            "Outcome_Value = 12.3; Follow_Up (weeks) = 6; Result_Dispersion = 2.1; Dispersion_Type = NaN (± not defined)."
-        )
-        l.addWidget(QLabel("Pitfalls to avoid (one per line):"))
-        l.addWidget(self.inp_pitfalls, 1)
-        l.addWidget(QLabel("Worked example (optional, strongly recommended):"))
-        l.addWidget(self.inp_fewshot, 1)
-        self.wiz_stack.addWidget(_wrap_vertical_scroll(w))
-
-        # 14 · Output ------------------------------------------------------------------------
-        w, l = self._make_step_card(
-            14, "File names",
-            "Name the Excel workbook the extraction will fill and the prompt file. Everything the AI writes is in English.",
-            [],
-        )
-        self.chk_roles = QCheckBox("Also ask the AI to suggest each variable's role (predictor, outcome...) in the Dictionary")
+        # The fields hold only the name; the extension is fixed and shown beside them.
         self.inp_xlsx_name = QLineEdit()
         self.inp_docx_name = QLineEdit()
         f = QFormLayout()
-        f.setSpacing(12)
-        f.addRow("Excel file (in Results/):", self.inp_xlsx_name)
-        f.addRow("Prompt file (in Prompts/):", self.inp_docx_name)
+        f.setSpacing(10)
+        for label, field, ext in (
+            ("Excel file (in Results/):", self.inp_xlsx_name, ".xlsx"),
+            ("Prompt file (in Prompts/):", self.inp_docx_name, ".md"),
+        ):
+            field.setPlaceholderText("File name, without extension")
+            row = QHBoxLayout()
+            row.setSpacing(6)
+            row.addWidget(field, 1)
+            suffix = QLabel(ext)
+            suffix.setObjectName("Muted")
+            suffix.setToolTip("The file type is fixed.")
+            suffix.setFixedWidth(suffix.fontMetrics().horizontalAdvance(".xlsx.") + 4)
+            row.addWidget(suffix)
+            f.addRow(label, row)
         l.addLayout(f)
-        l.addWidget(self.chk_roles)
+        btn_save_here = QPushButton("Save Prompt")
+        btn_save_here.setObjectName("PrimaryBtn")
+        btn_save_here.setStyleSheet("font-size: 15px;")
+        btn_save_here.setMinimumSize(220, 42)
+        btn_save_here.setToolTip("Builds the prompt and the extraction program, and saves them in Prompts/.")
+        btn_save_here.clicked.connect(lambda: self.action_save_wizard_prompt())
+        save_row = QHBoxLayout()
+        save_row.addWidget(btn_save_here)
+        save_row.addStretch(1)
+        l.addLayout(save_row)
+        adv, al = self._collapsible(l, "Advanced options (optional)")
+        for cb in (self.chk_units, self.chk_figs, self.chk_charts):
+            al.addWidget(cb)
+        f2 = QFormLayout()
+        f2.setSpacing(10)
+        f2.addRow("Different words for the same thing:", self.cmb_vocab)
+        f2.addRow("Values with ± (spread):", self.cmb_dispersion)
+        f2.addRow("Supplementary files:", self.cmb_supp)
+        f2.addRow("When the article contradicts itself:", self.cmb_conflict)
+        al.addLayout(f2)
         nxt = QLabel(
-            "<b style='color:#FBBF24;'>Last question — what to do now:</b><br>"
-            "<b>1.</b> Click <b>Save Prompt</b> (top right, highlighted). Nothing is saved until you do.<br>"
-            "<b>2.</b> ALDET writes your prompt to <b>Prompts/</b> and prepares the extraction for it.<br>"
-            "<b>3.</b> Then choose: <b>Run Extraction</b> now, or open the <b>Prompt Editor</b> (optional) to fine-tune the text.<br>"
-            "<span style='color:#94A3B8;'>You can come back later: pick your prompt in <i>Start from</i> to change your answers.</span>"
+            "<b style='color:#FBBF24;'>After saving — the best way to get good results:</b><br>"
+            "<b>1.</b> Run a small test (pilot) on 5–10 articles first.<br>"
+            "<b>2.</b> Check the results in step 08 (Audit sheet and <b>Column Accuracy</b>).<br>"
+            "<b>3.</b> Come back here, make the instructions of the weakest columns clearer, and save again."
         )
         nxt.setTextFormat(Qt.RichText)
         nxt.setWordWrap(True)
@@ -2987,6 +3172,63 @@ class MainWindow(QMainWindow):
         l.addWidget(nxt)
         l.addStretch(1)
         self.wiz_stack.addWidget(_wrap_vertical_scroll(w))
+
+    @staticmethod
+    def _collapsible(parent: QVBoxLayout, title: str) -> Tuple[QWidget, QVBoxLayout]:
+        """A section folded away by default: a button that shows or hides the widgets put in its layout."""
+        btn = QPushButton(f"▸  {title}")
+        btn.setCheckable(True)
+        btn.setStyleSheet("text-align: left;")
+        body = QWidget()
+        body_l = QVBoxLayout(body)
+        body_l.setContentsMargins(12, 4, 0, 4)
+        body_l.setSpacing(8)
+        body.setVisible(False)
+
+        def _toggle(on: bool) -> None:
+            body.setVisible(on)
+            btn.setText(f"{'▾' if on else '▸'}  {title}")
+
+        btn.toggled.connect(_toggle)
+        parent.addWidget(btn)
+        parent.addWidget(body)
+        return body, body_l
+
+    def _show_designer_help(self) -> None:
+        QMessageBox.information(
+            self, "How the Prompt Designer Works",
+            "The Prompt Designer writes, for you, the instructions the AI follows to read your articles "
+            "and fill an Excel table.\n\n"
+            "1. Topic — say what your articles are about and what you want to find out.\n"
+            "2. Columns — list the information you want. Each line becomes one column of the Excel table.\n"
+            "3–5. Optional — fine-tune rows, which articles count and the rules of your field. "
+            "The defaults are safe; skip them if unsure.\n"
+            "6. Name the files and click Save Prompt.\n\n"
+            "Tips\n"
+            "• Each box shows a grey example; empty optional boxes keep a safe default.\n"
+            "• To change a prompt you saved, pick it in 'Start from' and click Use.\n"
+            "• Not finished? 'Save Draft' keeps your answers for later.\n"
+            "• 'Preview' shows the full text the AI will receive.\n"
+            "• Test on a few articles first, check the results, then improve the columns with errors.",
+        )
+
+    def _on_cols_advanced_toggled(self, on: bool) -> None:
+        for c in self.COL_ADVANCED:
+            self.tbl_cols.setColumnHidden(c, not on)
+        self._sync_col_checks()
+
+    def _cols_with_advanced_settings(self) -> int:
+        n = 0
+        for r in range(self.tbl_cols.rowCount()):
+            cell = lambda c: (self.tbl_cols.item(r, c).text() if self.tbl_cols.item(r, c) else "").strip()
+            if cell(self.COL_ALLOWED) or cell(self.COL_REQ) or cell(self.COL_TYPE) not in ("", "text"):
+                n += 1
+        return n
+
+    @staticmethod
+    def _strip_ext(name: str, ext: str) -> str:
+        name = str(name or "").strip()
+        return name[: -len(ext)] if name.lower().endswith(ext) else name
 
     @staticmethod
     def _add_table_row(tbl: QTableWidget, values: List[str]) -> None:
@@ -3009,19 +3251,123 @@ class MainWindow(QMainWindow):
             rows.append([(tbl.item(r, c).text() if tbl.item(r, c) else "").strip() for c in range(tbl.columnCount())])
         return rows
 
-    def _add_col_row(self, name: str, desc: str, group: str = "") -> None:
-        self._add_table_row(self.tbl_cols, [group or prompt_builder.DEFAULT_GROUP, name, desc])
+    def _add_col_row(self, name: str, desc: str, group: str = "", ctype: str = "text",
+                     allowed: str = "", required_if: str = "", key: str = "") -> None:
+        """Appends one schema row. An empty or derived key stays automatic (grey) and follows the name."""
+        tbl = self.tbl_cols
+        tbl.blockSignals(True)
+        self._add_table_row(tbl, ["", group, name, "", ctype or "text", allowed, desc, required_if])
+        r = tbl.rowCount() - 1
+        check = QTableWidgetItem()
+        check.setFlags(Qt.ItemIsUserCheckable | Qt.ItemIsEnabled | Qt.ItemIsSelectable)
+        check.setCheckState(Qt.Unchecked)
+        check.setToolTip("Check to select this column.")
+        tbl.setItem(r, 0, check)
+        auto = not key or key == prompt_builder.column_key(name)
+        self._set_key_cell(r, key, auto)
+        tbl.blockSignals(False)
+        self._sync_col_checks()
+
+    def _set_key_cell(self, row: int, key: str, auto: bool) -> None:
+        """Key cell: automatic keys are grey and recomputed from the column name; typed keys are kept."""
+        tbl = self.tbl_cols
+        name_item = tbl.item(row, self.COL_NAME)
+        name = name_item.text().strip() if name_item else ""
+        it = tbl.item(row, self.COL_KEY)
+        if it is None:
+            it = QTableWidgetItem()
+            tbl.setItem(row, self.COL_KEY, it)
+        was = tbl.signalsBlocked()
+        tbl.blockSignals(True)
+        it.setText(prompt_builder.column_key(name) if auto and name else ("" if auto else key))
+        it.setData(Qt.UserRole, "auto" if auto else "manual")
+        it.setForeground(QColor(COLORS["text_disabled"]) if auto else QColor(COLORS["text"]))
+        it.setToolTip("Automatic key (from the column name). Type to set your own." if auto else "Your own key.")
+        tbl.blockSignals(was)
 
     def _add_blank_col_row(self) -> None:
-        last_group = ""
-        if self.tbl_cols.rowCount():
-            it = self.tbl_cols.item(self.tbl_cols.rowCount() - 1, 0)
-            last_group = it.text() if it else ""
-        self._add_col_row("", "Extract strictly as reported in the article or supplement; write NaN if unavailable.", last_group)
-        self.tbl_cols.scrollToBottom()
+        """Adds an empty row and puts the cursor in its name cell. Empty group and rule fall back to
+        the defaults when the prompt is built."""
+        tbl = self.tbl_cols
+        self._add_col_row("", "", "", "text")
+        r = tbl.rowCount() - 1
+        tbl.scrollToBottom()
+        tbl.setCurrentCell(r, self.COL_NAME)
+        tbl.setFocus()
+        tbl.editItem(tbl.item(r, self.COL_NAME))
+
+    def _checked_col_rows(self) -> List[int]:
+        return [
+            r for r in range(self.tbl_cols.rowCount())
+            if self.tbl_cols.item(r, 0) and self.tbl_cols.item(r, 0).checkState() == Qt.Checked
+        ]
+
+    def _sync_col_checks(self) -> None:
+        """Keeps 'Select all' and the remove button in step with the row checkboxes."""
+        total = self.tbl_cols.rowCount()
+        n = len(self._checked_col_rows())
+        self.chk_cols_all.blockSignals(True)
+        self.chk_cols_all.setTristate(0 < n < total)
+        self.chk_cols_all.setCheckState(
+            Qt.Checked if total and n == total else (Qt.PartiallyChecked if n else Qt.Unchecked)
+        )
+        self.chk_cols_all.blockSignals(False)
+        self.chk_cols_all.setEnabled(total > 0)
+        self.btn_rem_cols.setText(f"Remove Checked ({n})" if n else "Remove Checked")
+        if hasattr(self, "lbl_cols_count"):
+            txt = (f"{total} column(s) · click a cell and type to edit" if total else
+                   "<span style='color:#FBBF24;'>No columns yet.</span> Click <b>+ Add Column</b> and write your "
+                   "first one, like the examples above.")
+            adv = self._cols_with_advanced_settings()
+            if adv and hasattr(self, "chk_cols_advanced") and not self.chk_cols_advanced.isChecked():
+                txt += f" · <span style='color:#FBBF24;'>{adv} with advanced settings (hidden)</span>"
+            self.lbl_cols_count.setText(txt)
+
+    def _on_col_item_changed(self, item: QTableWidgetItem) -> None:
+        if item.column() == 0:
+            self._sync_col_checks()
+        elif item.column() == self.COL_NAME:
+            key_item = self.tbl_cols.item(item.row(), self.COL_KEY)
+            if key_item is None or str(key_item.data(Qt.UserRole) or "auto") == "auto":
+                self._set_key_cell(item.row(), "", True)
+        elif item.column() == self.COL_KEY and str(item.data(Qt.UserRole) or "") != "":
+            typed = re.sub(r"[^0-9A-Za-z_]+", "_", item.text().strip()).strip("_")
+            self._set_key_cell(item.row(), typed, not typed)
+
+    def _col_rows(self) -> List[List[str]]:
+        """[name, rule, group, type, allowed, required_if, key] for every named row (key '' = automatic)."""
+        cols: List[List[str]] = []
+        for r in range(self.tbl_cols.rowCount()):
+            cell = lambda c: (self.tbl_cols.item(r, c).text() if self.tbl_cols.item(r, c) else "").strip()
+            name = cell(self.COL_NAME)
+            if not name:
+                continue
+            key_item = self.tbl_cols.item(r, self.COL_KEY)
+            key = "" if key_item is None or str(key_item.data(Qt.UserRole) or "auto") == "auto" else cell(self.COL_KEY)
+            cols.append([name, cell(self.COL_RULE) or "Extract strictly as reported.",
+                         cell(self.COL_GROUP) or prompt_builder.DEFAULT_GROUP, cell(self.COL_TYPE) or "text",
+                         cell(self.COL_ALLOWED), cell(self.COL_REQ), key])
+        return cols
+
+    def _on_select_all_cols(self) -> None:
+        # A click on a partly checked box selects everything; otherwise it toggles.
+        state = Qt.Unchecked if len(self._checked_col_rows()) == self.tbl_cols.rowCount() else Qt.Checked
+        self.tbl_cols.blockSignals(True)
+        for r in range(self.tbl_cols.rowCount()):
+            it = self.tbl_cols.item(r, 0)
+            if it:
+                it.setCheckState(state)
+        self.tbl_cols.blockSignals(False)
+        self._sync_col_checks()
 
     def _remove_selected_col_rows(self) -> None:
-        self._remove_selected_rows(self.tbl_cols)
+        rows = self._checked_col_rows()
+        if rows:
+            for r in reversed(rows):
+                self.tbl_cols.removeRow(r)
+        else:
+            self._remove_selected_rows(self.tbl_cols)
+        self._sync_col_checks()
 
     def _goto_wizard_step(self, idx: int) -> None:
         last = len(self.WIZ_STEPS) - 1
@@ -3030,19 +3376,37 @@ class MainWindow(QMainWindow):
         self.btn_wiz_prev.setEnabled(idx > 0)
         self.btn_wiz_next.setEnabled(idx < last)  # saving lives only in the top bar
         if idx == last:
-            self.lbl_wiz_pos.setText("<b style='color:#FBBF24;'>Last question.</b> Click <b>Save Prompt</b> at the top right to finish.")
+            self.lbl_wiz_pos.setText("<b style='color:#FBBF24;'>Last step.</b> Click <b>Save Prompt</b> to finish.")
         else:
-            self.lbl_wiz_pos.setText(f"Question {idx + 1} of {len(self.WIZ_STEPS)} · {self.WIZ_STEPS[idx].split(' ', 1)[1]}")
+            self.lbl_wiz_pos.setText(f"Step {idx + 1} of {len(self.WIZ_STEPS)} · {self.WIZ_STEPS[idx].split(' ', 1)[1]}")
         self.btn_wiz_save.setProperty("attention", "true" if idx == last else "false")
         self.btn_wiz_save.style().unpolish(self.btn_wiz_save)
         self.btn_wiz_save.style().polish(self.btn_wiz_save)
-        if idx == last and self.inp_xlsx_name.text().strip() in ("", "Extracted_Research_Database.xlsx"):
-            slug = re.sub(r"[^a-z0-9]+", "_", self.inp_domain.text().lower()).strip("_")[:35] or "research"
-            self.inp_xlsx_name.setText(f"Database_{slug}.xlsx")
+        if idx == last:
+            self._autofill_file_names()
         for i, b in enumerate(self.step_pills):
             b.setProperty("active", "true" if i == idx else "false")
             b.style().unpolish(b)
             b.style().polish(b)
+
+    # Names that only stand in for a real one: the topic-based names replace them.
+    _PLACEHOLDER_XLSX = ("", "Extracted_Research_Database")
+    _PLACEHOLDER_PROMPT = ("", "prompt_data_extraction_custom")
+
+    def _autofill_file_names(self) -> None:
+        """Names the Excel table and the prompt after the topic (step 1) while the researcher has not
+        typed names of their own. A loaded prompt keeps its names, so its progress and files stay linked."""
+        slug = filenames.topic_slug(self.inp_domain.text()) or filenames.topic_slug(self.inp_field.text())
+        if not slug:
+            return
+        for field, placeholders, name in (
+            (self.inp_xlsx_name, self._PLACEHOLDER_XLSX, f"{slug}_Database"),
+            (self.inp_docx_name, self._PLACEHOLDER_PROMPT, f"{slug}_Prompt"),
+        ):
+            cur = field.text().strip()
+            if cur in placeholders or cur == str(field.property("autoName") or ""):
+                field.setText(name)
+                field.setProperty("autoName", name)
 
     def _wizard_signature(self) -> str:
         try:
@@ -3091,13 +3455,19 @@ class MainWindow(QMainWindow):
         cur = self.cmb_start_from.currentData()
         self.cmb_start_from.blockSignals(True)
         self.cmb_start_from.clear()
+        listed = set()
         for p, _, ed in launcher.find_existing_prompts():
             cfg_p = p.with_suffix(".config.json")
             if cfg_p.exists():
+                listed.add(cfg_p.resolve())
                 self.cmb_start_from.addItem(f"My prompt: {p.name}  ({ed})", ("saved", str(cfg_p)))
-        for pk, pdata in prompt_builder.DOMAIN_PRESETS.items():
-            kind = "Example" if pk.endswith("_example") else "Template"
-            self.cmb_start_from.addItem(f"{kind}: {pdata['label']}", ("preset", pk))
+        # Answers saved without building a prompt (see action_save_wizard_answers).
+        if launcher.PROMPTS_DIR.exists():
+            answers = [c for c in launcher.PROMPTS_DIR.glob("*.config.json") if c.resolve() not in listed]
+            for cfg_p in sorted(answers, key=lambda c: c.stat().st_mtime, reverse=True):
+                ed = datetime.datetime.fromtimestamp(cfg_p.stat().st_mtime).strftime("%d/%m/%Y %H:%M")
+                name = cfg_p.name[: -len(".config.json")]
+                self.cmb_start_from.addItem(f"My answers (no prompt yet): {name}  ({ed})", ("saved", str(cfg_p)))
         self.cmb_start_from.addItem("Blank form", ("blank", ""))
         if cur is not None:
             i = self.cmb_start_from.findData(cur)
@@ -3116,26 +3486,16 @@ class MainWindow(QMainWindow):
                 cfg = prompt_builder.get_default_config()
                 cfg.update(json.loads(cfg_p.read_text(encoding="utf-8")))
                 self.wizard_cfg = cfg
-                self.wizard_filename = cfg_p.with_suffix("").with_suffix(".docx").name
+                self.wizard_filename = cfg_p.with_suffix("").with_suffix(".md").name
                 self._load_cfg_into_wizard_widgets()
                 self.lbl_wiz_loaded.setText(f"Loaded {self.wizard_filename} — saving updates it.")
-            elif kind == "preset":
-                # Templates replace the discipline answers (rows, columns, pitfalls...) and keep the
-                # topic you already typed; worked examples fill every answer.
-                current, _ = self._collect_cfg_from_wizard_widgets()
-                self.wizard_cfg = prompt_builder.apply_preset(current, value)
-                self._load_cfg_into_wizard_widgets()
-                label = prompt_builder.DOMAIN_PRESETS.get(value, {}).get("label", value)
-                if value.endswith("_example"):
-                    self.lbl_wiz_loaded.setText(f"Example loaded: {label}. Adapt each answer to your research.")
-                else:
-                    self.lbl_wiz_loaded.setText(f"Template applied: {label}. Your topic answers were kept.")
             else:
                 self.wizard_cfg = prompt_builder.get_default_config()
-                self.wizard_filename = "prompt_data_extraction_custom.docx"
+                self.wizard_filename = "prompt_data_extraction_custom.md"
                 self._load_cfg_into_wizard_widgets()
                 self.lbl_wiz_loaded.setText("Blank form.")
-            self._goto_wizard_step(0)
+            # A saved prompt already answers the topic: open it on its columns.
+            self._goto_wizard_step(0 if kind == "blank" else self.WIZ_COLUMNS_STEP)
         except Exception as e:
             show_structured_error(self, "Load Prompt", e, exc=e, open_logs_cb=self.open_developer_logs_tab)
 
@@ -3159,9 +3519,13 @@ class MainWindow(QMainWindow):
         base = prompt_builder.get_default_config()
 
         def _own(key: str) -> str:
-            # Defaults are shown as grey placeholders, so the researcher never has to delete them first.
+            # Defaults stay out of the boxes (empty boxes keep them), so the researcher never has to delete them first.
             val = str(cfg.get(key, "") or "")
             return "" if val.strip() == str(base.get(key, "")).strip() else val
+
+        def _own_lines(key: str) -> str:
+            val = [str(v).strip() for v in (cfg.get(key) or [])] if not isinstance(cfg.get(key), str) else [cfg[key]]
+            return "" if val == [str(v).strip() for v in base.get(key, [])] else self._as_lines(val)
 
         self.inp_field.setText(_own("research_field"))
         self.inp_domain.setText(_own("research_domain"))
@@ -3171,33 +3535,31 @@ class MainWindow(QMainWindow):
         self.inp_exc.setPlainText(_own("exclusion_criteria"))
         self.inp_borderline.setPlainText(self._as_lines(cfg.get("borderline_cases", [])))
 
-        self.inp_unit.setText(cfg.get("unit_of_observation", ""))
-        self.inp_prefix.setText(cfg.get("record_id_prefix", "REC"))
+        self.inp_unit.setText(_own("unit_of_observation"))
+        self.inp_prefix.setText(_own("record_id_prefix"))
         self._set_combo_by_data(self.cmb_arm_split, cfg.get("arm_splitting_policy", "disaggregate_all"))
-        self.inp_newrow.setPlainText(cfg.get("new_row_triggers", base["new_row_triggers"]))
-        self.inp_notnewrow.setPlainText(cfg.get("not_new_row", base["not_new_row"]))
-        self.inp_special.setPlainText(self._as_lines(cfg.get("special_cases", base["special_cases"])))
+        self.inp_newrow.setPlainText(_own("new_row_triggers"))
+        self.inp_notnewrow.setPlainText(_own("not_new_row"))
+        self.inp_special.setPlainText(_own_lines("special_cases"))
 
         self.tbl_cols.setRowCount(0)
-        for cname, cdesc, cgroup in prompt_builder._get_all_user_columns(cfg):
-            self._add_col_row(cname, cdesc, cgroup)
+        for col in prompt_builder.get_schema_columns(cfg):
+            self._add_col_row(col["header"], col["rule"], col["group"] or prompt_builder.DEFAULT_GROUP,
+                              col["type"], col["allowed"], col["required_if"], col["key"])
+        self._sync_col_checks()
 
         self.inp_confusable.setPlainText(self._as_lines(cfg.get("confusable_measurements", [])))
-        excl = cfg.get("excluded_columns", [])
-        self.inp_excluded.setText(excl if isinstance(excl, str) else "; ".join(excl))
+        self.inp_domain_rules.setPlainText(self._as_lines(cfg.get("domain_rules", [])))
 
         self.tbl_derived.setRowCount(0)
         for dname, drule in prompt_builder._get_derived_outcomes(cfg):
             self._add_table_row(self.tbl_derived, [dname, drule])
 
         self._set_combo_by_data(self.cmb_rigor, cfg.get("extraction_rigor", "strict_literal"))
-        self.chk_autocol.setChecked(bool(cfg.get("auto_create_new_columns", True)))
-        self.inp_assumptions.setPlainText(self._as_lines(cfg.get("forbidden_assumptions", base["forbidden_assumptions"])))
+        self.inp_assumptions.setPlainText(_own_lines("forbidden_assumptions"))
 
         self.chk_units.setChecked(bool(cfg.get("auto_convert_units", True)))
         self._set_combo_by_data(self.cmb_vocab, cfg.get("vocabulary_normalization", "controlled_synonyms"))
-        fi = self.cmb_focus.findText(cfg.get("data_focus", "Mixed (both quantitative and qualitative)"))
-        self.cmb_focus.setCurrentIndex(max(0, fi))
         self._set_combo_by_data(self.cmb_dispersion, cfg.get("dispersion_handling", "explicit_typed"))
 
         self.chk_figs.setChecked(bool(cfg.get("extract_from_figures", True)))
@@ -3205,12 +3567,14 @@ class MainWindow(QMainWindow):
         self._set_combo_by_data(self.cmb_supp, cfg.get("supplement_priority", "cross_check_prefer_tables"))
         self._set_combo_by_data(self.cmb_conflict, cfg.get("conflict_resolution", "flag_never_guess"))
 
-        self.inp_pitfalls.setPlainText(self._as_lines(cfg.get("custom_pitfalls", [])))
+        self.inp_pitfalls.setPlainText(_own_lines("custom_pitfalls"))
         self.inp_fewshot.setPlainText(cfg.get("few_shot_example", ""))
 
-        self.chk_roles.setChecked(bool(cfg.get("classify_variable_roles", False)))
-        self.inp_xlsx_name.setText(cfg.get("excel_filename", "Extracted_Research_Database.xlsx"))
-        self.inp_docx_name.setText(self.wizard_filename)
+        self.inp_xlsx_name.setText(self._strip_ext(cfg.get("excel_filename", "Extracted_Research_Database.xlsx"), ".xlsx"))
+        self.inp_docx_name.setText(self._strip_ext(self._strip_ext(self.wizard_filename, ".docx"), ".md"))
+        for field in (self.inp_xlsx_name, self.inp_docx_name):
+            field.setProperty("autoName", "")
+        self._autofill_file_names()  # only replaces placeholder names (blank form or draft)
         self._wiz_saved_sig = self._wizard_signature()
 
     def _collect_cfg_from_wizard_widgets(self) -> Tuple[Dict[str, Any], str]:
@@ -3229,25 +3593,25 @@ class MainWindow(QMainWindow):
         cfg["arm_splitting_policy"] = self.cmb_arm_split.currentData() or "disaggregate_all"
         cfg["new_row_triggers"] = " ".join(self.inp_newrow.toPlainText().split()) or cfg["new_row_triggers"]
         cfg["not_new_row"] = " ".join(self.inp_notnewrow.toPlainText().split()) or cfg["not_new_row"]
-        cfg["special_cases"] = self._from_lines(self.inp_special)
+        cfg["special_cases"] = self._from_lines(self.inp_special) or cfg["special_cases"]
 
-        cols: List[List[str]] = []
-        for group, name, rule in self._table_values(self.tbl_cols):
-            if name:
-                cols.append([name, rule or "Extract strictly as reported; write NaN if unavailable.", group or prompt_builder.DEFAULT_GROUP])
-        cfg["custom_columns"] = cols if cols else cfg["custom_columns"]
+        cols = self._col_rows()
+        cfg["custom_columns"] = cols
 
         cfg["confusable_measurements"] = self._from_lines(self.inp_confusable)
-        cfg["excluded_columns"] = [c.strip() for c in re.split(r"[;\n]", self.inp_excluded.text()) if c.strip()]
+        cfg["domain_rules"] = self._from_lines(self.inp_domain_rules)
+        # Answers without a widget any more (closed schema) keep a loaded prompt's values.
+        for k in ("excluded_columns", "data_focus", "classify_variable_roles"):
+            if k in self.wizard_cfg:
+                cfg[k] = self.wizard_cfg[k]
         cfg["derived_outcomes"] = [[n, r] for n, r in self._table_values(self.tbl_derived) if n]
 
         cfg["extraction_rigor"] = self.cmb_rigor.currentData() or "strict_literal"
-        cfg["auto_create_new_columns"] = self.chk_autocol.isChecked()
-        cfg["forbidden_assumptions"] = self._from_lines(self.inp_assumptions)
+        cfg["auto_create_new_columns"] = False  # the Markdown prompt is a closed schema
+        cfg["forbidden_assumptions"] = self._from_lines(self.inp_assumptions) or cfg["forbidden_assumptions"]
 
         cfg["auto_convert_units"] = self.chk_units.isChecked()
         cfg["vocabulary_normalization"] = self.cmb_vocab.currentData() or "controlled_synonyms"
-        cfg["data_focus"] = self.cmb_focus.currentText()
         cfg["dispersion_handling"] = self.cmb_dispersion.currentData() or "explicit_typed"
 
         cfg["extract_from_figures"] = self.chk_figs.isChecked()
@@ -3255,25 +3619,24 @@ class MainWindow(QMainWindow):
         cfg["supplement_priority"] = self.cmb_supp.currentData() or "cross_check_prefer_tables"
         cfg["conflict_resolution"] = self.cmb_conflict.currentData() or "flag_never_guess"
 
-        cfg["custom_pitfalls"] = self._from_lines(self.inp_pitfalls)
+        cfg["custom_pitfalls"] = self._from_lines(self.inp_pitfalls) or cfg["custom_pitfalls"]
         cfg["few_shot_example"] = " ".join(self.inp_fewshot.toPlainText().split())
 
         cfg["output_language"] = "English"  # all extracted text is always written in English
-        cfg["classify_variable_roles"] = self.chk_roles.isChecked()
         # The audit share is chosen in the Audit & Results step; keep a loaded prompt's value.
         cfg["audit_sample_percent"] = int(self.wizard_cfg.get("audit_sample_percent", 20) or 20)
         cfg["excel_filename"] = prompt_builder._sanitize_filename(
             self.inp_xlsx_name.text(), ".xlsx", "Extracted_Research_Database.xlsx"
         ).replace(" ", "_")
         safe_docx = prompt_builder._sanitize_filename(
-            self.inp_docx_name.text(), ".docx", "prompt_data_extraction_custom.docx"
+            self._strip_ext(self.inp_docx_name.text(), ".docx"), ".md", "prompt_data_extraction_custom.md"
         )
         return cfg, safe_docx
 
     def action_preview_prompt(self) -> None:
         try:
             cfg, fname = self._collect_cfg_from_wizard_widgets()
-            text = prompt_builder.render_plain_text(prompt_builder.build_prompt_blocks(cfg))
+            text = prompt_builder.build_markdown_prompt(cfg, Path(fname).with_suffix(".config.json").name)
             dlg = QDialog(self)
             dlg.setWindowTitle(f"Full Prompt Preview — {fname}")
             dlg.resize(820, 620)
@@ -3290,8 +3653,39 @@ class MainWindow(QMainWindow):
         except Exception as e:
             show_structured_error(self, "Preview Prompt", e, exc=e, open_logs_cb=self.open_developer_logs_tab)
 
+    def action_save_wizard_answers(self) -> bool:
+        """Saves only the answers (Prompts/<name>.config.json): no prompt text, no extraction script."""
+        try:
+            cfg, fname = self._collect_cfg_from_wizard_widgets()
+            launcher.ensure_workspace_dirs()
+            out_docx = launcher.PROMPTS_DIR / fname
+            if not launcher._is_within_dir(out_docx, launcher.PROMPTS_DIR):
+                raise ValueError("Invalid target prompt filename.")
+            out_cfg = out_docx.with_suffix(".config.json")
+            out_cfg.write_text(json.dumps(cfg, indent=2, ensure_ascii=False), encoding="utf-8")
+            self.wizard_filename = out_docx.name
+            self.refresh_wizard_prompt_selector()
+            self._wiz_saved_sig = self._wizard_signature()
+            self._wiz_saved_name = out_cfg.name
+            self._refresh_wizard_save_status()
+            self.lbl_wiz_loaded.setText(
+                f"Answers saved as Prompts/{out_cfg.name}. Click Save Prompt when you want to build the prompt."
+            )
+            return True
+        except Exception as e:
+            show_structured_error(self, "Save Answers", e, exc=e, open_logs_cb=self.open_developer_logs_tab)
+            return False
+
     def action_save_wizard_prompt(self, quiet: bool = False) -> bool:
         """Saves the designer answers as a prompt. quiet=True skips the 'what next' dialog."""
+        if not self._col_rows():
+            QMessageBox.warning(
+                self, "No Columns Yet",
+                "Add at least one column in step 2: each one becomes a column of your Excel table.\n\n"
+                "Not finished? Use Save Draft to keep your answers for later.",
+            )
+            self._goto_wizard_step(self.WIZ_COLUMNS_STEP)
+            return False
         try:
             cfg, fname = self._collect_cfg_from_wizard_widgets()
             launcher.ensure_workspace_dirs()
@@ -3305,6 +3699,7 @@ class MainWindow(QMainWindow):
                 raise RuntimeError(f"Failed to compile extraction script from '{saved_docx.name}'.")
             self.wizard_filename = saved_docx.name
             self.editor_current_docx = saved_docx
+            self._ext_pick_prompt = saved_docx
             self.refresh_wizard_prompt_selector()
             self._wiz_saved_sig = self._wizard_signature()
             self._wiz_saved_name = saved_docx.name
@@ -3471,18 +3866,24 @@ class MainWindow(QMainWindow):
             txt_candidate = p.with_suffix(".txt")
             use_txt = (
                 not force_docx
+                and p.suffix.lower() != ".md"
                 and txt_candidate.exists()
                 and 0 < txt_candidate.stat().st_size <= MAX_PROMPT_EDIT_BYTES
                 and (not p.exists() or txt_candidate.stat().st_mtime >= p.stat().st_mtime - 1.0)
             )
-            if use_txt:
+            if p.suffix.lower() == ".md":
+                # Markdown prompts are edited as they are, comments and tables included.
+                if p.stat().st_size > MAX_PROMPT_EDIT_BYTES:
+                    raise ValueError(f"File '{p.name}' exceeds 5 MB editor safety limit.")
+                raw = p.read_text(encoding="utf-8", errors="replace")
+            elif use_txt:
                 raw = txt_candidate.read_text(encoding="utf-8", errors="replace")
             else:
                 if p.stat().st_size > MAX_PROMPT_EDIT_BYTES:
                     raise ValueError(f"File '{p.name}' exceeds 5 MB editor safety limit.")
                 import generate_extractor
                 _, raw = generate_extractor.read_prompt_elements(p)
-            self.editor_current_docx = p if p.suffix.lower() == ".docx" else p.with_suffix(".docx")
+            self.editor_current_docx = p if p.suffix.lower() in (".docx", ".md") else p.with_suffix(".docx")
             self._editor_loaded_mtime = self._prompt_mtime(p)
             self.txt_prompt_editor.blockSignals(True)
             self.txt_prompt_editor.setPlainText(raw)
@@ -3526,7 +3927,7 @@ class MainWindow(QMainWindow):
         self.cmb_editor_sec.addItem("Jump to section...", "")
         for ln in text.splitlines():
             s = ln.strip()
-            if re.match(r"^\d+\.?\s+[A-Z]", s) and len(s) < 90:
+            if (re.match(r"^\d+\.?\s+[A-Z]", s) or re.match(r"^#{1,3}\s+\S", s)) and len(s) < 90:
                 self.cmb_editor_sec.addItem(s, s)
         self.cmb_editor_sec.blockSignals(False)
 
@@ -3623,12 +4024,30 @@ class MainWindow(QMainWindow):
         raw = self.txt_prompt_editor.toPlainText().strip()
         if len(raw) < 40:
             raise ValueError("Prompt text is too short to build an extraction protocol.")
+        if target_docx.suffix.lower() == ".md":
+            target_docx.write_text(raw + "\n", encoding="utf-8")
+            settings = launcher.load_settings()
+            script_path = launcher.GENERATED_SCRIPTS_DIR / f"extract_{target_docx.stem}.py"
+            if not launcher.generate_script_from_prompt(target_docx, script_path, settings):
+                raise RuntimeError(f"Saved text, but failed to compile extractor script from '{target_docx.name}'.")
+            self.editor_current_docx = target_docx
+            self._ext_pick_prompt = target_docx
+            self._editor_loaded_mtime = self._prompt_mtime(target_docx)
+            self._editor_dirty = False
+            self._populate_section_jump(raw)
+            QMessageBox.information(
+                self,
+                "Prompt Saved & Compiled",
+                f"Saved {target_docx.name} in Prompts/ and updated extraction script '{script_path.name}'.",
+            )
+            return
         saved_docx, saved_txt = prompt_builder.save_edited_prompt_text(raw, target_docx)
         settings = launcher.load_settings()
         script_path = launcher.GENERATED_SCRIPTS_DIR / f"extract_{saved_docx.stem}.py"
         if not launcher.generate_script_from_prompt(saved_docx, script_path, settings):
             raise RuntimeError(f"Saved text, but failed to compile extractor script from '{saved_docx.name}'.")
         self.editor_current_docx = saved_docx
+        self._ext_pick_prompt = saved_docx
         self._editor_dirty = False
         self._populate_section_jump(raw)
         QMessageBox.information(
@@ -3653,21 +4072,22 @@ class MainWindow(QMainWindow):
 
     def action_editor_save_as(self) -> None:
         try:
+            ext = ".md" if self.editor_current_docx and self.editor_current_docx.suffix.lower() == ".md" else ".docx"
             suggested = (
-                "prompt_custom_edited.docx"
+                f"prompt_custom_edited{ext}"
                 if not self.editor_current_docx or self.editor_current_docx.stem.lower() == "prompt_data_extraction_guide"
-                else f"{self.editor_current_docx.stem}_v2.docx"
+                else f"{self.editor_current_docx.stem}_v2{ext}"
             )
             name, ok = QInputDialog.getText(
                 self,
                 "Save Prompt Copy in Prompts/",
-                "Enter new prompt filename (.docx):",
+                f"Enter new prompt filename ({ext}):",
                 QLineEdit.Normal,
                 suggested,
             )
             if not ok or not name.strip():
                 return
-            safe_docx = prompt_builder._sanitize_filename(name, ".docx", "prompt_custom_edited.docx")
+            safe_docx = prompt_builder._sanitize_filename(name, ext, f"prompt_custom_edited{ext}")
             target = launcher.PROMPTS_DIR / safe_docx
             self._persist_editor_to_path(target)
             self.refresh_editor_page()
@@ -3735,7 +4155,12 @@ class MainWindow(QMainWindow):
             "Extract ALL remaining articles",
             "Pilot Test (first N articles)",
             "Retry ONLY previously failed articles",
+            "Re-extract ONLY incomplete or poorly verified articles",
         ])
+        self.cmb_ext_scope.setItemData(
+            3, "Reads the Quality_Report of the current spreadsheet and extracts again only the articles marked "
+               "PARTIAL, with many Evidence values not found in the article text, or with few values backed by "
+               "Evidence. Their rows are replaced; every other article stays as it is.", Qt.ToolTipRole)
         self.spn_pilot_n = QSpinBox()
         self.spn_pilot_n.setRange(1, 50)
         self.spn_pilot_n.setValue(2)
@@ -3750,7 +4175,12 @@ class MainWindow(QMainWindow):
             "Start automatically at next Best / Off-Peak API hour",
             "Run OVERNIGHT (23:00 -> 06:00)",
             "Start at next Free-Tier Quota Reset (+5m)",
+            "Start NOW and continue day after day (waits for each quota reset)",
         ])
+        self.cmb_ext_sched.setItemData(
+            6, "When the daily quota runs out, ALDET waits for the provider's reset (midnight Pacific Time for "
+               "Gemini) and goes on with the same model, without switching to a backup model. Keep the computer "
+               "on and ALDET open; Pause stops it with everything saved.", Qt.ToolTipRole)
         self.spn_sched_hrs = QDoubleSpinBox()
         self.spn_sched_hrs.setRange(0.5, 48.0)
         self.spn_sched_hrs.setSingleStep(0.5)
@@ -3791,43 +4221,52 @@ class MainWindow(QMainWindow):
         grid.addLayout(sched_h, 3, 1, 1, 3)
 
         self.chk_trim_refs = QCheckBox(
-            "Skip reference lists (recommended)"
+            "Skip reference and acknowledgment pages (recommended)"
         )
-        self.chk_trim_refs.setToolTip("Removes the References, Bibliography and Acknowledgments at the end of PDFs "
-                                      "before sending them to the AI. Saves tokens without losing data.")
+        self.chk_trim_refs.setToolTip(
+            "Leaves out the References, Bibliography, Acknowledgments and similar end sections of PDFs. PDFs read "
+            "as text lose those sections; PDFs sent whole (Gemini, Claude, OpenAI) are sent without the pages after "
+            "the reference list starts, keeping any later page that has a figure, table or appendix. Page numbers do "
+            "not change, and the Evidence check still reads the whole original PDF. Saves tokens without losing data.")
         self.chk_trim_refs.setChecked(True)
-        grid.addWidget(self.chk_trim_refs, 4, 0, 1, 4)
+        self.chk_article_cache = QCheckBox("Reuse articles already read in this project (no AI cost)")
+        self.chk_article_cache.setToolTip(
+            "ALDET keeps what the AI extracted from every article in this project, for any spreadsheet. "
+            "An article already read with the same prompt (same file, same supplements) is written from that "
+            "cache instead of being sent to the AI again. Uncheck it to make the AI read every article again."
+        )
+        self.chk_article_cache.setChecked(True)
+        trim_h = QHBoxLayout()
+        trim_h.addWidget(self.chk_trim_refs)
+        trim_h.addSpacing(18)
+        trim_h.addWidget(self.chk_article_cache)
+        trim_h.addStretch(1)
+        grid.addLayout(trim_h, 4, 0, 1, 4)
 
-        lbl_quality = QLabel("<b>Check the AI's work</b> <span style='color:#94A3B8;'>— every excerpt and value is looked up "
-                             "in the cited page and checked against basic rules, for free (no AI request)</span>")
-        lbl_quality.setTextFormat(Qt.RichText)
-        lbl_quality.setWordWrap(True)
-        grid.addWidget(lbl_quality, 5, 0, 1, 4)
-        self.chk_ext_review = QCheckBox("Send values that fail a check back to the AI for a decision "
-                                        "(at most 1 extra request per article, only when needed)")
-        self.chk_ext_review.setToolTip("The AI re-reads the article and confirms, corrects or clears each flagged value. "
-                                       "Every decision is listed in the Quality_Checks sheet; values still unresolved are "
-                                       "marked FLAGGED and added to the Audit sheet for a human check.")
-        self.chk_ext_review.setChecked(True)
-        grid.addWidget(self.chk_ext_review, 6, 0, 1, 4)
-        self.chk_ext_dual = QCheckBox("Double extraction with a second model:")
-        self.chk_ext_dual.setToolTip("A second model extracts each article independently and every value is compared, "
-                                     "like two human extractors; disagreements go to the review above.\n"
-                                     "Uses about twice as many requests. On the free Gemini tier each model has its own "
-                                     "daily quota, so the second model does not use up the main model's quota.")
-        self.cmb_ext_second = FitComboBox()
-        self.cmb_ext_second.setEnabled(False)
-        self.chk_ext_dual.toggled.connect(self.cmb_ext_second.setEnabled)
-        dual_h = QHBoxLayout()
-        dual_h.addWidget(self.chk_ext_dual)
-        dual_h.addWidget(self.cmb_ext_second, 1)
-        grid.addLayout(dual_h, 7, 0, 1, 4)
-        self.chk_ext_lessons = QCheckBox("Learn from my audit: add the corrections made in the Audit sheet to the prompt")
-        self.chk_ext_lessons.setToolTip("In step 08, mark audited rows VERIFIED or DIVERGENT and type the correct value "
-                                        "directly in the row. ALDET turns those corrections into instructions for the next "
-                                        "extractions and reports the accuracy per column and per model in the Summary sheet.")
-        self.chk_ext_lessons.setChecked(True)
-        grid.addWidget(self.chk_ext_lessons, 8, 0, 1, 4)
+        self.spn_parallel = QSpinBox()
+        self.spn_parallel.setRange(0, 8)
+        self.spn_parallel.setSpecialValueText("Auto")
+        self.spn_parallel.setValue(0)
+        self.spn_parallel.setToolTip(
+            "How many articles the AI reads at the same time. Auto picks it from your plan's requests per minute "
+            "(about 1 article per 3 RPM, at most 4). The RPM, TPM and daily limits are always respected; "
+            "more articles at a time only helps while the plan has room for more requests."
+        )
+        par_lbl = QLabel("Articles at a time:")
+        grid.addWidget(par_lbl, 5, 0)
+        grid.addWidget(self.spn_parallel, 5, 1, Qt.AlignLeft)
+
+        self.cmb_ext_dup = FitComboBox()
+        for label, key in (("Skip it (no AI cost)", "skip"), ("Replace its rows", "replace"),
+                           ("Keep both (new version)", "version")):
+            self.cmb_ext_dup.addItem(label, key)
+        self.cmb_ext_dup.setToolTip(
+            "An article that is already in the spreadsheet (same file, DOI or title): skip it, replace the rows "
+            "written before, or keep both (the new extraction is written as a new article). If you resume a "
+            "spreadsheet that already has some of the articles, ALDET also asks before starting."
+        )
+        grid.addWidget(QLabel("Already in spreadsheet:"), 5, 2)
+        grid.addWidget(self.cmb_ext_dup, 5, 3)
 
         grid.setColumnStretch(1, 1)
         grid.setColumnStretch(3, 1)
@@ -3840,12 +4279,28 @@ class MainWindow(QMainWindow):
         self.btn_start_ext.clicked.connect(self.action_start_extraction)
         self.btn_pause_ext = QPushButton("Pause Safely")
         self.btn_pause_ext.setMinimumHeight(34)
-        self.btn_pause_ext.setToolTip("Stops after the current article; everything done so far is kept.")
+        self.btn_pause_ext.setToolTip(
+            "No new article starts; the articles in progress are finished and saved, then the extraction stops. "
+            "Everything already saved is kept. Start Extraction later continues where it stopped."
+        )
         self.btn_pause_ext.setVisible(False)
         self.btn_pause_ext.clicked.connect(self.action_pause_extraction)
         ctrl_h.addWidget(self.btn_start_ext)
         ctrl_h.addWidget(self.btn_pause_ext)
         ctrl_h.addStretch(1)
+        self.btn_ext_view_results = QPushButton("View Extraction Result")
+        self.btn_ext_view_results.setMinimumHeight(34)
+        self.btn_ext_view_results.setToolTip(
+            "Opens the Excel table of the selected prompt (saved after every article). "
+            "If it does not exist yet, opens the Results folder."
+        )
+        self.btn_ext_view_results.clicked.connect(self._open_extract_result)
+        self.btn_ext_open_prompts = QPushButton("Open Prompts Folder")
+        self.btn_ext_open_prompts.setMinimumHeight(34)
+        self.btn_ext_open_prompts.setToolTip("Opens the project's Prompts/ folder.")
+        self.btn_ext_open_prompts.clicked.connect(self._open_prompts_folder)
+        ctrl_h.addWidget(self.btn_ext_view_results)
+        ctrl_h.addWidget(self.btn_ext_open_prompts)
         lay.addLayout(ctrl_h)
 
         status_card = _make_card("AccentCard")
@@ -3854,6 +4309,7 @@ class MainWindow(QMainWindow):
         st_l.setSpacing(6)
         st_top = QHBoxLayout()
         self.lbl_ext_action = QLabel("Ready to start extraction.")
+        self.lbl_ext_action.setTextFormat(Qt.PlainText)
         self.lbl_ext_action.setStyleSheet("font-size: 13px; font-weight: 700; color: #F8FAFC;")
         self.lbl_ext_action.setWordWrap(True)
         self.lbl_ext_eta = QLabel("")
@@ -3867,6 +4323,11 @@ class MainWindow(QMainWindow):
         self.ext_progress.setValue(0)
         self.ext_progress.setFormat("Idle — 0 / 0 articles (0.0%)")
         st_l.addWidget(self.ext_progress)
+        self.lbl_ext_saved = QLabel("")
+        self.lbl_ext_saved.setObjectName("Muted")
+        self.lbl_ext_saved.setTextFormat(Qt.RichText)
+        self.lbl_ext_saved.setWordWrap(True)
+        st_l.addWidget(self.lbl_ext_saved)
         lay.addWidget(status_card)
 
         log_hdr = QHBoxLayout()
@@ -3912,64 +4373,46 @@ class MainWindow(QMainWindow):
         if self._ext_log_file_path and self._ext_log_file_path.exists():
             _open_local_path(self._ext_log_file_path)
 
+    def _open_extract_result(self) -> None:
+        p_str = self.cmb_ext_prompt.currentData()
+        if p_str:
+            xlsx_n, _csv_n = launcher.get_current_output_filenames(Path(p_str))
+            xlsx_p = launcher.RESULTS_DIR / xlsx_n
+            if xlsx_n and xlsx_p.is_file():
+                _open_local_path(xlsx_p)
+                return
+        launcher.RESULTS_DIR.mkdir(parents=True, exist_ok=True)
+        _open_local_path(launcher.RESULTS_DIR)
+
+    def _open_prompts_folder(self) -> None:
+        launcher.PROMPTS_DIR.mkdir(parents=True, exist_ok=True)
+        _open_local_path(launcher.PROMPTS_DIR)
+
     def _update_extract_output_preview(self) -> None:
         p_str = self.cmb_ext_prompt.currentData()
         if not p_str:
             self.lbl_ext_output_file.setText("<span style='color:#94A3B8;'>No protocol selected.</span>")
             return
         p = Path(p_str)
-        xlsx_n, csv_n = launcher.get_expected_output_filenames(p)
+        xlsx_n, csv_n = launcher.get_current_output_filenames(p)
+        note = ""
+        if (launcher.RESULTS_DIR / xlsx_n).exists():
+            note = (" <span style='color:#94A3B8;'>· resuming adds to it; a new extraction (reset, or nothing "
+                    "saved yet) goes to a new file with a _2, _3... suffix and never overwrites it</span>")
         self.lbl_ext_output_file.setText(
             f"Results/<b>{html_escape(xlsx_n)}</b> <span style='color:#94A3B8;'>and the same table as "
-            f"{html_escape(Path(csv_n).suffix)}</span>"
+            f"{html_escape(Path(csv_n).suffix)}</span>{note}"
         )
 
-    def _refresh_quality_options(self) -> None:
-        """Second-model choices for the current provider (never the main model) and the saved choices."""
-        settings = launcher.load_settings()
-        prov = launcher.PROVIDERS.get(settings["provider"], {})
-        main_model = settings.get("model", "")
-        chain = list(prov.get("free_fallback_chain") or [])
-        ordered = chain + [m for m, _d in prov.get("models", []) if m not in chain]
-        descriptions = dict(prov.get("models", []))
-        saved_second = settings.get("quality_second_model", "")
-        self.cmb_ext_second.blockSignals(True)
-        self.cmb_ext_second.clear()
-        for m in ordered:
-            if m != main_model:
-                self.cmb_ext_second.addItem(descriptions.get(m, m), m)
-        if saved_second and self.cmb_ext_second.findData(saved_second) < 0 and saved_second != main_model:
-            self.cmb_ext_second.addItem(saved_second, saved_second)
-        idx = self.cmb_ext_second.findData(saved_second)
-        self.cmb_ext_second.setCurrentIndex(max(0, idx))
-        self.cmb_ext_second.blockSignals(False)
-        has_choice = self.cmb_ext_second.count() > 0
-        self.chk_ext_dual.setEnabled(has_choice)
-        self.chk_ext_dual.setChecked(bool(saved_second) and saved_second != main_model and has_choice)
-        self.cmb_ext_second.setEnabled(self.chk_ext_dual.isChecked())
-        self.chk_ext_review.setChecked(bool(settings.get("quality_review", True)))
-        self.chk_ext_lessons.setChecked(bool(settings.get("quality_audit_lessons", True)))
-
-    def _quality_args(self, settings: Dict[str, Any]) -> List[str]:
-        """Command-line options for the quality checks; the choices are saved with the project's settings."""
-        second = self.cmb_ext_second.currentData() if self.chk_ext_dual.isChecked() else ""
-        if second == settings.get("model"):
-            second = ""
-        settings["quality_review"] = self.chk_ext_review.isChecked()
-        settings["quality_second_model"] = second or ""
-        settings["quality_audit_lessons"] = self.chk_ext_lessons.isChecked()
-        launcher.save_settings(settings)
-        args = ["--review" if self.chk_ext_review.isChecked() else "--no-review"]
-        args.append("--audit-lessons" if self.chk_ext_lessons.isChecked() else "--no-audit-lessons")
-        if second:
-            args.extend(["--second-model", str(second)])
-        return args
-
     def refresh_extract_page(self) -> None:
-        self._refresh_quality_options()
         n_art = len(launcher._list_input_article_files(launcher.ARTICLES_DIR))
+        n_read = launcher.count_reusable_article_reads()
+        read_txt = (
+            f"<b>{n_read}</b> already uploaded for this project <span style='color:#94A3B8;'>(every prompt "
+            "reuses them for up to 48 h, so they are not sent again)</span> &nbsp;·&nbsp; " if n_read else ""
+        )
         self.lbl_ext_articles_badge.setText(
-            f"<b>{n_art}</b> file(s) in Articles/ &nbsp;·&nbsp; "
+            f"<b>{n_art}</b> file(s) in Articles/ &nbsp;·&nbsp; {read_txt}"
             f"<a href='articles' style='color:#38BDF8;'>add or check files ({step_label(PAGE_ARTICLES)})</a>"
         )
 
@@ -3986,26 +4429,65 @@ class MainWindow(QMainWindow):
                 tags.append(f"{fail_n} failed")
             tag_str = f" · {' · '.join(tags)}" if tags else ""
             self.cmb_ext_prompt.addItem(f"{p.name}  [{origin} · {ed}{tag_str}]", str(p))
-        if cur_data:
+        # A prompt just saved in the Designer or the Editor is selected; otherwise the choice is kept.
+        picked = False
+        if self._ext_pick_prompt is not None:
+            want = self._ext_pick_prompt.resolve()
+            for i in range(self.cmb_ext_prompt.count()):
+                if Path(self.cmb_ext_prompt.itemData(i)).resolve() == want:
+                    self.cmb_ext_prompt.setCurrentIndex(i)
+                    picked = True
+                    break
+            self._ext_pick_prompt = None
+        if cur_data and not picked:
             idx = self.cmb_ext_prompt.findData(cur_data)
             if idx >= 0:
                 self.cmb_ext_prompt.setCurrentIndex(idx)
         self.cmb_ext_prompt.blockSignals(False)
         self._update_extract_output_preview()
 
-    def _write_full_extract_log_line(self, clean_line: str) -> None:
-        if not self._ext_log_file_path:
+    def _write_full_extract_log_lines(self, lines: List[str]) -> None:
+        """Appends lines (ANSI codes and secrets removed) to the run's log file in one write."""
+        if not self._ext_log_file_path or not lines:
             return
+        text = "".join(launcher.redact_secrets(_ANSI_RE.sub("", ln).rstrip("\r\n")) + "\n" for ln in lines)
         try:
-            safe_line = launcher.redact_secrets(clean_line)
             fd = os.open(str(self._ext_log_file_path), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
             with os.fdopen(fd, "a", encoding="utf-8") as lf:
-                lf.write(safe_line + "\n")
+                lf.write(text)
         except OSError:
             pass
 
+    def _set_saved_label(self, extra: str = "") -> None:
+        if not self._ext_total_n:
+            self.lbl_ext_saved.setText(extra)
+            return
+        where = f" in <b>Results/{html_escape(self._ext_output_name)}</b>" if self._ext_output_name else ""
+        txt = f"<b style='color:#34D399;'>{self._ext_saved_n} of {self._ext_total_n} articles saved</b>{where}"
+        self.lbl_ext_saved.setText(txt + (f" &nbsp;·&nbsp; {extra}" if extra else ""))
+
+    def _pausing_message(self, in_progress: Optional[int] = None) -> str:
+        what = f"the {in_progress} article(s) in progress are" if in_progress else "the articles in progress are"
+        return (
+            f"Pausing safely: no new article will start; {what} being finished and saved, then the extraction stops. "
+            "Everything already saved is safe."
+        )
+
     def _update_simplified_action_status(self, clean: str) -> None:
         low = clean.lower()
+        m_saved = _SAVED_RE.search(clean)
+        if m_saved:
+            self._ext_saved_n, self._ext_total_n = int(m_saved.group(3)), int(m_saved.group(4))
+            now_s = datetime.datetime.now().strftime("%H:%M:%S")
+            self._set_saved_label(f"last saved at {now_s}: {html_escape(m_saved.group(1))} ({m_saved.group(2)} records)")
+            if self._ext_total_n:
+                self.ext_progress.setRange(0, self._ext_total_n)
+                self.ext_progress.setValue(min(self._ext_saved_n, self._ext_total_n))
+        if self._ext_pause_state == "pausing":
+            m_p = _PAUSING_RE.search(clean)
+            if m_p:
+                self.lbl_ext_action.setText(self._pausing_message(int(m_p.group(1))))
+            return
         if "[schedule]" in low and "starts in" in low:
             self.lbl_ext_action.setText(clean.strip().lstrip("-> "))
         elif "step 1/3" in low:
@@ -4015,9 +4497,13 @@ class MainWindow(QMainWindow):
         elif "step 3/3" in low:
             self.lbl_ext_action.setText("Saving extracted records to Excel (.xlsx) & CSV...")
         elif "saved '" in low:
-            self.lbl_ext_action.setText(clean.strip())
+            self.lbl_ext_action.setText(clean.strip().lstrip("✓ ").split(" · ")[0])
         elif "[rpm sync]" in low or "[tpm sync]" in low or "exponential backoff" in low:
             self.lbl_ext_action.setText(f"Rate-limit / retry pacing: {clean.strip()}")
+        elif "retrying" in low and "failed article" in low:
+            self.lbl_ext_action.setText(f"Trying failed articles again: {clean.strip()}")
+        elif "waiting" in low and "before trying again" in low:
+            self.lbl_ext_action.setText(f"Trying failed articles again — {clean.strip().lstrip('! ')} so the AI server can recover...")
         elif "using backup model" in low:
             self.lbl_ext_action.setText(clean.strip())
         elif "extraction session complete" in low:
@@ -4025,9 +4511,10 @@ class MainWindow(QMainWindow):
         elif "extraction paused safely" in low:
             self.lbl_ext_action.setText("Extraction paused safely at the latest article checkpoint.")
 
-    def _append_log_line(self, raw_line: str) -> None:
+    def _append_log_line(self, raw_line: str, to_file: bool = True) -> None:
         clean = _ANSI_RE.sub("", raw_line).rstrip("\r\n")
-        self._write_full_extract_log_line(clean)
+        if to_file:
+            self._write_full_extract_log_lines([clean])
         if not clean.strip():
             self.ext_log.appendPlainText("")
             return
@@ -4044,8 +4531,9 @@ class MainWindow(QMainWindow):
                 self.ext_progress.setRange(0, tot_v)
                 self.ext_progress.setValue(done_v)
                 pct = (done_v / tot_v) * 100.0
+                prefix = "Pausing — " if self._ext_pause_state else "Total Progress: "
                 self.ext_progress.setFormat(
-                    f"Total Progress: {done_v} / {tot_v} articles ({pct:.1f}%) · ETA: {self._ext_last_eta}"
+                    f"{prefix}{done_v} / {tot_v} articles ({pct:.1f}%) · ETA: {self._ext_last_eta}"
                 )
                 self.lbl_ext_eta.setText(f"ETA: {self._ext_last_eta}")
 
@@ -4055,6 +4543,190 @@ class MainWindow(QMainWindow):
         self.btn_toggle_ext_log.setText(
             f"{'▾ Hide' if self.ext_log.isVisible() else '▸ Show'} Detailed Log ({n_lines} lines)"
         )
+
+    def _pending_article_count(self, state_file: Path, done_already: int) -> int:
+        """Main articles this run will send to the AI (before the article cache, which costs nothing)."""
+        mains = [f for f in launcher._list_input_article_files(launcher.ARTICLES_DIR)
+                 if not aldet_shared.is_supplement_name(f.name)]
+        scope_idx = self.cmb_ext_scope.currentIndex()
+        if scope_idx == 2:
+            return launcher.get_failed_count(launcher.get_prompt_failed_file(Path(self.cmb_ext_prompt.currentData())))
+        if scope_idx == 3:
+            return len(self._weak_articles(Path(self.cmb_ext_prompt.currentData())))
+        n = max(0, len(mains) - done_already)
+        return min(n, self.spn_pilot_n.value()) if scope_idx == 1 else n
+
+    def _confirm_model_and_cost(self, settings: Dict[str, Any], articles: int) -> Optional[Dict[str, Any]]:
+        """Shows requests, tokens and days each model of the provider needs for this run, and lets the
+        user pick the model. Returns the settings for the run (model and rates updated), or None."""
+        if articles <= 0:
+            return settings
+        provider, plan = settings["provider"], settings.get("plan", "free")
+        models = [m for m, _d in launcher.PROVIDERS.get(provider, {}).get("models", [])]
+        if settings["model"] not in models:
+            models.insert(0, settings["model"])
+        avg, n_seen = launcher.average_records_per_article()
+        usage = launcher.get_today_api_usage_summary(settings)
+        rows = launcher.estimate_extraction_cost(provider, plan, models, articles, avg, usage.get("requests_today", 0))
+        custom_plan = plan not in launcher.PROVIDERS.get(provider, {}).get("plans", {})
+
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Before Starting: Model and Cost")
+        v = QVBoxLayout(dlg)
+        basis = (f"{avg:.0f} records per article on average in this project's earlier extractions ({n_seen} articles)"
+                 if n_seen else f"about {launcher.EST_DEFAULT_RECORDS} records per article (no earlier extraction yet)")
+        info = QLabel(
+            f"<b>{articles} article(s)</b> will be sent to the AI. With {basis}, each article takes about "
+            f"<b>{rows[0]['per_article']} requests</b>: the record list, a completeness check, the records in "
+            f"groups of {launcher.EST_RECORDS_PER_CALL} and the Evidence in groups of {launcher.EST_EVIDENCE_PER_CALL}. "
+            f"That is about <b>{rows[0]['requests']:,} requests</b> and <b>{rows[0]['tokens'] / 1e6:.1f} million input "
+            f"tokens</b> (estimate). Articles already read with this prompt come from the cache and cost nothing.<br>"
+            f"Already used today: {usage.get('requests_today', 0)} request(s). Paid plans charge per token: check "
+            f"your provider's price list."
+            + ("<br><i>Custom plan: the times use your own rate limits for the current model.</i>" if custom_plan else "")
+        )
+        info.setWordWrap(True)
+        info.setTextFormat(Qt.RichText)
+        v.addWidget(info)
+        plan_h = QHBoxLayout()
+        plan_lbl = QLabel("Record list and completeness check with:")
+        cmb_plan = QComboBox()
+        cmb_plan.addItem("The same model (one model for everything)", "")
+        for m in models:
+            cmb_plan.addItem(m, m)
+        cmb_plan.setToolTip(
+            "A stronger model can list the article's records (and check that none is missing) while the model "
+            "picked below fills the values and the Evidence. Each model has its own daily quota, so on a free plan "
+            "the stronger model is used only for these 2 requests per article.")
+        plan_h.addWidget(plan_lbl)
+        plan_h.addWidget(cmb_plan, 1)
+        v.addLayout(plan_h)
+        tbl = QTableWidget(len(rows), 4)
+        tbl.setHorizontalHeaderLabels(["Model for values and Evidence", "Daily quota (requests)", "Days needed",
+                                       "Minimum time at your RPM/TPM"])
+        tbl.setSelectionBehavior(QAbstractItemView.SelectRows)
+        tbl.setSelectionMode(QAbstractItemView.SingleSelection)
+        tbl.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        tbl.verticalHeader().setVisible(False)
+        days_note = QLabel("")
+        days_note.setWordWrap(True)
+        days_note.setObjectName("Muted")
+        days_note.setMinimumHeight(36)
+
+        row_days: List[int] = []
+
+        def update_note() -> None:
+            sel_rows = tbl.selectionModel().selectedRows()
+            i = sel_rows[0].row() if sel_rows else 0
+            plan_m = cmb_plan.currentData() or ""
+            split = rows[i]["plan_requests"] if rows and plan_m else 0
+            days_note.setText(
+                (f"{plan_m} answers {split:,} of the requests (2 per article) from its own daily quota; the days "
+                 f"needed are those of the slower of the two models. " if split else "")
+                + (("More than one day: ALDET waits for each quota reset and goes on by itself (When: continue day "
+                    "after day)." if self.cmb_ext_sched.currentIndex() == 6 else
+                    "More than one day: choose \"continue day after day\" under When, and ALDET waits for each "
+                    "quota reset and goes on by itself.") if row_days and row_days[i] > 1 else ""))
+
+        def fill_table() -> None:
+            nonlocal rows
+            plan_m = cmb_plan.currentData() or ""
+            rows = launcher.estimate_extraction_cost(provider, plan, models, articles, avg,
+                                                     usage.get("requests_today", 0), plan_model=plan_m)
+            sel_rows = tbl.selectionModel().selectedRows() if tbl.selectionModel() else []
+            keep = sel_rows[0].row() if sel_rows else next(
+                (i for i, r in enumerate(rows) if r["model"] == settings["model"]), 0)
+            row_days.clear()
+            for i, r in enumerate(rows):
+                rpd = settings.get("rpd") if (custom_plan and r["model"] == settings["model"]) else r["rpd"]
+                days = r["days"] if not custom_plan else max(1, -(-r["main_requests"] // max(1, int(rpd or 1))))
+                row_days.append(days)
+                mins = r["minutes"]
+                label = r["model"] + ("  (current)" if r["model"] == settings["model"] else "")
+                for j, val in enumerate([label, f"{rpd:,}", str(days) + (" (today)" if days == 1 else ""),
+                                         f"{mins // 60} h {mins % 60:02d} min" if mins >= 60 else f"{mins} min"]):
+                    tbl.setItem(i, j, QTableWidgetItem(val))
+            tbl.selectRow(keep)
+            update_note()
+
+        fill_table()
+        tbl.itemSelectionChanged.connect(update_note)
+        cmb_plan.currentIndexChanged.connect(lambda _i: fill_table())
+        tbl.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
+        tbl.horizontalHeader().setStretchLastSection(True)
+        v.addWidget(tbl)
+        v.addWidget(days_note)
+        note = QLabel("Stronger models extract more records and values but usually have smaller free quotas. "
+                      "The model you pick is used for this run only; the AI & API Key step keeps your default.")
+        note.setWordWrap(True)
+        note.setObjectName("Muted")
+        v.addWidget(note)
+        btns = QHBoxLayout()
+        btns.addStretch(1)
+        b_cancel = QPushButton("Cancel")
+        b_ok = QPushButton("Start with Selected Model")
+        b_ok.setObjectName("PrimaryBtn")
+        b_cancel.clicked.connect(dlg.reject)
+        b_ok.clicked.connect(dlg.accept)
+        btns.addWidget(b_cancel)
+        btns.addWidget(b_ok)
+        v.addLayout(btns)
+        dlg.resize(800, 540)
+        if dlg.exec() != QDialog.Accepted:
+            return None
+        sel = tbl.selectionModel().selectedRows()
+        chosen = rows[sel[0].row()] if sel else rows[0]
+        run_settings = dict(settings)
+        if chosen["model"] != settings["model"]:
+            run_settings["model"] = chosen["model"]
+            run_settings["fallback_models"] = [m for m in settings.get("fallback_models", []) if m != chosen["model"]]
+            if not custom_plan:
+                run_settings.update(chosen["rates"])
+        plan_m = cmb_plan.currentData() or ""
+        if plan_m and plan_m != run_settings["model"]:
+            run_settings["plan_model"] = plan_m
+            run_settings["plan_rates"] = launcher.plan_rates(provider, plan, plan_m) if not custom_plan else {
+                "rpm": int(settings.get("rpm") or 5), "tpm": int(settings.get("tpm") or 180000),
+                "rpd": int(settings.get("rpd") or 250)}
+        return run_settings
+
+    def _weak_articles(self, prompt_path: Path) -> Dict[str, str]:
+        """Articles of the prompt's current spreadsheet that the Quality_Report marks for re-extraction."""
+        xlsx_n = launcher.get_current_output_filenames(prompt_path)[0]
+        return aldet_shared.weak_articles_in_report(launcher.RESULTS_DIR / xlsx_n) if xlsx_n else {}
+
+    def _ask_about_duplicates(self, prompt_path: Path, state_file: Path) -> bool:
+        """Resuming a spreadsheet that already holds some of the articles still to extract: ask what to do.
+        Returns False if the user cancels."""
+        out_xlsx = launcher.RESULTS_DIR / launcher.get_current_output_filenames(prompt_path)[0]
+        in_sheet = launcher.articles_in_output(out_xlsx)
+        if not in_sheet:
+            return True
+        try:
+            done = set(json.loads(state_file.read_text(encoding="utf-8")).get("processed_files", {}))
+        except Exception:
+            done = set()
+        clash = [f.name for f in launcher._list_input_article_files(launcher.ARTICLES_DIR)
+                 if f.name in in_sheet and f.name not in done]
+        if not clash:
+            return True
+        box = QMessageBox(self)
+        box.setWindowTitle("Articles Already in the Spreadsheet")
+        box.setIcon(QMessageBox.Question)
+        shown = "\n".join(f"• {n} ({in_sheet[n]})" for n in clash[:8]) + (f"\n• ... and {len(clash) - 8} more" if len(clash) > 8 else "")
+        box.setText(f"{len(clash)} article(s) to extract are already in {out_xlsx.name}:\n\n{shown}\n\nWhat should ALDET do with them?")
+        b_skip = box.addButton("Skip them", QMessageBox.AcceptRole)
+        b_rep = box.addButton("Replace their rows", QMessageBox.AcceptRole)
+        b_ver = box.addButton("Keep both", QMessageBox.AcceptRole)
+        box.addButton(QMessageBox.Cancel)
+        box.setDefaultButton(b_skip)
+        box.exec()
+        clicked = box.clickedButton()
+        key = {b_skip: "skip", b_rep: "replace", b_ver: "version"}.get(clicked)
+        if not key:
+            return False
+        self.cmb_ext_dup.setCurrentIndex(max(0, self.cmb_ext_dup.findData(key)))
+        return True
 
     def action_start_extraction(self) -> None:
         if self.proc and self.proc.state() != QProcess.NotRunning:
@@ -4100,6 +4772,26 @@ class MainWindow(QMainWindow):
                 self.switch_page(PAGE_ARTICLES)
                 return
 
+            state_file0 = launcher.get_prompt_state_file(prompt_path)
+            redo_weak = self.cmb_ext_scope.currentIndex() == 3
+            if redo_weak:
+                weak = self._weak_articles(prompt_path)
+                if not weak:
+                    QMessageBox.information(
+                        self, "Nothing to Re-extract",
+                        "The Quality_Report of the current spreadsheet marks no article as incomplete or poorly "
+                        "verified (or the spreadsheet has no Quality_Report yet).")
+                    return
+                self.cmb_ext_mode.setCurrentIndex(0)  # same spreadsheet: only these articles' rows are replaced
+            done0 = 0 if self.cmb_ext_mode.currentIndex() == 1 else launcher.get_resume_count(state_file0)
+            if (not redo_weak and self.cmb_ext_mode.currentIndex() == 0 and done0 > 0
+                    and not self._ask_about_duplicates(prompt_path, state_file0)):
+                return
+            run_settings = self._confirm_model_and_cost(settings, self._pending_article_count(state_file0, done0))
+            if run_settings is None:
+                return
+            settings = run_settings
+
             self.ext_log.clear()
             diagnostics.ensure_logs_dir()
             launcher.PROJECT_LOGS_DIR.mkdir(parents=True, exist_ok=True)
@@ -4123,6 +4815,14 @@ class MainWindow(QMainWindow):
             failed_file = launcher.get_prompt_failed_file(prompt_path)
             total_articles = len(launcher._list_input_article_files(launcher.ARTICLES_DIR))
             done_already = 0 if self.cmb_ext_mode.currentIndex() == 1 else launcher.get_resume_count(state_file)
+            self._ext_pause_state = ""
+            self._ext_state_file = state_file
+            self._ext_failed_file = failed_file
+            self._ext_saved_n, self._ext_total_n = min(done_already, total_articles), total_articles
+            new_extraction = self.cmb_ext_mode.currentIndex() == 1 or done_already == 0
+            self._ext_output_name = launcher.choose_output_for_run(prompt_path, new_extraction)
+            self._update_extract_output_preview()
+            self._set_saved_label("already saved before this run" if done_already else "")
             if total_articles > 0:
                 self.ext_progress.setRange(0, total_articles)
                 self.ext_progress.setValue(min(done_already, total_articles))
@@ -4132,6 +4832,7 @@ class MainWindow(QMainWindow):
                 )
             args = [
                 "--input-dir", str(launcher.ARTICLES_DIR),
+                "--output", str(launcher.RESULTS_DIR / self._ext_output_name),
                 "--state-file", str(state_file),
                 "--failed-file", str(failed_file),
                 "--provider", str(settings["provider"]),
@@ -4144,7 +4845,15 @@ class MainWindow(QMainWindow):
             if settings.get("base_url"):
                 args.extend(["--base-url", str(settings["base_url"])])
             args.append("--trim-references" if self.chk_trim_refs.isChecked() else "--no-trim-references")
-            args.extend(self._quality_args(settings))
+            if not self.chk_article_cache.isChecked():
+                args.append("--no-article-cache")
+            args.extend(["--workers", str(self.spn_parallel.value())])
+            args.extend(["--on-duplicate", str(self.cmb_ext_dup.currentData() or "skip")])
+            if settings.get("plan_model") and settings["plan_model"] != settings["model"]:
+                args.extend(["--plan-model", str(settings["plan_model"]),
+                             "--plan-rpm", str(settings["plan_rates"]["rpm"]),
+                             "--plan-tpm", str(settings["plan_rates"]["tpm"]),
+                             "--plan-daily-limit", str(settings["plan_rates"]["rpd"])])
             if self.cmb_ext_mode.currentIndex() == 1:
                 args.append("--reset-state")
             scope_idx = self.cmb_ext_scope.currentIndex()
@@ -4152,6 +4861,8 @@ class MainWindow(QMainWindow):
                 args.extend(["--max-articles", str(self.spn_pilot_n.value())])
             elif scope_idx == 2:
                 args.append("--retry-failed-only")
+            elif scope_idx == 3:
+                args.append("--redo-weak")
 
             sched_idx = self.cmb_ext_sched.currentIndex()
             now = datetime.datetime.now()
@@ -4176,6 +4887,8 @@ class MainWindow(QMainWindow):
                 r_dt, _ = launcher._next_quota_reset_local(settings["provider"])
                 r_start = (r_dt + datetime.timedelta(minutes=5)).replace(tzinfo=None)
                 args.extend(["--start-at", r_start.strftime("%Y-%m-%d %H:%M")])
+            elif sched_idx == 6:
+                args.append("--wait-for-quota")
 
             launcher.load_env_file()
             self.proc = QProcess(self)
@@ -4189,12 +4902,19 @@ class MainWindow(QMainWindow):
             # The generated script imports aldet_shared from ALDET's source folder.
             env.insert("PYTHONPATH", os.pathsep.join(p for p in (str(app_paths.SRC_DIR), os.environ.get("PYTHONPATH", "")) if p))
             env.insert("ALDET_ERROR_LOG", str(diagnostics.ERROR_LOG_FILE))
+            # Pause requests go through a file: signals cannot reach a windowless process on Windows.
+            self._ext_pause_file = launcher.STATE_DIR / "pause_request.txt"
+            self._ext_pause_file.write_text("", encoding="utf-8")
+            env.insert("ALDET_PAUSE_FILE", str(self._ext_pause_file))
+            self._ext_out_decoder.reset()
+            self._ext_out_partial = ""
             self.proc.setProcessEnvironment(env)
             self.proc.setProcessChannelMode(QProcess.MergedChannels)
             self.proc.readyReadStandardOutput.connect(self._on_proc_output)
             self.proc.finished.connect(self._on_proc_finished)
 
             self.btn_start_ext.setVisible(False)
+            self._reset_pause_button()
             self.btn_pause_ext.setVisible(True)
             self.lbl_ext_action.setText("Extraction running...")
             cmd = app_paths.python_command(script_path, *args)
@@ -4205,34 +4925,195 @@ class MainWindow(QMainWindow):
     def _on_proc_output(self) -> None:
         if not self.proc:
             return
-        data = bytes(self.proc.readAllStandardOutput()).decode("utf-8", errors="replace")
+        # Chunks may end inside a line or a multi-byte character: keep the rest for the next chunk.
+        data = self._ext_out_partial + self._ext_out_decoder.decode(bytes(self.proc.readAllStandardOutput()))
+        held = "\r" if data.endswith("\r") else ""  # may be the first half of "\r\n"
+        lines = _LINE_BREAK_RE.split(data[: len(data) - len(held)])
+        self._ext_out_partial = lines.pop() + held
+        self._append_log_lines(lines)
+
+    def _append_log_lines(self, lines: List[str]) -> None:
         should_refresh_usage = False
-        for line in data.splitlines():
-            self._append_log_line(line)
+        self._write_full_extract_log_lines(lines)
+        for line in lines:
+            self._append_log_line(line, to_file=False)
             if "AI response received" in line or "Saved '" in line or "Daily Quota" in line:
                 should_refresh_usage = True
         if should_refresh_usage:
             self._refresh_top_ai_badge()
 
+    def _reset_pause_button(self) -> None:
+        self.btn_pause_ext.setText("Pause Safely")
+        self.btn_pause_ext.setObjectName("")
+        self.btn_pause_ext.setEnabled(True)
+        self.btn_pause_ext.style().unpolish(self.btn_pause_ext)
+        self.btn_pause_ext.style().polish(self.btn_pause_ext)
+
+    def _send_pause_signal(self) -> bool:
+        """One more line in the pause file = one press of Pause for the running script (all systems)."""
+        if not self._ext_pause_file:
+            return False
+        try:
+            with open(self._ext_pause_file, "a", encoding="utf-8") as f:
+                f.write("pause\n")
+            return True
+        except OSError:
+            return False
+
     def action_pause_extraction(self) -> None:
-        if self.proc and self.proc.state() != QProcess.NotRunning:
-            pid = self.proc.processId()
-            if pid > 0 and os.name != "nt":
-                try:
-                    os.kill(pid, signal.SIGINT)
-                    self._append_log_line("! Sent safe pause signal — finishing current article checkpoint...")
-                    return
-                except OSError:
-                    pass
-            self.proc.terminate()
+        if not self.proc or self.proc.state() == QProcess.NotRunning:
+            return
+        if self._ext_pause_state == "":
+            if not self._send_pause_signal():
+                self.proc.terminate()
+                return
+            self._ext_pause_state = "pausing"
+            self._append_log_line("! Pause requested — no new article will start; articles in progress are finished and saved.")
+            self.lbl_ext_action.setText(self._pausing_message())
+            self.ext_progress.setFormat(self.ext_progress.format().replace("Total Progress: ", "Pausing — "))
+            # Second click: stop at once (articles in progress are redone on resume).
+            self.btn_pause_ext.setText("Stop Now")
+            self.btn_pause_ext.setObjectName("DangerBtn")
+            self.btn_pause_ext.setToolTip("Stops immediately. Articles in progress are not saved and will be extracted again when you resume.")
+            self.btn_pause_ext.style().unpolish(self.btn_pause_ext)
+            self.btn_pause_ext.style().polish(self.btn_pause_ext)
+            return
+        if self._ext_pause_state == "pausing":
+            box = QMessageBox(self)
+            box.setWindowTitle("Stop Now?")
+            box.setIcon(QMessageBox.Warning)
+            box.setText("Stop the extraction immediately?")
+            box.setInformativeText(
+                f"The {self._ext_saved_n} article(s) already saved are kept. The article(s) in progress are not saved "
+                "and will be extracted again when you resume.\n\nTo lose nothing, keep waiting: the pause finishes them first."
+            )
+            b_stop = box.addButton("Stop Now", QMessageBox.DestructiveRole)
+            box.addButton("Keep Waiting", QMessageBox.RejectRole)
+            box.exec()
+            if box.clickedButton() != b_stop or not self.proc or self.proc.state() == QProcess.NotRunning:
+                return
+            self._ext_pause_state = "stopping"
+            self.btn_pause_ext.setEnabled(False)
+            self.lbl_ext_action.setText("Stopping now...")
+            if not self._send_pause_signal():
+                self.proc.kill()
+
+    def _failed_article_names(self) -> List[str]:
+        try:
+            if self._ext_failed_file and self._ext_failed_file.exists():
+                return list(json.loads(self._ext_failed_file.read_text(encoding="utf-8")).keys())
+        except Exception:
+            pass
+        return []
+
+    def _warn_failed_articles(self, failed: List[str], saved: int, total: int) -> None:
+        box = QMessageBox(self)
+        box.setWindowTitle("Extraction Finished with Errors")
+        box.setIcon(QMessageBox.Warning)
+        box.setText(f"{len(failed) or 'Some'} article(s) could not be extracted and are NOT in the Excel file.")
+        names = "\n".join(f"• {n}" for n in failed[:12]) + (f"\n• ... and {len(failed) - 12} more" if len(failed) > 12 else "")
+        box.setInformativeText(
+            f"{saved} of {total} articles are saved. ALDET already tried these again automatically; the reason is in the "
+            "detailed log (usually the AI server was busy).\n\n"
+            + (names + "\n\n" if names else "")
+            + "Try Again Now extracts only these; articles already saved are not redone."
+        )
+        b_retry = box.addButton("Try Again Now", QMessageBox.AcceptRole)
+        box.addButton("Later", QMessageBox.RejectRole)
+        box.setDefaultButton(b_retry)
+        box.exec()
+        if box.clickedButton() == b_retry:
+            prev_scope = self.cmb_ext_scope.currentIndex()
+            self.cmb_ext_mode.setCurrentIndex(0)  # resume: keep what is saved
+            self.cmb_ext_scope.setCurrentIndex(2)  # only the failed articles
+            self.action_start_extraction()
+            self.cmb_ext_scope.setCurrentIndex(prev_scope)
+
+    def _notify_extraction_done(self, saved: int, total: int, remaining: int) -> None:
+        box = QMessageBox(self)  # AttentionNotifier flashes the taskbar if ALDET is in the background
+        box.setWindowTitle("Extraction Finished")
+        box.setIcon(QMessageBox.Information)
+        box.setText("✓ The extraction finished and everything is OK.")
+        info = f"{saved} of {total} articles were extracted and saved in the Excel table, with no errors."
+        if remaining:
+            info += f"\n\n{remaining} article(s) were not part of this run (e.g. a pilot test); Start Extraction continues with them."
+        info += f"\n\nNext: check the AI's work in {step_label(PAGE_AUDIT)}."
+        box.setInformativeText(info)
+        b_view = box.addButton("View Result", QMessageBox.ActionRole)
+        b_audit = box.addButton(f"Go to {step_name(PAGE_AUDIT)}", QMessageBox.ActionRole)
+        b_ok = box.addButton("OK", QMessageBox.AcceptRole)
+        box.setDefaultButton(b_ok)
+        box.exec()
+        if box.clickedButton() == b_view:
+            self._open_extract_result()
+        elif box.clickedButton() == b_audit:
+            self.switch_page(PAGE_AUDIT)
 
     def _on_proc_finished(self, exit_code: int, _status: Any) -> None:
+        tail = self._ext_out_partial + self._ext_out_decoder.decode(b"", final=True)
+        self._ext_out_partial = ""
+        if tail.strip():
+            self._append_log_lines([tail])
+        self._ext_pause_file = None
         self.btn_start_ext.setVisible(True)
         self.btn_pause_ext.setVisible(False)
-        if self.ext_progress.maximum() == 0:
+        self._reset_pause_button()
+        if self._ext_state_file:
+            self._ext_saved_n = min(launcher.get_resume_count(self._ext_state_file), self._ext_total_n or 10**9)
+        saved, total = self._ext_saved_n, self._ext_total_n
+        remaining = max(0, total - saved)
+        log_tail = self.ext_log.toPlainText()[-4000:]
+        if self.ext_progress.maximum() == 0 or total == 0:
             self.ext_progress.setRange(0, 100)
             self.ext_progress.setValue(100 if exit_code == 0 else 0)
-        self.ext_progress.setFormat("Finished" if exit_code == 0 else f"Stopped (code {exit_code})")
+        else:
+            self.ext_progress.setRange(0, total)
+            self.ext_progress.setValue(min(saved, total))
+        counts = f"{saved} / {total} articles saved" if total else ""
+        if exit_code == 130 or self._ext_pause_state == "stopping":
+            self.ext_progress.setFormat(f"Stopped — {counts}")
+            self.lbl_ext_action.setText(
+                f"Stopped immediately. {saved} of {total} articles are saved. Articles that were in progress were not saved; "
+                "click Start Extraction to continue — they will be extracted again."
+            )
+        elif "EXTRACTION PAUSED SAFELY" in log_tail or self._ext_pause_state == "pausing":
+            self.ext_progress.setFormat(f"Paused — {counts}")
+            self.lbl_ext_action.setText(
+                f"Paused safely. {saved} of {total} articles are saved; nothing was lost. "
+                f"Click Start Extraction to continue with the {remaining} remaining."
+            )
+        elif "EXTRACTION FINISHED WITH ERRORS" in log_tail:
+            failed = self._failed_article_names()
+            n_failed = len(failed) or remaining
+            self.ext_progress.setFormat(f"Finished with errors — {counts} · {n_failed} failed")
+            self.lbl_ext_action.setText(
+                f"⚠ Finished with errors: {n_failed} article(s) could not be extracted, even after automatic retries. "
+                f"{saved} of {total} articles are saved. Click Start Extraction to try them again."
+            )
+            QTimer.singleShot(0, lambda: self._warn_failed_articles(failed, saved, total))
+        elif "DAILY API LIMIT REACHED" in log_tail:
+            self.ext_progress.setFormat(f"Daily limit reached — {counts}")
+            self.lbl_ext_action.setText(f"Daily API limit reached. {saved} of {total} articles are saved; resume tomorrow.")
+        elif "SCHEDULED STOP TIME REACHED" in log_tail:
+            self.ext_progress.setFormat(f"Scheduled stop — {counts}")
+            self.lbl_ext_action.setText(f"Scheduled stop time reached. {saved} of {total} articles are saved.")
+        elif exit_code == 0 and "EXTRACTION SESSION COMPLETE" in log_tail:
+            self.ext_progress.setFormat(f"✓ Finished — {counts}" if counts else "✓ Finished")
+            left_txt = f" {remaining} article(s) are still left for a later run." if remaining else ""
+            self.lbl_ext_action.setText(
+                f"✓ Extraction finished successfully. {saved} of {total} articles are saved in the Excel table "
+                f"with no errors.{left_txt}"
+            )
+            QTimer.singleShot(0, lambda: self._notify_extraction_done(saved, total, remaining))
+        elif exit_code == 0:
+            self.ext_progress.setFormat(f"Finished — {counts}" if counts else "Finished")
+        else:
+            self.ext_progress.setFormat(f"Stopped (code {exit_code}) — {counts}")
+        self._set_saved_label()
+        self.lbl_ext_eta.setText("")
+        # Outcomes that show no dialog (paused, stopped, daily limit...) still deserve a heads-up.
+        self.attention.request("ALDET — Extraction", self.ext_progress.format() or "The extraction stopped.")
+        self._ext_pause_state = ""
         self.refresh_extract_page()
         self._refresh_top_ai_badge()
         if exit_code not in (0, 130):
@@ -4256,6 +5137,20 @@ class MainWindow(QMainWindow):
 
         _page_header(lay, PAGE_AUDIT, "Open your Excel table. To check the AI's work, ALDET can add an 'Audit' sheet with a "
                      "random sample of rows for you to compare against the articles.")
+        how = QLabel(
+            "<b>Pilot check, column by column:</b> click <b>Create Audit Sheet</b>, then <b>Review Audit</b>: each "
+            "sampled row is shown beside its article (search it, switch to the supplements). Correct the wrong values, "
+            "add a note to a column or to the whole row, and click <b>Mark Audited &amp; Next</b>. Then click "
+            "<b>Column Accuracy</b>: ALDET compares each reviewed row with the AI's original and shows which columns "
+            "need a better rule; <b>Improve Prompt with AI</b> there proposes new rules from the errors and your notes, "
+            "and you choose which ones go into the prompt. "
+            "<span style='color:#94A3B8;'>You can also review the Audit sheet in Excel: correct the cells, set "
+            "<i>Audit_Status</i> to VERIFIED or DIVERGENT, save and close it.</span>"
+        )
+        how.setTextFormat(Qt.RichText)
+        how.setWordWrap(True)
+        how.setObjectName("Muted")
+        lay.addWidget(how)
 
         card = _make_card()
         cg = QGridLayout(card)
@@ -4275,29 +5170,27 @@ class MainWindow(QMainWindow):
         self.spn_audit_pct.setMaximumWidth(110)
         self.spn_audit_seed.setMaximumWidth(120)
         btn_open_wb = QPushButton("Open in Excel")
-        btn_open_wb.setObjectName("PrimaryBtn")
         btn_open_wb.clicked.connect(self.action_open_selected_audit_wb)
         btn_run_aud = QPushButton("Create Audit Sheet")
         btn_run_aud.clicked.connect(self.action_run_audit)
+        btn_review = QPushButton("Review Audit")
+        btn_review.setObjectName("PrimaryBtn")
+        btn_review.setToolTip("Check the Audit rows here, each one beside its article and supplements.")
+        btn_review.clicked.connect(self.action_review_audit)
+        btn_acc = QPushButton("Column Accuracy")
+        btn_acc.setToolTip("Compare the reviewed Audit rows with the AI's original rows: accuracy of every column.")
+        btn_acc.clicked.connect(self.action_column_accuracy)
 
         cg.addWidget(QLabel("Workbook:"), 0, 0)
-        cg.addWidget(self.cmb_audit_xlsx, 0, 1, 1, 4)
-        cg.addWidget(btn_open_wb, 0, 5)
+        cg.addWidget(self.cmb_audit_xlsx, 0, 1, 1, 5)
+        cg.addWidget(btn_open_wb, 0, 6)
         cg.addWidget(QLabel("Audit sample:"), 1, 0)
         cg.addWidget(self.spn_audit_pct, 1, 1)
         cg.addWidget(QLabel("Seed:"), 1, 2)
         cg.addWidget(self.spn_audit_seed, 1, 3)
-        cg.addWidget(btn_run_aud, 1, 5)
-        lbl_audit_how = QLabel(
-            "In the Audit sheet, set <b>Audit_Status</b> to VERIFIED or DIVERGENT. When a value is wrong, type the correct "
-            "value directly in that row's cell: ALDET then reports the accuracy per column and per model in the Summary "
-            "sheet and teaches the next extractions to avoid the error. Rows you already reviewed are kept when the sheet "
-            "is recreated, and records left FLAGGED by the automatic checks are added to it."
-        )
-        lbl_audit_how.setTextFormat(Qt.RichText)
-        lbl_audit_how.setWordWrap(True)
-        lbl_audit_how.setObjectName("Muted")
-        cg.addWidget(lbl_audit_how, 2, 0, 1, 6)
+        cg.addWidget(btn_run_aud, 1, 4)
+        cg.addWidget(btn_review, 1, 5)
+        cg.addWidget(btn_acc, 1, 6)
         cg.setColumnStretch(1, 1)
         lay.addWidget(card)
 
@@ -4353,6 +5246,14 @@ class MainWindow(QMainWindow):
             if not p_str or not Path(p_str).exists():
                 QMessageBox.warning(self, "No Workbook Selected", "Select an existing .xlsx workbook first.")
                 return
+            reviewed = self._reviewed_audit_rows(Path(p_str))
+            if reviewed and QMessageBox.question(
+                self, "Replace Reviewed Audit?",
+                f"The Audit sheet of '{Path(p_str).name}' already has {reviewed} reviewed row(s) (VERIFIED or DIVERGENT).\n\n"
+                "Creating a new Audit sheet replaces it and those reviews are lost. Continue?",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+            ) != QMessageBox.Yes:
+                return
             ok = launcher.run_standalone_excel_audit(Path(p_str), percent=self.spn_audit_pct.value(), seed=self.spn_audit_seed.value())
             self._preview_selected_workbook_summary()
             if ok:
@@ -4361,6 +5262,194 @@ class MainWindow(QMainWindow):
                 QMessageBox.warning(self, "Audit Notice", "Could not generate Audit sheet — verify that 'Database' contains extracted rows and the file is closed in Excel.")
         except Exception as e:
             show_structured_error(self, "Generate Human Audit Sheet", e, exc=e, open_logs_cb=self.open_developer_logs_tab)
+
+    @staticmethod
+    def _reviewed_audit_rows(path: Path) -> int:
+        """Rows of the workbook's Audit sheet already marked VERIFIED or DIVERGENT (0 if none or unreadable)."""
+        try:
+            import openpyxl
+            wb = openpyxl.load_workbook(path, read_only=True, data_only=True)
+            try:
+                if "Audit" not in wb.sheetnames:
+                    return 0
+                rows = wb["Audit"].iter_rows(values_only=True)
+                headers = [str(h or "") for h in next(rows, [])]
+                if "Audit_Status" not in headers:
+                    return 0
+                i = headers.index("Audit_Status")
+                return sum(1 for r in rows if len(r) > i and str(r[i] or "").strip().upper() in ("VERIFIED", "DIVERGENT"))
+            finally:
+                wb.close()
+        except Exception:
+            return 0
+
+    def action_review_audit(self) -> None:
+        """Opens the Review Audit window for the selected workbook's Audit sheet."""
+        p_str = self.cmb_audit_xlsx.currentData()
+        if not p_str or not Path(p_str).exists():
+            QMessageBox.warning(self, "No Workbook Selected", "Select an existing .xlsx workbook first.")
+            return
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            from audit_review import AuditReviewDialog
+            dlg = AuditReviewDialog(Path(p_str), launcher.ARTICLES_DIR, self)
+        except ValueError as e:
+            QMessageBox.information(self, "No Audit Sheet", str(e))
+            return
+        except PermissionError:
+            QMessageBox.warning(self, "Workbook Is Open", "Close the workbook in Excel first, then click Review Audit again.")
+            return
+        except Exception as e:
+            show_structured_error(self, "Review Audit", e, exc=e, open_logs_cb=self.open_developer_logs_tab)
+            return
+        finally:
+            QApplication.restoreOverrideCursor()
+        MainWindow._polish_interaction(dlg)
+        dlg.exec()
+        self._preview_selected_workbook_summary()
+
+    def action_column_accuracy(self) -> None:
+        """Pilot check: accuracy of every column from the reviewed Audit rows, saved as a sheet and shown here."""
+        p_str = self.cmb_audit_xlsx.currentData()
+        if not p_str or not Path(p_str).exists():
+            QMessageBox.warning(self, "No Workbook Selected", "Select an existing .xlsx workbook first.")
+            return
+        path = Path(p_str)
+        try:
+            import openpyxl
+            wb = openpyxl.load_workbook(path)
+            try:
+                if "Audit" not in wb.sheetnames:
+                    QMessageBox.information(self, "No Audit Sheet", "Click Create Audit Sheet first, then review its rows in Excel.")
+                    return
+                overview, rows = aldet_shared.compute_column_accuracy(wb)
+                if not overview["reviewed_records"]:
+                    QMessageBox.information(
+                        self, "Nothing Reviewed Yet",
+                        "No Audit row is marked VERIFIED or DIVERGENT yet.\n\nIn Excel, correct the wrong cells of each "
+                        "Audit row, set Audit_Status, save and close the file, then click Column Accuracy again.",
+                    )
+                    return
+                rules = aldet_shared.dictionary_rules(wb)
+                notes = audit_session.review_notes(wb)
+                aldet_shared.write_accuracy_sheet(wb, rows)
+                saved = True
+                try:
+                    tmp = path.with_suffix(".tmp.xlsx")
+                    wb.save(tmp)
+                    os.replace(tmp, path)
+                except PermissionError:
+                    saved = False
+            finally:
+                wb.close()
+        except Exception as e:
+            show_structured_error(self, "Column Accuracy", e, exc=e, open_logs_cb=self.open_developer_logs_tab)
+            return
+        self._show_accuracy_dialog(path, overview, rows, rules, saved, notes)
+
+    def _show_accuracy_dialog(self, path: Path, overview: Dict[str, Any], rows: List[Dict[str, Any]],
+                              rules: Dict[str, str], saved: bool, notes: Optional[Dict[str, Any]] = None) -> None:
+        dlg = QDialog(self)
+        dlg.setWindowTitle(f"Column Accuracy — {path.name}")
+        dlg.resize(1000, 640)
+        dl = QVBoxLayout(dlg)
+        counts = overview["status_counts"]
+        pending = sum(v for k, v in counts.items() if k not in ("VERIFIED", "DIVERGENT"))
+        acc = overview["cell_accuracy_%"]
+        head = QLabel(
+            f"<b>{overview['reviewed_records']}</b> reviewed record(s) · {pending} still pending · "
+            f"overall cell accuracy <b>{acc if acc is not None else '—'}%</b> · "
+            f"<b>{overview['columns_below_90']}</b> column(s) below 90%."
+            + (f"<br><span style='color:#FBBF24;'>{overview['unmatched']} Audit row(s) had no matching Database row "
+               "and were skipped.</span>" if overview["unmatched"] else "")
+            + ("<br>Saved as the <b>Column_Accuracy</b> sheet of the workbook." if saved else
+               "<br><span style='color:#FBBF24;'>The workbook is open in Excel, so the Column_Accuracy sheet was not "
+               "saved. Close it and click Column Accuracy again to keep it.</span>")
+            + "<br><b>Improve Prompt with AI</b> asks your AI for better rules for the weakest columns, from these "
+              "errors and your review notes; you choose which ones go into the prompt, then run a new pilot."
+        )
+        head.setTextFormat(Qt.RichText)
+        head.setWordWrap(True)
+        dl.addWidget(head)
+        cols = ["Column", "Audited_records", "Accuracy_%", "Wrong_value", "Missed", "Invented", "Examples"]
+        tbl = QTableWidget(len(rows), len(cols))
+        tbl.setHorizontalHeaderLabels(["Column", "Records", "Accuracy %", "Wrong", "Missed", "Invented", "Error examples (AI → correct)"])
+        tbl.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        tbl.setAlternatingRowColors(True)
+        for r, d in enumerate(rows):
+            for c, key in enumerate(cols):
+                it = QTableWidgetItem(str(d.get(key, "")))
+                if key == "Accuracy_%" and d["Accuracy_%"] < 90:
+                    it.setForeground(QColor("#F87171" if d["Accuracy_%"] < 70 else "#FBBF24"))
+                if key in ("Column", "Examples"):
+                    it.setToolTip(str(d.get(key, "")) + (f"\n\nRule: {rules[d['Column']]}" if d["Column"] in rules else ""))
+                tbl.setItem(r, c, it)
+        hh = tbl.horizontalHeader()
+        for c in range(6):
+            hh.setSectionResizeMode(c, QHeaderView.ResizeToContents)
+        hh.setSectionResizeMode(6, QHeaderView.Stretch)
+        dl.addWidget(tbl, 1)
+        btns = QHBoxLayout()
+        b_improve = QPushButton("Improve Prompt with AI")
+        b_improve.setObjectName("PrimaryBtn")
+        b_improve.setToolTip("Sends the weakest columns, their current rules, the errors and your review notes to "
+                             "your AI, then shows the proposed rules for you to accept or not.")
+        b_improve.clicked.connect(lambda: self._improve_prompt_with_ai(dlg, path, overview, rows, rules, notes))
+        b_open = QPushButton("Open in Excel")
+        b_open.clicked.connect(lambda: _open_local_path(path))
+        b_close = QPushButton("Close")
+        b_close.clicked.connect(dlg.accept)
+        btns.addWidget(b_improve)
+        btns.addWidget(b_open)
+        btns.addStretch(1)
+        btns.addWidget(b_close)
+        dl.addLayout(btns)
+        MainWindow._polish_interaction(dlg)
+        dlg.exec()
+
+    def _improve_prompt_with_ai(self, dlg: QDialog, path: Path, overview: Dict[str, Any], rows: List[Dict[str, Any]],
+                                rules: Dict[str, str], notes: Optional[Dict[str, Any]]) -> None:
+        """Column Accuracy → AI-proposed rules → accepted ones written into the prompt, which is
+        rebuilt (prompt file and extraction script) and selected on the Extraction page."""
+        from prompt_improve_dialog import improve_prompt
+
+        try:
+            prompt = improve_prompt(dlg, path, overview, rows, rules, notes)
+            if prompt is None:
+                return
+            settings = launcher.load_settings()
+            script_path = launcher.GENERATED_SCRIPTS_DIR / f"extract_{prompt.stem}.py"
+            launcher.generate_script_from_prompt(prompt, script_path, settings)
+        except Exception as e:
+            show_structured_error(dlg, "Improve Prompt with AI", e, exc=e, open_logs_cb=self.open_developer_logs_tab)
+            return
+        self._ext_pick_prompt = prompt
+        self.refresh_wizard_prompt_selector()
+        reloaded = False
+        if self.wizard_filename == prompt.name and not self._wizard_is_dirty():
+            cfg = prompt_builder.get_default_config()
+            cfg.update(json.loads(prompt.with_suffix(".config.json").read_text(encoding="utf-8")))
+            self.wizard_cfg = cfg
+            self._load_cfg_into_wizard_widgets()
+            self._wiz_saved_sig = self._wizard_signature()
+            self._refresh_wizard_save_status()
+            reloaded = True
+        box = QMessageBox(dlg)
+        box.setWindowTitle("Prompt Improved")
+        box.setIcon(QMessageBox.Information)
+        box.setText(f"The new rules are in Prompts/{prompt.name}, and its extraction script is rebuilt.")
+        box.setInformativeText(
+            "Run a new pilot extraction with it, then audit again to see whether accuracy improved."
+            + ("" if reloaded or self.wizard_filename != prompt.name else
+               "\n\nThe Prompt Designer has unsaved changes to this prompt: saving them there would replace the new rules.")
+        )
+        b_run = box.addButton("Go to Run Extraction", QMessageBox.AcceptRole)
+        box.addButton("Stay Here", QMessageBox.RejectRole)
+        box.setDefaultButton(b_run)
+        box.exec()
+        if box.clickedButton() == b_run:
+            dlg.accept()
+            self.switch_page(PAGE_EXTRACTION)
 
     def action_open_selected_audit_wb(self) -> None:
         p_str = self.cmb_audit_xlsx.currentData()
@@ -4618,8 +5707,11 @@ class MainWindow(QMainWindow):
         self.chk_manage_all.toggled.connect(
             lambda on: self._set_all_manage_checks(Qt.Checked if on else Qt.Unchecked)
         )
-        self.btn_clear_pdf_cache = QPushButton("Clear Cached PDF Texts (0)")
-        self.btn_clear_pdf_cache.setToolTip("Delete locally cached cleaned PDF texts stored in _internal/state/.pdf_cache/")
+        self.btn_clear_pdf_cache = QPushButton("Clear Article Read Cache")
+        self.btn_clear_pdf_cache.setToolTip(
+            "Articles already read for this project (texts in _internal/state/.pdf_cache/ and the record of "
+            "uploaded files). Every prompt of the project reuses them."
+        )
         self.btn_clear_pdf_cache.clicked.connect(self.action_clear_pdf_cache)
         b_del = QPushButton("Delete Checked Files")
         b_del.setObjectName("DangerBtn")
@@ -4679,7 +5771,7 @@ class MainWindow(QMainWindow):
         self.chk_manage_all.setChecked(False)
         self.chk_manage_all.blockSignals(False)
         folders = [
-            ("Prompts/", launcher.PROMPTS_DIR, ("*.docx", "*.txt", "*.json")),
+            ("Prompts/", launcher.PROMPTS_DIR, ("*.docx", "*.txt", "*.md", "*.json")),
             ("Results/", launcher.RESULTS_DIR, ("*.xlsx", "*.csv")),
             ("_internal/state/", launcher.STATE_DIR, ("state_*.json", "failed_*.json")),
             ("_internal/state/.pdf_cache/", launcher.STATE_DIR / ".pdf_cache", ("*.txt",)),
@@ -4709,23 +5801,32 @@ class MainWindow(QMainWindow):
 
         pdf_cache_dir = launcher.STATE_DIR / ".pdf_cache"
         cached_files = [f for f in pdf_cache_dir.glob("*.txt") if f.is_file()] if pdf_cache_dir.exists() else []
-        cache_kb = sum(f.stat().st_size for f in cached_files) / 1024.0
-        self.btn_clear_pdf_cache.setEnabled(len(cached_files) > 0)
-        self.btn_clear_pdf_cache.setText(f"Clear Cached PDF Texts ({len(cached_files)} · {cache_kb:.1f} KB)")
+        n_up = launcher.count_reusable_article_reads()
+        n_ext = launcher.count_cached_article_extractions()
+        self.btn_clear_pdf_cache.setEnabled(bool(cached_files) or bool(n_ext) or launcher.get_article_upload_registry().exists())
+        self.btn_clear_pdf_cache.setText(f"Clear Article Read Cache ({len(cached_files)} text · {n_up} uploaded · {n_ext} extracted)")
 
         self.txt_dev_log.setPlainText(diagnostics.read_recent_error_log())
 
     def action_clear_pdf_cache(self) -> None:
         pdf_cache_dir = launcher.STATE_DIR / ".pdf_cache"
         cached_files = [f for f in pdf_cache_dir.glob("*.txt") if f.is_file()] if pdf_cache_dir.exists() else []
+        registry = launcher.get_article_upload_registry()
+        if registry.exists():
+            cached_files.append(registry)
+        art_cache_dir = launcher.STATE_DIR / ".article_cache"
+        if art_cache_dir.is_dir():
+            cached_files.extend(f for f in art_cache_dir.glob("*.json") if f.is_file())
         if not cached_files:
-            QMessageBox.information(self, "PDF Cache Empty", "No cached PDF article texts found.")
+            QMessageBox.information(self, "Read Cache Empty", "No article has been read and cached for this project yet.")
             return
         ans = QMessageBox.question(
             self,
-            "Clear Cached PDF Texts",
-            f"Delete {len(cached_files)} cached PDF text file(s) from _internal/state/.pdf_cache/?\n\n"
-            "Your original files in Articles/ will NOT be touched (only the local text cache is cleared).",
+            "Clear Article Read Cache",
+            "Forget every article this project has already read (converted texts, the record of uploaded "
+            "files and the data the AI already extracted)? The next extraction, with any prompt, reads, sends "
+            "and extracts every article again.\n\n"
+            "Spreadsheets in Results/ and your original files in Articles/ are NOT touched.",
             QMessageBox.Yes | QMessageBox.No,
         )
         if ans == QMessageBox.Yes:
@@ -4800,11 +5901,15 @@ def _single_instance_name() -> str:
     except Exception:
         user = "user"
     user = re.sub(r"[^A-Za-z0-9_.-]", "_", user)[:32]
-    digest = hashlib.sha1(str(app_paths.BASE_DIR).encode("utf-8")).hexdigest()[:10]
+    digest = hashlib.sha256(str(app_paths.BASE_DIR).encode("utf-8")).hexdigest()[:10]
     name = "aldet-%s-%s" % (user, digest)
     if sys.platform == "win32":
         return name
-    return os.path.join(tempfile.gettempdir(), name + ".sock")
+    # Prefer the per-user runtime folder (0700) over the shared /tmp, where another user could
+    # create the socket first.
+    runtime_dir = os.environ.get("XDG_RUNTIME_DIR", "")
+    base = runtime_dir if runtime_dir and os.path.isdir(runtime_dir) else tempfile.gettempdir()
+    return os.path.join(base, name + ".sock")
 
 
 def _claim_single_instance(app: QApplication) -> Optional[QLocalServer]:
@@ -4895,11 +6000,13 @@ def main() -> None:
 
     instance_server = _claim_single_instance(app)
     if instance_server is None:
+        app_paths.close_boot_splash()
         sys.exit(0)
 
     splash = _build_launch_splash()  # shown while the main window is being built
     splash.show()
     app.processEvents()
+    app_paths.close_boot_splash()  # hand over from the bootloader's loading screen
 
     app_icon = build_app_icon()
     if not app_icon.isNull():

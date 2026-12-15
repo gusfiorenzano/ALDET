@@ -1,5 +1,7 @@
-PySide6-Essentials>=6.6.0
+# Qt 6.12 is the last Qt release that supports Windows 10 (doc.qt.io supported platforms).
+PySide6-Essentials>=6.6.0,<6.13
 google-genai>=1.0.0
 openpyxl>=3.1.0
 requests>=2.31.0
 pypdf>=4.0.0
+pypdfium2>=4.30

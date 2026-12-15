@@ -14,12 +14,14 @@ import importlib.metadata
 import importlib.util
 import os
 import platform
+import re
 import sys
 import time
 import traceback
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+import app_paths
 import launcher
 
 LOGS_DIR = launcher.INTERNAL_DIR / "logs"
@@ -30,7 +32,7 @@ _REQS_CACHE_TTL_SEC = 30.0
 
 CORE_PACKAGES: List[Tuple[str, str, str]] = [
     ("PySide6-Essentials", "PySide6.QtWidgets", "Graphical desktop interface (lightweight Qt Essentials)"),
-    ("openpyxl", "openpyxl", "Excel (.xlsx) generation, styling & audit"),
+    ("openpyxl", "openpyxl", "6-sheet Excel (.xlsx) generation, styling & audit"),
     ("requests", "requests", "HTTP client for Claude, OpenAI, DeepSeek, OpenRouter & Local AI"),
     ("pypdf", "pypdf", "PDF page & text extraction"),
 ]
@@ -165,6 +167,21 @@ def explain_error_for_user(raw_error: Any, context: str = "") -> Tuple[str, str,
     )
 
 
+def pip_requirement(dist_name: str) -> str:
+    """The version range from _internal/requirements.txt for a package (e.g. Qt kept on a
+    release that still supports Windows 10), or the bare name when none is given."""
+    try:
+        lines = (app_paths.RESOURCE_DIR / "requirements.txt").read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return dist_name
+    for line in lines:
+        spec = line.split("#", 1)[0].strip()
+        name = re.split(r"[<>=!~;\[ ]", spec, maxsplit=1)[0]
+        if name and name.lower() == dist_name.lower():
+            return spec
+    return dist_name
+
+
 def get_packages_for_provider(provider: Optional[str] = None) -> List[Tuple[str, str, str]]:
     """Returns only the packages required for the user's active AI provider."""
     active = (provider or launcher.load_settings().get("provider", "gemini")).strip().lower()
@@ -194,12 +211,12 @@ def check_all_requirements(force_refresh: bool = False, provider: Optional[str] 
 
     # 1. Python runtime check
     py_ver = f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
-    py_ok = (sys.version_info.major, sys.version_info.minor) >= (3, 9)
+    py_ok = (sys.version_info.major, sys.version_info.minor) >= (3, 10)
     if not py_ok:
         all_ok = False
     in_venv = (sys.prefix != getattr(sys, "base_prefix", sys.prefix))
     results.append({
-        "name": "Python Runtime (>= 3.9)",
+        "name": "Python Runtime (>= 3.10)",
         "purpose": f"Core execution engine ({'Virtualenv active' if in_venv else 'System Python'})",
         "version": py_ver,
         "status": "READY" if py_ok else "OUTDATED",

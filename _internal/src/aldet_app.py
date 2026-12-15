@@ -3,11 +3,10 @@ Entry point of the packaged ALDET executable (see _internal/bin/aldet.spec).
 
     ALDET                                       opens the graphical interface
     ALDET --aldet-run-script <file.py> [args]   runs a generated extraction script
-    ALDET --aldet-run-module <module> [args]    runs one of ALDET's modules as a script
     ALDET --aldet-self-test                     imports every bundled component; exit code 0 = OK
 
 The packaged executable has no separate Python interpreter, so the interface starts
-its helper scripts by running the executable again with one of these flags.
+the extraction scripts by running the executable again with one of these flags.
 """
 
 import os
@@ -96,7 +95,11 @@ def _self_test() -> int:
 
 
 def _register_linux_desktop_entry() -> None:
-    """Linux: adds ALDET (with its icon) to the applications menu, pointing at this executable."""
+    """Linux: adds ALDET (with its icon) to the applications menu, pointing at this executable.
+
+    A Linux executable carries no icon of its own: the file manager draws it. The
+    executable also gets a custom icon, which Nautilus, Nemo and Caja show (Thunar and
+    Dolphin have no per-file icons: there ALDET has its icon in the applications menu)."""
     if not (app_paths.FROZEN and sys.platform.startswith("linux")):
         return
     import shutil
@@ -109,7 +112,10 @@ def _register_linux_desktop_entry() -> None:
             if source.exists() and (not target.exists() or target.stat().st_size != source.stat().st_size):
                 target.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(source, target)
-        exe = str(Path(sys.executable).resolve()).replace('"', '\\"')
+        exe_path = Path(sys.executable).resolve()
+        exe = str(exe_path).replace('"', '\\"')
+        icon_file = data_home / "icons" / "hicolor" / "256x256" / "apps" / "aldet.png"
+
         entry = (
             "[Desktop Entry]\n"
             "Version=1.0\n"
@@ -128,13 +134,30 @@ def _register_linux_desktop_entry() -> None:
         if not desktop_file.exists() or desktop_file.read_text(encoding="utf-8") != entry:
             desktop_file.parent.mkdir(parents=True, exist_ok=True)
             desktop_file.write_text(entry, encoding="utf-8")
+        _set_linux_file_icon(exe_path, icon_file)
     except Exception:
         pass  # a menu entry is a convenience: never block the app
 
 
+def _set_linux_file_icon(exe_path: Path, icon_file: Path) -> None:
+    """Custom icon on the executable file (GIO metadata, read by Nautilus, Nemo and Caja)."""
+    import shutil
+    import subprocess
+
+    gio = shutil.which("gio", path="/usr/bin:/bin") or shutil.which("gio")
+    if gio and icon_file.exists():
+        subprocess.run(
+            [gio, "set", str(exe_path), "metadata::custom-icon", icon_file.as_uri()],
+            capture_output=True, timeout=10, check=False,
+        )
+
+
 def main() -> None:
+    # Helper scripts re-run this executable: none of them should show the loading screen.
+    os.environ["PYINSTALLER_SUPPRESS_SPLASH_SCREEN"] = "1"
     args = sys.argv[1:]
-    if args and args[0] in (app_paths.RUN_SCRIPT_FLAG, app_paths.RUN_MODULE_FLAG, SELF_TEST_FLAG):
+    if args and args[0] in (app_paths.RUN_SCRIPT_FLAG, SELF_TEST_FLAG):
+        app_paths.close_boot_splash()
         _attach_std_streams()
         os.environ.setdefault("PYTHONUNBUFFERED", "1")
         if args[0] == SELF_TEST_FLAG:
@@ -144,13 +167,10 @@ def main() -> None:
             sys.exit(2)
         target = args[1]
         sys.argv = [target] + args[2:]
-        if args[0] == app_paths.RUN_SCRIPT_FLAG:
-            script_dir = os.path.dirname(os.path.abspath(target))
-            if script_dir not in sys.path:
-                sys.path.insert(0, script_dir)
-            runpy.run_path(target, run_name="__main__")
-        else:
-            runpy.run_module(target, run_name="__main__", alter_sys=True)
+        script_dir = os.path.dirname(os.path.abspath(target))
+        if script_dir not in sys.path:
+            sys.path.insert(0, script_dir)
+        runpy.run_path(target, run_name="__main__")
         return
 
     if not app_paths.DATA_DIR_CHOSEN:
@@ -160,11 +180,15 @@ def main() -> None:
 
         app = QApplication(sys.argv)
         app.setStyle("Fusion")
-        chosen = location_dialog.ask_data_dir(None, app_paths.BASE_DIR, first_start=True)
+        app_paths.close_boot_splash()
+        chosen = location_dialog.ask_data_dir(
+            None, app_paths.BASE_DIR, first_start=True, missing=app_paths.MISSING_SAVED_DIR
+        )
         if chosen is None:
             sys.exit(0)
         app_paths.set_data_dir(chosen)
 
+    app_paths.boot_splash_text("Loading interface...")
     _register_linux_desktop_entry()
     import gui_app  # reads the data folder: only after it is chosen
 
