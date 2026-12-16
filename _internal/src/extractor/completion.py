@@ -39,6 +39,23 @@ PLAN_INSTRUCTION = (
     "Screening fields as usual.\n"
 )
 
+NO_SCREENING_INSTRUCTION = (
+    "\n\n================================================================================\n"
+    "SCREENING DISABLED BY THE USER (this overrides the screening and eligibility rules above):\n"
+    "The user already selected every article sent to you. Do NOT judge eligibility: set \"Screening_Category\" "
+    "to \"Included\" for every main article, never Out of scope, Review, Duplicate or Pending, and extract every "
+    "record the article reports for the protocol's columns. Supplementary files are still listed in Screening.\n"
+)
+
+def _force_included(scr: Dict[str, Any]) -> None:
+    """Screening skipped (--no-screening): the main article is Included whatever the AI decided."""
+    old = str(scr.get("Screening_Category") or "").strip()
+    scr["Screening_Category"] = "Included"
+    if old and old.lower() != "included":
+        note = f"Screening skipped by the user (the AI had suggested: {old})."
+        prev = str(scr.get("Justification") or "").strip()
+        scr["Justification"] = f"{prev.rstrip('.')}. {note}" if prev else note
+
 def complete_missing_records(pdata: Dict[str, Any], main_path: Path, call_ai: Any, plan_ai: Any = None,
                              supplement_paths: Optional[List[Path]] = None) -> Dict[str, Any]:
     """Requests, in small groups, the records the AI identified but did not return (output limit).
@@ -51,7 +68,13 @@ def complete_missing_records(pdata: Dict[str, Any], main_path: Path, call_ai: An
     pdata["Database"] = db
     evidence = _as_dict_list(pdata.get("Evidence"))
     pdata["Evidence"] = evidence
+    if state.SKIP_SCREENING and not _as_dict_list(pdata.get("Screening")):
+        pdata["Screening"] = [{"Filename": main_path.name, "Document_Type": "Main article"}]
+    else:
+        pdata["Screening"] = _as_dict_list(pdata.get("Screening"))
     scr = _main_screening_entry(pdata, main_path)
+    if state.SKIP_SCREENING:
+        _force_included(scr)
     if str(scr.get("Screening_Category") or "Included").strip().lower() in ("out of scope", "review", "duplicate"):
         return pdata
     labels: List[str] = []

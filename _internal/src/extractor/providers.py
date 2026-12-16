@@ -58,6 +58,11 @@ def build_batch_instruction(batch: List[Tuple[Path, List[Path]]], system_prompt:
     if CUSTOM_VALIDATION_RULES:
         custom_rules_block = "\n5. PROTOCOL-SPECIFIC VALIDATION RULES:\n" + "\n".join(f"   - {r}" for r in CUSTOM_VALIDATION_RULES) + "\n"
 
+    screening_rule = (
+        "3. SCREENING SKIPPED BY THE USER: every main article is 'Included'; extract its records, whatever its type or scope."
+        if state.SKIP_SCREENING else
+        "3. SCREENING & SCOPE: Papers that are Reviews, Duplicates, or Out of scope must be tagged accordingly in 'Screening' and must NOT generate rows in 'Database'."
+    )
     prefix = f"{system_prompt}\n\n--------------------------------------------------------------------------------\n" if include_system_prompt else ""
     return f"""{prefix}MULTI-DOCUMENT BATCH STRUCTURE & CRITICAL EXTRACTION CHECKLIST:
 You have been provided {total_files} attached file(s) corresponding to {len(batch)} article package(s):
@@ -70,7 +75,7 @@ MANDATORY RULES FOR COMPLETE READING WITHOUT SKIPPING ANY DOCUMENT OR RECORD:
    - In 'Screening': create rows for the Main Article and every Supplementary File of EACH package.
    - In 'Database': on every extracted record row, set 'Source_File' to the exact Main Article filename and 'Supplements_Consulted' to its linked supplements.
    - In 'Evidence': set 'Filename' to the exact filename where each value was found.
-3. SCREENING & SCOPE: Papers that are Reviews, Duplicates, or Out of scope must be tagged accordingly in 'Screening' and must NOT generate rows in 'Database'.
+{screening_rule}
 4. MISSING VALUES & PURE NUMBERS: Strictly use "NaN" for all unavailable values (never leave blank, null, or 0 for unreported data).{custom_rules_block}
 {JSON_SCHEMA_INSTRUCTION}
 """

@@ -50,9 +50,9 @@ from extractor.article_cache import load_cached_article, save_cached_article
 from extractor.providers import process_batch, release_uploads, wait_for_quota_reset
 from extractor.workbook import ExcelManager, existing_article_files, sample_human_verification
 from extractor.progress import (
-    clear_failed_file, format_eta, load_failed_log, record_failed_file, render_progress_bar,
+    clear_failed_file, clock, format_duration, format_eta, load_failed_log, record_failed_file, render_progress_bar,
 )
-from extractor.completion import complete_missing_records, PLAN_INSTRUCTION
+from extractor.completion import complete_missing_records, NO_SCREENING_INSTRUCTION, PLAN_INSTRUCTION
 
 
 def main():
@@ -95,6 +95,8 @@ def main():
                         help="Ask the AI again even for articles this project has already read with this prompt")
     parser.add_argument("--no-ai-evidence", dest="ai_evidence", action="store_false", default=True,
                         help="No extra AI request for Evidence ALDET cannot locate in the article text")
+    parser.add_argument("--no-screening", dest="skip_screening", action="store_true",
+                        help="Extract every article without judging its eligibility (all written as Included)")
     parser.add_argument("--plan-model", type=str, default="",
                         help="Model for the record list and the completeness check (default: --model)")
     parser.add_argument("--plan-rpm", type=int, default=0)
@@ -112,6 +114,7 @@ def main():
     state.TRIM_PDF_REFERENCES = bool(args.trim_references)
     state.USE_ARTICLE_CACHE = bool(args.article_cache)
     state.AI_EVIDENCE = bool(args.ai_evidence)
+    state.SKIP_SCREENING = bool(args.skip_screening)
 
     if args.audit_sample:
         sample_human_verification(excel_path=args.output, seed=args.audit_seed, percent=args.audit_percent)
@@ -168,7 +171,7 @@ def main():
 
     rate_limiter = RateLimiter(rpm=args.rpm, tpm=args.tpm, daily_limit=args.daily_limit, state_file=args.state_file)
     excel_manager = ExcelManager(args.output)
-    system_prompt = EMBEDDED_OPERATIONAL_PROMPT
+    system_prompt = EMBEDDED_OPERATIONAL_PROMPT + (NO_SCREENING_INSTRUCTION if state.SKIP_SCREENING else "")
     fallback_list = [m.strip() for m in (args.fallback_models or "").split(",") if m.strip()]
     if state.WAIT_FOR_QUOTA:
         fallback_list = []  # same model every day: no backup model
@@ -273,11 +276,15 @@ def main():
     print(f"    {_dim('AI Engine   ')} {_bold(args.provider.upper())} {_dim('→')} {_brand(args.model)}   {_dim('(Fallback: ' + (', '.join(fallback_list) if fallback_list else 'Disabled') + ')')}")
     if plan_model:
         print(f"    {_dim('Record list ')} {_brand(plan_model)}  {_dim('(record list and completeness check; ' + args.model + ' fills the values and Evidence)')}")
+    if state.SKIP_SCREENING:
+        print(f"    {_dim('Screening   ')} {_bold('skipped')}  {_dim('(every article is extracted and written as Included)')}")
     if state.WAIT_FOR_QUOTA:
         print(f"    {_dim('Quota       ')} {_bold('waits for the daily reset and continues')}  {_dim('(same model, no backup model)')}")
     print(f"    {_dim('Queue       ')} {_ok(f'{already_done} done')}  {_dim('·')}  {_bold(f'{len(pending_papers)} queued')}  {_dim(f'({len(batches)} batch(es))')}"
           + (f"  {_dim('·')}  {_ok(f'{len(cached_hits)} already read (cache)')}" if cached_hits else ""))
     print(f"    {_dim('Output      ')} {args.output}  {_dim('(+ .csv copy)')}")
+    print(f"    {_dim('Started     ')} {datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')}"
+          + (f"  {_dim('·')}  {_dim('scheduled stop ' + stop_dt.strftime('%Y-%m-%d %H:%M'))}" if stop_dt else ""))
     workers = int(args.workers or 0)
     if workers <= 0:
         workers = 1 if int(args.rpm) < AUTO_PARALLEL_MIN_RPM else min(AUTO_PARALLEL_CAP, max(1, int(args.rpm) // 3))
@@ -388,6 +395,7 @@ def main():
     batch_queue.reverse()  # pop() takes the next batch
     stop_announced = False
     in_flight: Dict[Any, Tuple[int, List[Tuple[Path, List[Path]]]]] = {}
+    batch_started: Dict[int, float] = {}  # batch number -> time.time() when it was sent
     pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="aldet-article")
     try:
         while True:
@@ -414,7 +422,8 @@ def main():
                     break
                 b_idx, batch = batch_queue.pop()
                 print()
-                print(f"  {_bold(f'BATCH {b_idx}/{total_batches}')}   {_overall_progress_line(batches_completed)}")
+                batch_started[b_idx] = time.time()
+                print(f"  {_bold(f'BATCH {b_idx}/{total_batches}')}   {_dim(f'started {clock()} ·')}  {_overall_progress_line(batches_completed)}")
                 for p_idx, (m_path, s_paths) in enumerate(batch, 1):
                     s_list = ", ".join(sanitize_filename_for_upload(s.name) for s in s_paths) if s_paths else "None"
                     print(f"    {_dim(f'Article {p_idx}:')} {_bold(sanitize_filename_for_upload(m_path.name))}   {_dim(f'(Supplements: {s_list})')}")
@@ -432,6 +441,7 @@ def main():
             finished, _ = wait(list(in_flight), timeout=0.5, return_when=FIRST_COMPLETED)
             for fut in finished:
                 b_idx, batch = in_flight.pop(fut)
+                took = _dim(f"· took {format_duration(time.time() - batch_started.get(b_idx, time.time()))}")
                 try:
                     papers, reason, model_used = fut.result()
                 except Exception as e:
@@ -455,7 +465,7 @@ def main():
                         fn0 = batch[0][0].name
                         record_failed_file(args.failed_file, fn0, reason)
                         failed_session.append((fn0, reason))
-                        _log_err(f"Failed: '{sanitize_filename_for_upload(fn0)}'", reason + (" (ALDET tries it again at the end of the run)" if is_retryable_failure(reason) else ""))
+                        _log_err(f"Failed: '{sanitize_filename_for_upload(fn0)}'  {took}", reason + (" (ALDET tries it again at the end of the run)" if is_retryable_failure(reason) else ""))
                     continue
                 for main_path, supps, pdata in papers:
                     fn = main_path.name
@@ -470,9 +480,9 @@ def main():
                     clear_failed_file(args.failed_file, fn)
                     processed_count += 1
                     n_rec = len(pdata.get("Database", []))
-                    _log_ok(f"Saved '{sanitize_filename_for_upload(fn)}' — {_bold(f'{n_rec} record(s)')} written · {already_done + processed_count}/{target_total} articles saved")
+                    _log_ok(f"Saved '{sanitize_filename_for_upload(fn)}' — {_bold(f'{n_rec} record(s)')} written · {already_done + processed_count}/{target_total} articles saved  {took}")
                 batches_completed += 1
-                print(f"  {_dim(f'Batch {b_idx}/{total_batches} finished')}  {_overall_progress_line(batches_completed)}")
+                print(f"  {_dim(f'Batch {b_idx}/{total_batches} finished at {clock()}')} {took}  {_overall_progress_line(batches_completed)}")
                 print(_divider())
     finally:
         pool.shutdown(wait=True)
@@ -480,6 +490,7 @@ def main():
     def _extract_one_again(main_path: Path, supps: List[Path]) -> bool:
         """Main thread: one more full attempt at one article. Saves it and returns True on success."""
         fn = main_path.name
+        t0 = time.time()
         _TS.last_api_error = ""
         _TS.finishing = True
         try:
@@ -506,7 +517,7 @@ def main():
         rate_limiter.mark_processed(fn)
         clear_failed_file(args.failed_file, fn)
         n_rec = len(single_ext.get("Database", []))
-        _log_ok(f"Recovered '{sanitize_filename_for_upload(fn)}' — {_bold(f'{n_rec} record(s)')} saved · {already_done + processed_count + 1}/{target_total} articles saved")
+        _log_ok(f"Recovered '{sanitize_filename_for_upload(fn)}' — {_bold(f'{n_rec} record(s)')} saved · {already_done + processed_count + 1}/{target_total} articles saved  {_dim(f'· took {format_duration(time.time() - t0)}')}")
         return True
 
     def _retry_wait(seconds: int) -> bool:
@@ -541,7 +552,8 @@ def main():
         print(f"  {_bold(f'RETRYING {len(retry_queue)} FAILED ARTICLE(S)')}  {_dim(f'· automatic round {round_no}/{len(AUTO_RETRY_WAITS_SEC)}')}")
         print(_divider())
         if wait_s:
-            _log_warn(f"Waiting {wait_s}s before trying again", "Gives the AI server time to recover. Pausing now keeps everything already saved.")
+            resume_at = clock(time.time() + wait_s)
+            _log_warn(f"Waiting {format_duration(wait_s)} before trying again (until {resume_at})", "Gives the AI server time to recover. Pausing now keeps everything already saved.")
             if not _retry_wait(wait_s):
                 stop_reason = "paused" if state.PAUSE_REQUESTED else "scheduled_stop"
                 break
@@ -559,7 +571,7 @@ def main():
             if fn in rate_limiter.state["processed_files"]:
                 continue
             main_path, supps = paths_by_name[fn]
-            print(f"\n    {_dim(f'Trying again ({idx + 1}/{len(retry_queue)}):')} {_bold(sanitize_filename_for_upload(fn))}")
+            print(f"\n    {_dim(f'Trying again ({idx + 1}/{len(retry_queue)}) at {clock()}:')} {_bold(sanitize_filename_for_upload(fn))}")
             if _extract_one_again(main_path, supps):
                 processed_count += 1
                 continue
@@ -589,9 +601,7 @@ def main():
     pilot_completed = (bool(args.max_articles and args.max_articles > 0) and processed_count >= len(pending_papers) and (processed_count + len(cached_hits)) > 0 and not stopped_early)
 
     elapsed_total = time.time() - session_start_t
-    e_mins, e_secs = divmod(int(elapsed_total), 60)
-    e_hrs, e_mins = divmod(e_mins, 60)
-    elapsed_str = f"{e_hrs}h {e_mins:02d}m {e_secs:02d}s" if e_hrs else (f"{e_mins}m {e_secs:02d}s" if e_mins else f"{e_secs}s")
+    elapsed_str = format_duration(elapsed_total)
 
     status_titles = {
         "completed": ("EXTRACTION SESSION COMPLETE", "Every queued article was extracted and saved", "DONE"),
@@ -609,6 +619,8 @@ def main():
     print()
     print(f"    {_dim('Progress    ')} {render_progress_bar(len(main_papers) - remaining_total, len(main_papers))}")
     print(f"    {_dim('This Run    ')} {_ok(f'{processed_count} extracted')}{_ok(f' + {len(cached_hits)} from cache') if cached_hits else ''}  {_dim('·')}  {_err(f'{len(failed_session)} failed') if failed_session else _dim('0 failed')}  {_dim('·')}  {_dim(f'{remaining_total} remaining')}  {_dim(f'· Elapsed {elapsed_str}')}")
+    print(f"    {_dim('Time        ')} {_dim('started')} {clock(session_start_t)}  {_dim('· finished')} {clock()}  {_dim('· elapsed')} {elapsed_str}"
+          + (f"  {_dim('· average')} {format_duration(elapsed_total / processed_count)} {_dim('per article')}" if processed_count else ""))
     print(f"    {_dim('Output      ')} {args.output}  {_dim('(+ .csv copy)')}")
     if stop_reason != "completed" and remaining_total:
         print(f"    {_dim('Resume      ')} {_bold(f'{len(main_papers) - remaining_total}/{len(main_papers)} articles saved')}  {_dim(f'· the next run continues with the {remaining_total} remaining')}")

@@ -608,7 +608,7 @@ class ExcelManager:
                 if duplicate_of_id and state.ON_DUPLICATE == "version":
                     version_note = f"New version of {duplicate_of_id} (same article extracted again)"
                     duplicate_of_id = None
-            scr_cat = str(main_scr.get("Screening_Category") or "Included").strip()
+            scr_cat = "Included" if state.SKIP_SCREENING else str(main_scr.get("Screening_Category") or "Included").strip()
 
             if duplicate_of_id:
                 scr_cat, raw_records = "Duplicate", []
