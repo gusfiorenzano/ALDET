@@ -13,14 +13,13 @@ import datetime
 import json
 import os
 import re
-import subprocess
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 import app_paths
 import projects
-from aldet_shared import AUDIT_COLUMNS, add_audit_sheet, redact_secrets
+from aldet_shared import ALL_AUDIT_COLUMNS, add_audit_sheet, read_docx_xml_safely, redact_secrets
 
 
 def _is_within_dir(target: Path, root: Path) -> bool:
@@ -53,10 +52,7 @@ GENERATED_SCRIPTS_DIR = GLOBAL_STATE_DIR
 PROJECT_LOGS_DIR = INTERNAL_DIR / "logs"
 SETTINGS_FILE = GLOBAL_SETTINGS_FILE
 
-SUPPORTED_ARTICLE_EXTENSIONS = {
-    ".pdf", ".docx", ".doc", ".xlsx", ".xls", ".csv", ".txt",
-    ".png", ".jpg", ".jpeg", ".tif", ".tiff",
-}
+SUPPORTED_ARTICLE_EXTENSIONS = projects.ARTICLE_EXTENSIONS
 
 
 def ensure_workspace_dirs() -> None:
@@ -101,15 +97,7 @@ def active_project_name() -> str:
 
 def _list_input_article_files(input_path: Path) -> List[Path]:
     """Lists supported article/supplement files, ignoring hidden files (e.g., .gitkeep) and temp locks."""
-    if not input_path.exists():
-        return []
-    return [
-        f for f in input_path.iterdir()
-        if f.is_file()
-        and not f.name.startswith(".")
-        and not f.name.startswith("~$")
-        and f.suffix.lower() in SUPPORTED_ARTICLE_EXTENSIONS
-    ]
+    return [f for f in projects._visible_files(input_path) if f.suffix.lower() in SUPPORTED_ARTICLE_EXTENSIONS]
 
 
 GLOBAL_STATE_DIR.mkdir(parents=True, exist_ok=True)
@@ -120,7 +108,7 @@ GLOBAL_STATE_DIR.mkdir(parents=True, exist_ok=True)
 # Update APP_VERSION_NUMBER and APP_RELEASE_STAGE as ALDET evolves.
 # Standard stages: "Alpha" | "Beta" | "RC" | "Stable"
 # ==============================================================================
-APP_VERSION_NUMBER = "2.5.0"
+APP_VERSION_NUMBER = "2.9.0"
 APP_RELEASE_STAGE = "Beta"
 APP_VERSION = f"v{APP_VERSION_NUMBER}"
 APP_RELEASE_LABEL = f"v{APP_VERSION_NUMBER} · {APP_RELEASE_STAGE}"
@@ -222,9 +210,8 @@ PROVIDERS: Dict[str, Dict[str, Any]] = {
         "key_url": "https://platform.deepseek.com/api_keys",
         "base_url": "https://api.deepseek.com/v1",
         "models": [
-            ("deepseek-flash",  "DeepSeek-V4 Flash - 1M context, native vision & thinking (Recommended)"),
+            ("deepseek-flash",  "DeepSeek-V4.1 Flash - 1M context, native vision & thinking (Recommended)"),
             ("deepseek-v4-pro", "DeepSeek-V4 Pro - 1M context, heavy-duty deep reasoning"),
-            ("deepseek-chat",   "Legacy DeepSeek compatibility alias"),
         ],
         "plans": {
             "standard": {"label": "Standard API Limits (30 RPM / 200k TPM / 3,000 RPD)", "rates": {"_default": {"rpm": 30, "tpm": 200000, "rpd": 3000}}},
@@ -240,18 +227,18 @@ PROVIDERS: Dict[str, Dict[str, Any]] = {
             ("openrouter/free",                     "OpenRouter Free Auto-Router - $0 automatic free model pool (Best for Free Tier)"),
             ("google/gemma-4-31b-it:free",          "Google Gemma 4 31B (:free) - $0 multimodal open model"),
             ("nvidia/nemotron-3.5-super-vl:free",   "NVIDIA Nemotron 3.5 Super VL (:free) - $0 1M-context vision model"),
-            ("nvidia/nemotron-3-ultra:free",        "NVIDIA Nemotron 3 Ultra (:free) - $0 deep-reasoning MoE model"),
+            ("nvidia/nemotron-3-ultra-550b-a55b:free", "NVIDIA Nemotron 3 Ultra 550B (:free) - $0 deep-reasoning MoE model"),
             ("openrouter/auto",                     "OpenRouter Auto (Paid) - dynamically picks best paid model"),
             ("anthropic/claude-sonnet-5.5",         "Claude Sonnet 5.5 via OpenRouter (Paid)"),
             ("openai/gpt-6.2-astra",                "OpenAI GPT-6.2 Astra via OpenRouter (Paid)"),
             ("google/gemini-4-neon",                "Google Gemini 4 Neon via OpenRouter (Paid)"),
-            ("deepseek/deepseek-v4-flash",          "DeepSeek V4 Flash via OpenRouter (Paid)"),
+            ("deepseek/deepseek-v4.1-flash",        "DeepSeek V4.1 Flash via OpenRouter (Paid)"),
         ],
         "free_fallback_chain": [
             "openrouter/free",
             "google/gemma-4-31b-it:free",
             "nvidia/nemotron-3.5-super-vl:free",
-            "nvidia/nemotron-3-ultra:free",
+            "nvidia/nemotron-3-ultra-550b-a55b:free",
         ],
         "plans": {
             "free": {"label": "Free / Starter Tier (10 RPM / 100k TPM / 200 RPD)", "rates": {"_default": {"rpm": 10, "tpm": 100000, "rpd": 200}}},
@@ -305,6 +292,24 @@ def get_saved_api_key(provider: str) -> str:
     return key
 
 
+def _write_private_file(target: Path, payload: str) -> None:
+    """Atomically writes a file readable only by its owner (0600 on Linux; per-user profile on Windows)."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_name(target.name + ".tmp")
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(payload)
+        os.replace(tmp, target)
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
+    try:
+        os.chmod(target, 0o600)
+    except OSError:
+        pass
+
+
 def save_api_key_to_env(provider: str, api_key: str) -> None:
     """Atomically saves a sanitized API key to .env with strict 0600 permissions."""
     clean_key = api_key.replace("\r", "").replace("\n", "").replace('"', "").strip()
@@ -321,22 +326,7 @@ def save_api_key_to_env(provider: str, api_key: str) -> None:
     if not replaced:
         lines.append(f'{env_key}="{clean_key}"')
 
-    payload = "\n".join(lines) + "\n"
-    tmp_env = ENV_FILE.with_name(".env.tmp")
-    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
-    fd = os.open(str(tmp_env), flags, 0o600)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            f.write(payload)
-    except Exception:
-        if tmp_env.exists():
-            tmp_env.unlink(missing_ok=True)
-        raise
-    os.replace(tmp_env, ENV_FILE)
-    try:
-        os.chmod(ENV_FILE, 0o600)
-    except OSError:
-        pass
+    _write_private_file(ENV_FILE, "\n".join(lines) + "\n")
     os.environ[env_key] = clean_key
 
 
@@ -370,34 +360,193 @@ def save_settings(settings: Dict[str, Any]) -> None:
     payload = json.dumps(settings, indent=2, ensure_ascii=False)
     targets = [SETTINGS_FILE] + ([GLOBAL_SETTINGS_FILE] if GLOBAL_SETTINGS_FILE != SETTINGS_FILE else [])
     for target in targets:
-        target.parent.mkdir(parents=True, exist_ok=True)
-        tmp_s = target.with_suffix(".json.tmp")
-        fd = os.open(str(tmp_s), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as f:
-                f.write(payload)
-        except Exception:
-            tmp_s.unlink(missing_ok=True)
-            raise
-        os.replace(tmp_s, target)
-        try:
-            os.chmod(target, 0o600)
-        except OSError:
-            pass
+        _write_private_file(target, payload)
 
 
 # ==============================================================================
 # STATE, CONNECTION TEST, PROMPT DISCOVERY & SCHEDULING
 # ==============================================================================
 
+def _prompt_state_stem(prompt_path: Path) -> str:
+    return "".join(c if c.isalnum() or c in ("-", "_") else "_" for c in prompt_path.stem)
+
+
 def get_prompt_state_file(prompt_path: Path) -> Path:
-    safe_stem = "".join(c if c.isalnum() or c in ("-", "_") else "_" for c in prompt_path.stem)
-    return STATE_DIR / f"state_{safe_stem}.json"
+    return STATE_DIR / f"state_{_prompt_state_stem(prompt_path)}.json"
 
 
 def get_prompt_failed_file(prompt_path: Path) -> Path:
-    safe_stem = "".join(c if c.isalnum() or c in ("-", "_") else "_" for c in prompt_path.stem)
-    return STATE_DIR / f"failed_{safe_stem}.json"
+    return STATE_DIR / f"failed_{_prompt_state_stem(prompt_path)}.json"
+
+
+def _get_prompt_output_record(prompt_path: Path) -> Path:
+    """Remembers which spreadsheet in Results/ the prompt's current extraction writes to."""
+    return STATE_DIR / f"output_{_prompt_state_stem(prompt_path)}.json"
+
+
+def get_current_output_filenames(prompt_path: Path) -> Tuple[str, str]:
+    """(xlsx_name, csv_name) of the spreadsheet the prompt's current extraction writes to: the one
+    chosen when it started (it may carry a _2, _3... suffix), or the prompt's own name."""
+    try:
+        name = Path(str(json.loads(_get_prompt_output_record(prompt_path).read_text(encoding="utf-8")).get("xlsx", ""))).name
+    except Exception:
+        name = ""
+    if name.lower().endswith(".xlsx"):
+        return name, Path(name).with_suffix(".csv").name
+    return get_expected_output_filenames(prompt_path)
+
+
+def choose_output_for_run(prompt_path: Path, new_extraction: bool) -> str:
+    """Spreadsheet name (in Results/) for a run. Resuming keeps writing to the current one; a new
+    extraction never overwrites an existing spreadsheet: it gets the next free name (Name_2.xlsx...)."""
+    if not new_extraction:
+        cur = get_current_output_filenames(prompt_path)[0]
+        _write_private_file(_get_prompt_output_record(prompt_path), json.dumps({"xlsx": cur}))
+        return cur
+    base_xlsx, _csv = get_expected_output_filenames(prompt_path)
+    stem = Path(base_xlsx).stem
+
+    def _taken(xlsx: str) -> bool:
+        return any((RESULTS_DIR / n).exists() for n in (xlsx, Path(xlsx).with_suffix(".csv").name))
+
+    name, n = base_xlsx, 2
+    while _taken(name):
+        name, n = f"{stem}_{n}.xlsx", n + 1
+    _write_private_file(_get_prompt_output_record(prompt_path), json.dumps({"xlsx": name}))
+    return name
+
+
+def count_cached_article_extractions() -> int:
+    """Articles whose AI extraction this project keeps (any prompt, any spreadsheet)."""
+    d = STATE_DIR / ".article_cache"
+    return sum(1 for f in d.glob("*.json") if f.is_file()) if d.is_dir() else 0
+
+
+# Requests the extractor makes per article (see extractor/engine.py): record list, completeness
+# check, records RECORDS_PER_CALL at a time, Evidence EVIDENCE_PER_CALL records at a time, and
+# about one schema correction every few articles.
+EST_RECORDS_PER_CALL = 8
+EST_EVIDENCE_PER_CALL = 5
+EST_DEFAULT_RECORDS = 10
+EST_TOKENS_PER_ARTICLE = 25000  # article + supplements + prompt sent with each request (typical)
+
+
+def plan_rates(provider: str, plan: str, model: str) -> Dict[str, int]:
+    """RPM/TPM/RPD of a model on a plan (the plan's default when the model has no own entry)."""
+    plans = PROVIDERS.get(provider, {}).get("plans", {})
+    rates = plans.get(plan, {}).get("rates") or {}
+    r = rates.get(model) or rates.get("_default") or {"rpm": 6, "tpm": 180000, "rpd": 450}
+    return {"rpm": int(r["rpm"]), "tpm": int(r["tpm"]), "rpd": int(r["rpd"])}
+
+
+def average_records_per_article() -> Tuple[float, int]:
+    """(average records per included article, articles counted) from this project's spreadsheets in
+    Results/, or (EST_DEFAULT_RECORDS, 0) when nothing was extracted yet."""
+    total, n = 0, 0
+    try:
+        import openpyxl
+        for x in sorted(RESULTS_DIR.glob("*.xlsx"))[-5:]:
+            try:
+                wb = openpyxl.load_workbook(x, read_only=True)
+            except Exception:
+                continue
+            try:
+                if "Screening" not in wb.sheetnames:
+                    continue
+                rows = wb["Screening"].iter_rows(values_only=True)
+                hdr = list(next(rows, []) or [])
+                if "Records_Extracted" not in hdr:
+                    continue
+                ri = hdr.index("Records_Extracted")
+                ti = hdr.index("Document_Type") if "Document_Type" in hdr else None
+                ci = hdr.index("Screening_Category") if "Screening_Category" in hdr else None
+                for r in rows:
+                    if ti is not None and "supplementary" in str(r[ti] or "").lower():
+                        continue
+                    if ci is not None and str(r[ci] or "").strip().lower() != "included":
+                        continue
+                    try:
+                        total += int(float(r[ri]))
+                        n += 1
+                    except (TypeError, ValueError):
+                        continue
+            finally:
+                wb.close()
+    except ImportError:
+        pass
+    return ((total / n) if n else float(EST_DEFAULT_RECORDS)), n
+
+
+EST_PLAN_REQUESTS = 2  # record list + completeness check (the requests a --plan-model answers)
+
+
+def _days_for(requests: int, rpd: int, left_today: int) -> int:
+    import math
+    if requests <= 0:
+        return 0
+    return 1 if requests <= left_today else 1 + math.ceil((requests - left_today) / max(1, rpd))
+
+
+def estimate_extraction_cost(provider: str, plan: str, models: List[str], articles: int,
+                             avg_records: float, used_today: int = 0, plan_model: str = "") -> List[Dict[str, Any]]:
+    """Requests, tokens and time an extraction needs with each model (estimates, shown before a run).
+    With plan_model, that model answers the record list and completeness check of every article
+    (its own daily quota) and each listed model the rest; days are those of the slower of the two."""
+    import math
+    r = max(1.0, float(avg_records))
+    per_article = 2 + math.ceil(r / EST_RECORDS_PER_CALL) + math.ceil(r / EST_EVIDENCE_PER_CALL) + 0.3
+    n = max(0, articles)
+    requests = int(math.ceil(per_article * n))
+    tokens = requests * EST_TOKENS_PER_ARTICLE
+    out = []
+    for m in models:
+        rt = plan_rates(provider, plan, m)
+        left_today = max(0, rt["rpd"] - int(used_today))
+        split = bool(plan_model) and plan_model != m
+        plan_req = EST_PLAN_REQUESTS * n if split else 0
+        main_req = requests - plan_req
+        days = _days_for(main_req, rt["rpd"], left_today)
+        minutes = max(main_req / max(1, rt["rpm"]), main_req * EST_TOKENS_PER_ARTICLE / max(1, rt["tpm"]))
+        if split:
+            pr = plan_rates(provider, plan, plan_model)
+            days = max(days, _days_for(plan_req, pr["rpd"], pr["rpd"]))
+            minutes = max(minutes, plan_req / max(1, pr["rpm"]))
+        out.append({"model": m, "requests": requests, "tokens": tokens, "per_article": round(per_article, 1),
+                    "rpd": rt["rpd"], "rpm": rt["rpm"], "days": max(1, days), "minutes": int(math.ceil(minutes)),
+                    "rates": rt, "plan_requests": plan_req, "main_requests": main_req})
+    return out
+
+
+def articles_in_output(xlsx_path: Path) -> Dict[str, str]:
+    """{main article filename: Article_ID} already written to a spreadsheet (duplicates excluded)."""
+    out: Dict[str, str] = {}
+    if not xlsx_path.is_file():
+        return out
+    try:
+        import openpyxl
+        wb = openpyxl.load_workbook(xlsx_path, read_only=True)
+    except Exception:
+        return out
+    try:
+        if "Screening" not in wb.sheetnames:
+            return out
+        rows = wb["Screening"].iter_rows(values_only=True)
+        hdr = list(next(rows, []) or [])
+        if "Filename" not in hdr or "Article_ID" not in hdr:
+            return out
+        fi, ai = hdr.index("Filename"), hdr.index("Article_ID")
+        ti = hdr.index("Document_Type") if "Document_Type" in hdr else None
+        ci = hdr.index("Screening_Category") if "Screening_Category" in hdr else None
+        for r in rows:
+            if ti is not None and "supplementary" in str(r[ti] or "").lower():
+                continue
+            if ci is not None and str(r[ci] or "").strip().lower() == "duplicate":
+                continue
+            if r[fi] and r[ai]:
+                out.setdefault(str(r[fi]).strip(), str(r[ai]).strip())
+    finally:
+        wb.close()
+    return out
 
 
 def get_expected_output_filenames(prompt_path: Path) -> Tuple[str, str]:
@@ -420,14 +569,21 @@ def get_expected_output_filenames(prompt_path: Path) -> Tuple[str, str]:
                 pass
     if not xlsx_name and prompt_path.suffix.lower() == ".docx" and prompt_path.exists():
         try:
-            import zipfile
-            with zipfile.ZipFile(prompt_path, "r") as zf:
-                xml_txt = zf.read("word/document.xml").decode("utf-8", errors="ignore")
+            xml_txt = read_docx_xml_safely(prompt_path).decode("utf-8", errors="ignore")
             m = re.search(r"([A-Za-z0-9_\-]+\.xlsx)", xml_txt)
             if m:
                 xlsx_name = m.group(1)
         except Exception:
             pass
+    if not xlsx_name and prompt_path.suffix.lower() == ".md" and prompt_path.exists():
+        try:
+            m = re.search(r"([A-Za-z0-9_\-]+\.xlsx)", prompt_path.read_text(encoding="utf-8", errors="replace"))
+            if m:
+                xlsx_name = m.group(1)
+        except Exception:
+            pass
+        if not xlsx_name:  # same rule as generate_extractor.parse_prompt_metadata
+            xlsx_name = f"{re.sub(r'[^A-Za-z0-9_-]+', '_', prompt_path.stem).strip('_') or 'Extraction'}_Extraction.xlsx"
     if not xlsx_name:
         xlsx_name = "Extracted_Research_Database.xlsx"
     clean_xlsx = Path(xlsx_name).name
@@ -460,6 +616,31 @@ def get_resume_count(state_path: Optional[Path] = None) -> int:
         return 0
 
 
+def get_article_upload_registry() -> Path:
+    """Per-project record of articles already uploaded to the AI (written by the extraction script)."""
+    return STATE_DIR / "article_uploads.json"
+
+
+def count_reusable_article_reads() -> int:
+    """Files in Articles/ whose upload the project can still reuse with any prompt (matched by name
+    and size, so nothing is hashed here; the extraction script checks the exact file hash)."""
+    try:
+        reg = json.loads(get_article_upload_registry().read_text(encoding="utf-8"))
+    except Exception:
+        return 0
+    now = time.time() + 2 * 3600  # same margin as the extraction script
+    live = {(v.get("file"), v.get("size")) for v in reg.values()
+            if isinstance(v, dict) and float(v.get("expires", 0)) > now}
+    n = 0
+    for f in _list_input_article_files(ARTICLES_DIR):
+        try:
+            if (f.name, f.stat().st_size) in live:
+                n += 1
+        except OSError:
+            pass
+    return n
+
+
 def get_failed_count(failed_path: Path) -> int:
     if not failed_path.exists():
         return 0
@@ -483,9 +664,7 @@ def record_auxiliary_api_usage(tokens_est: int = 4) -> None:
             pass
     data["requests_today"] = int(data.get("requests_today", 0)) + 1
     data["tokens_today"] = int(data.get("tokens_today", 0)) + max(0, int(tokens_est))
-    tmp = DEFAULT_STATE_FILE.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
-    os.replace(tmp, DEFAULT_STATE_FILE)
+    projects._write_json(DEFAULT_STATE_FILE, data)
 
 
 def get_today_api_usage_summary(settings: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
@@ -497,7 +676,7 @@ def get_today_api_usage_summary(settings: Optional[Dict[str, Any]] = None) -> Di
     req_today = 0
     tok_today = 0
     state_files: List[Path] = [DEFAULT_STATE_FILE] if DEFAULT_STATE_FILE.exists() else []
-    for st_dir in [GLOBAL_STATE_DIR] + projects.all_state_dirs():
+    for st_dir in [GLOBAL_STATE_DIR, *projects.all_state_dirs()]:
         if st_dir.exists():
             state_files.extend(st_dir.glob("state_*.json"))
     if state_files:
@@ -518,56 +697,81 @@ def get_today_api_usage_summary(settings: Optional[Dict[str, Any]] = None) -> Di
     }
 
 
-def test_api_connection(settings: Dict[str, Any]) -> bool:
-    provider, model, base_url = settings["provider"], settings["model"], settings.get("base_url", "")
+def _api_key_for(settings: Dict[str, Any]) -> str:
+    provider, base_url = settings["provider"], settings.get("base_url", "")
     api_key = get_saved_api_key(provider)
     if not api_key and provider == "custom" and any(h in base_url.lower() for h in ("localhost", "127.0.0.1")):
         api_key = "local-no-key"
+    return api_key
+
+
+def ask_ai(settings: Dict[str, Any], prompt: str, max_tokens: Optional[int] = None, timeout: int = 180,
+           model: Optional[str] = None) -> str:
+    """Sends one text prompt to the configured provider and returns the answer's text.
+    Raises on any failure (no key, network, HTTP error, empty answer)."""
+    provider, base_url = settings["provider"], settings.get("base_url", "")
+    model = model or settings["model"]
+    api_key = _api_key_for(settings)
     if not api_key:
+        raise RuntimeError(f"No API key saved for {PROVIDERS[provider]['name']}. Add it in the AI & API Key step.")
+    text = ""
+    if provider == "gemini":
+        from google import genai
+        from google.genai import types
+        client = genai.Client(api_key=api_key, http_options=types.HttpOptions(timeout=timeout * 1000))
+        # Newer Gemini models reject some request options (e.g. thinking_budget=0 or a
+        # tiny output cap) with a bare "400 INVALID_ARGUMENT": try the request with options
+        # first, then fall back to a plain one with no generation options at all.
+        attempts = ((types.GenerateContentConfig(max_output_tokens=max_tokens),) if max_tokens else ()) + (None,)
+        for i, cfg in enumerate(attempts):
+            try:
+                resp = client.models.generate_content(model=model, contents=prompt, config=cfg)
+                text = getattr(resp, "text", "") or ""
+                break
+            except Exception as inner_e:
+                msg = str(inner_e)
+                if i == len(attempts) - 1 or not ("400" in msg or "INVALID_ARGUMENT" in msg):
+                    raise
+    elif provider == "claude":
+        import requests
+        r = requests.post(
+            "https://api.anthropic.com/v1/messages",
+            headers={"x-api-key": api_key, "anthropic-version": "2023-06-01", "content-type": "application/json"},
+            json={"model": model, "max_tokens": max_tokens or 8000, "messages": [{"role": "user", "content": prompt}]},
+            timeout=timeout,
+        )
+        r.raise_for_status()
+        text = "".join(b.get("text", "") for b in r.json().get("content", []) if b.get("type") == "text")
+    else:
+        import requests
+        url = (base_url or PROVIDERS[provider].get("base_url") or "https://api.openai.com/v1").rstrip("/")
+        body: Dict[str, Any] = {"model": model, "messages": [{"role": "user", "content": prompt}]}
+        if max_tokens:
+            body["max_tokens"] = max_tokens
+        r = requests.post(
+            f"{url}/chat/completions",
+            headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+            json=body,
+            timeout=timeout,
+        )
+        r.raise_for_status()
+        choices = r.json().get("choices") or [{}]
+        text = (choices[0].get("message") or {}).get("content") or ""
+    record_auxiliary_api_usage(tokens_est=max(4, len(prompt) // 4 + len(text) // 4))
+    if not text.strip():
+        raise RuntimeError(f"{PROVIDERS[provider]['name']} ({model}) returned an empty answer.")
+    return text
+
+
+def test_api_connection(settings: Dict[str, Any]) -> bool:
+    provider, model = settings["provider"], settings["model"]
+    if not _api_key_for(settings):
         print("  [Test Failed] No API key saved for this provider.")
         return False
 
     print(f"\n  [Testing Connection] Pinging {PROVIDERS[provider]['name']} ({model})...", flush=True)
     try:
-        if provider == "gemini":
-            from google import genai
-            from google.genai import types
-            client = genai.Client(api_key=api_key, http_options=types.HttpOptions(timeout=20000))
-            try:
-                cfg = types.GenerateContentConfig(
-                    max_output_tokens=2,
-                    thinking_config=types.ThinkingConfig(thinking_budget=0),
-                )
-                client.models.generate_content(model=model, contents="OK", config=cfg)
-            except Exception as inner_e:
-                if "thinking" in str(inner_e).lower():
-                    client.models.generate_content(
-                        model=model,
-                        contents="OK",
-                        config=types.GenerateContentConfig(max_output_tokens=2),
-                    )
-                else:
-                    raise
-        elif provider == "claude":
-            import requests
-            r = requests.post(
-                "https://api.anthropic.com/v1/messages",
-                headers={"x-api-key": api_key, "anthropic-version": "2023-06-01", "content-type": "application/json"},
-                json={"model": model, "max_tokens": 2, "messages": [{"role": "user", "content": "OK"}]},
-                timeout=20,
-            )
-            r.raise_for_status()
-        else:
-            import requests
-            url = (base_url or PROVIDERS[provider].get("base_url") or "https://api.openai.com/v1").rstrip("/")
-            r = requests.post(
-                f"{url}/chat/completions",
-                headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
-                json={"model": model, "max_tokens": 2, "messages": [{"role": "user", "content": "OK"}]},
-                timeout=20,
-            )
-            r.raise_for_status()
-        record_auxiliary_api_usage(tokens_est=4)
+        ask_ai(settings, "OK", max_tokens=16, timeout=20)
         print(f"  [Connection OK] Successfully connected to {PROVIDERS[provider]['name']} -> {model}!")
         return True
     except Exception as e:
@@ -580,9 +784,11 @@ def find_existing_prompts() -> List[Tuple[Path, str, str]]:
     for search_dir in (PROMPTS_DIR, PROJECT_DIR):
         if not search_dir.exists():
             continue
-        for ext in ("*.docx", "*.txt"):
+        for ext in ("*.docx", "*.txt", "*.md"):
             for p in search_dir.glob(ext):
                 if p.name.startswith(".") or p.name.startswith("~$"):
+                    continue
+                if p.name.lower() == "readme.md":
                     continue
                 if search_dir == PROMPTS_DIR or "prompt" in p.name.lower() or p.suffix.lower() == ".docx":
                     raw_found.append(p)
@@ -703,7 +909,7 @@ def run_standalone_excel_audit(excel_path: Path, percent: int = 20, seed: int = 
         print("  [Notice] 'Database' sheet has no extracted rows yet.")
         return False
     ws_audit = wb["Audit"]
-    suffix_set = set(AUDIT_COLUMNS)
+    suffix_set = set(ALL_AUDIT_COLUMNS)
 
     # Style the new Audit sheet cleanly (Navy for copied Database columns, Brown for Audit columns)
     ws_audit.sheet_properties.tabColor = "833C0C"
@@ -787,21 +993,20 @@ def run_standalone_excel_audit(excel_path: Path, percent: int = 20, seed: int = 
 # ==============================================================================
 
 def generate_script_from_prompt(prompt_path: Path, script_path: Path, settings: Dict[str, Any]) -> bool:
-    fb_csv = ",".join(settings.get("fallback_models", []))
-    cmd = app_paths.module_command(
-        "generate_extractor",
-        "--prompt", str(prompt_path),
-        "--output", str(script_path),
-        "--provider", str(settings["provider"]),
-        "--model", str(settings["model"]),
-        "--fallback-models", fb_csv,
-        "--rpm", str(settings["rpm"]),
-        "--tpm", str(settings["tpm"]),
-        "--daily-limit", str(settings["rpd"]),
-    )
-    if settings.get("base_url"):
-        cmd.extend(["--base-url", str(settings["base_url"])])
+    """Builds the project's extraction script from a prompt, in this process (a new process
+    would unpack the whole single-file executable again). Errors propagate to the caller."""
+    import generate_extractor
+
     print(f"\n[Generator] Building extraction script from '{prompt_path.name}' ({settings['provider']} / {settings['model']})...")
-    return subprocess.run(cmd).returncode == 0
-
-
+    generate_extractor.write_extractor_script(
+        prompt_path,
+        script_path,
+        provider=str(settings["provider"]),
+        model=str(settings["model"]),
+        fallback_models=list(settings.get("fallback_models", []) or []),
+        base_url=str(settings.get("base_url") or ""),
+        rpm=int(settings["rpm"]),
+        tpm=int(settings["tpm"]),
+        daily_limit=int(settings["rpd"]),
+    )
+    return True

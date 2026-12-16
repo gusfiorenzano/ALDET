@@ -1,30 +1,15 @@
 #!/usr/bin/env python3
 """
-Prompt-to-Extractor Script Generator
-====================================
-Reads an operational data extraction prompt (.docx or .txt) created by
-prompt_builder.py (or authored/edited manually in Word) and generates a
-complete, standalone Python extraction script.
+Prompt -> extraction job
+========================
+Reads an extraction prompt (.md, .docx or .txt, made by prompt_builder.py or written by hand),
+parses its columns, schema and options, and writes the project's extraction script.
 
-The generated script:
-  - Supports 7 AI providers: Google Gemini, Anthropic Claude, OpenAI ChatGPT,
-    DeepSeek, xAI Grok, OpenRouter, and local/custom OpenAI-compatible endpoints
-    (Ollama, LM Studio, vLLM, Mistral, etc.), with automatic PDF text fallback.
-  - Enforces configurable RPM/TPM/RPD rate limiting, optional model fallback,
-    graceful Ctrl+C pause/resume, scheduled start/stop windows, Pilot Mode,
-    failed-article logging/retry, and live multi-batch ASCII progress bar + ETA.
-  - Produces a styled 6-sheet English Excel workbook + UTF-8 CSV in results/:
-      1. Summary    (PRISMA-style overview + per-column completeness %)
-      2. Database   (canonical columns parsed from the prompt)
-      3. Dictionary (variable metadata and definitions)
-      4. Screening  (file inventory, inclusion/exclusion, DOI/title duplicate block)
-      5. Evidence   (full per-value provenance and audit trail)
-      6. Audit      (created upon 100% or Pilot completion: full copied Database rows
-                     + brown-headed Audit review columns with clickable dropdown)
+The script holds only the job's settings (extractor.job.CONFIG); the extraction itself is
+extractor/engine.py (multi-provider AI, rate limits, pause/resume, 6-sheet Excel + CSV).
 """
 
 import argparse
-import ast
 import json
 import os
 import re
@@ -101,8 +86,10 @@ def read_prompt_elements(prompt_path: Path) -> Tuple[List[Tuple[str, Any]], str]
                         parsed_rows.append(cells)
                 if parsed_rows:
                     elements.append(("tbl", (parsed_rows[0], parsed_rows[1:])))
+    elif ext == ".md":
+        elements = _read_markdown_elements(prompt_path.read_text(encoding="utf-8-sig"))
     else:
-        raw_text = prompt_path.read_text(encoding="utf-8")
+        raw_text = prompt_path.read_text(encoding="utf-8-sig")  # -sig: Notepad may add a BOM
         blocks = [b.strip() for b in re.split(r"\n\s*\n", raw_text) if b.strip()]
         for blk in blocks:
             lines = [ln.strip() for ln in blk.splitlines() if ln.strip()]
@@ -121,9 +108,17 @@ def read_prompt_elements(prompt_path: Path) -> Tuple[List[Tuple[str, Any]], str]
         (i for i, (t, c) in enumerate(elements) if t == "p" and _marker(c) in START_MARKERS),
         0,
     )
+    default_end = len(elements) - 1
+    if ext == ".md":
+        # A Markdown prompt may carry a second pass (e.g. "# PASS 2 — EVIDENCE") meant for another tool;
+        # ALDET builds its own Evidence request, so the operational text stops before it.
+        default_end = next(
+            (i - 1 for i, (t, c) in enumerate(elements) if t == "p" and MD_SECOND_PASS_RE.match(c)),
+            default_end,
+        )
     end_idx = next(
         (i for i, (t, c) in enumerate(elements) if t == "p" and _marker(c) in END_MARKERS),
-        len(elements) - 1,
+        default_end,
     )
     op_elements = elements[start_idx : end_idx + 1]
 
@@ -138,6 +133,67 @@ def read_prompt_elements(prompt_path: Path) -> Tuple[List[Tuple[str, Any]], str]
 
     operational_text = "\n\n".join(op_chunks)
     return op_elements, operational_text
+
+
+MD_SECOND_PASS_RE = re.compile(r"^pass\s*2\b", re.IGNORECASE)
+MD_SECOND_PASS_HEADING_RE = re.compile(r"^#+\s*pass\s*2\b.*$", re.IGNORECASE | re.MULTILINE)
+
+
+def read_evidence_guide(prompt_path: Path) -> str:
+    """Text of a Markdown prompt's second pass ("# PASS 2 — EVIDENCE"), without human-only comments.
+
+    The first request no longer carries it; ALDET sends it with the separate Evidence requests, so the
+    rules the user wrote for Evidence are still followed. Empty for prompts without that section."""
+    if prompt_path.suffix.lower() != ".md":
+        return ""
+    text = re.sub(r"<!--.*?-->", "", prompt_path.read_text(encoding="utf-8-sig"), flags=re.DOTALL)
+    m = MD_SECOND_PASS_HEADING_RE.search(text)
+    return text[m.start():].strip() if m else ""
+MD_TABLE_SEPARATOR_RE = re.compile(r"^\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)*\|?\s*$")
+
+
+def _split_md_row(line: str) -> List[str]:
+    return [c.strip() for c in line.strip().strip("|").split("|")]
+
+
+def _read_markdown_elements(raw_text: str) -> List[Tuple[str, Any]]:
+    """Markdown prompt -> elements. HTML comments are notes for humans and are dropped;
+    pipe tables become tables, headings and other lines become paragraphs."""
+    text = re.sub(r"<!--.*?-->", "", raw_text, flags=re.DOTALL)
+    elements: List[Tuple[str, Any]] = []
+    table: List[List[str]] = []
+
+    def flush_table() -> None:
+        if table:
+            elements.append(("tbl", (table[0], table[1:])))
+            table.clear()
+
+    for ln in text.splitlines():
+        s = ln.strip()
+        if s.startswith("|"):
+            if not MD_TABLE_SEPARATOR_RE.match(s):
+                table.append(_split_md_row(s))
+            continue
+        flush_table()
+        if not s:
+            continue
+        if s.startswith("#"):
+            s = s.lstrip("#").strip()
+        elif s.startswith("* "):
+            s = "- " + s[2:].strip()
+        if s:
+            elements.append(("p", s))
+    flush_table()
+    return elements
+
+
+def _is_schema_table(headers: List[str]) -> bool:
+    """A closed column schema: | Key | Excel_header | Type | Allowed | Rule |."""
+    low = [h.strip().lower() for h in headers]
+    return "key" in low and "excel_header" in low
+
+
+SCHEMA_TYPE_TO_JSON = {"number": "number", "integer": "integer", "text": "string", "string": "string"}
 
 
 def infer_column_json_type(col_name: str, description: str) -> str:
@@ -163,6 +219,10 @@ def parse_prompt_metadata(
     columns: List[str] = []
     col_descriptions: Dict[str, str] = {}
     validation_bullets: List[str] = []
+    schema_keys: Dict[str, str] = {}      # JSON key -> spreadsheet header
+    col_types: Dict[str, str] = {}        # header -> number | integer | text
+    col_allowed: Dict[str, List[str]] = {}  # header -> closed vocabulary
+    col_required_if: Dict[str, str] = {}  # header -> condition checked in code (e.g. "Comparator != None")
 
     for etype, content in op_elements:
         if etype == "p":
@@ -173,6 +233,30 @@ def parse_prompt_metadata(
                     validation_bullets.append(rule_text)
         elif etype == "tbl":
             headers, rows = content
+            if headers and _is_schema_table(headers):
+                idx = {h.strip().lower(): i for i, h in enumerate(headers)}
+
+                def cell(row: List[str], name: str) -> str:
+                    i = idx.get(name)
+                    return row[i].strip() if i is not None and i < len(row) else ""
+
+                for row in rows:
+                    key, header = cell(row, "key"), cell(row, "excel_header")
+                    if not key or not header or header in col_descriptions:
+                        continue
+                    ctype = cell(row, "type").lower() or "text"
+                    allowed = [a.strip() for a in cell(row, "allowed").split(";") if a.strip()]
+                    rule = cell(row, "rule")
+                    columns.append(header)
+                    col_descriptions[header] = rule + (f" Allowed: {' | '.join(allowed)}." if allowed else "")
+                    schema_keys[key] = header
+                    col_types[header] = ctype if ctype in SCHEMA_TYPE_TO_JSON else "text"
+                    if allowed:
+                        col_allowed[header] = allowed
+                    req = cell(row, "required_if")
+                    if req:
+                        col_required_if[header] = req
+                continue
             if not headers or "column" not in headers[0].strip().lower():
                 continue
             for row in rows:
@@ -188,8 +272,15 @@ def parse_prompt_metadata(
                         columns.append(col_name)
                         col_descriptions[col_name] = desc_cell
 
+    schema_mode = bool(schema_keys)
     mandatory_front = ["Article_ID", "Record_ID", "Original_Code", "Article_Title", "Authors", "Year", "DOI"]
     mandatory_back = ["Source_File", "Supplements_Consulted", "Verification_Status", "Pending_Issues", "Notes"]
+    if schema_mode:
+        # A closed schema defines every column itself; only the record key is required.
+        # Case variants (Source_file vs Source_File) are matched, never duplicated.
+        present = {c.lower() for c in columns}
+        mandatory_front = [c for c in ("Record_ID",) if c.lower() not in present]
+        mandatory_back = []
 
     for col in reversed(mandatory_front):
         if col not in col_descriptions:
@@ -202,12 +293,22 @@ def parse_prompt_metadata(
             col_descriptions[col] = f"Standardized {col.replace('_', ' ').lower()}."
 
     m_xlsx = re.search(r"([A-Za-z0-9_\-]+\.xlsx)", operational_text)
-    excel_filename = m_xlsx.group(1) if m_xlsx else "Extracted_Research_Database.xlsx"
+    if m_xlsx:
+        excel_filename = m_xlsx.group(1)
+    elif prompt_path.suffix.lower() == ".md":
+        # A Markdown prompt rarely names its workbook: use the prompt's own name, so two prompts
+        # never write into the same generic file (must match launcher.get_expected_output_filenames).
+        excel_filename = f"{re.sub(r'[^A-Za-z0-9_-]+', '_', prompt_path.stem).strip('_') or 'Extraction'}_Extraction.xlsx"
+    else:
+        excel_filename = "Extracted_Research_Database.xlsx"
 
+    # "ART-xxx_FORM-yyy" (or any other prefix: ART-xxx_ARM-yyy) numbers records within each article.
+    m_af = re.search(r"ART-x{2,3}_([A-Z][A-Z0-9]{1,7})-y{2,3}", operational_text)
+    record_id_style = "article_form" if m_af else "prefix"
     m_rec = re.search(r"Record_ID\s*\(([A-Z0-9]+)-001", operational_text)
     if not m_rec:
         m_rec = re.search(r"and\s+([A-Z0-9]+)-001", operational_text)
-    record_prefix = m_rec.group(1) if m_rec else "REC"
+    record_prefix = m_af.group(1) if m_af else (m_rec.group(1) if m_rec else "REC")
 
     m_audit = re.search(r"random human audit of (\d+)%", operational_text, re.IGNORECASE)
     audit_percent = int(m_audit.group(1)) if m_audit else 20
@@ -222,7 +323,13 @@ def parse_prompt_metadata(
         "excel_filename": excel_filename,
         "record_prefix": record_prefix,
         "audit_percent": audit_percent,
-        "auto_create_new_columns": "AUTO-CREATE NEW COLUMNS: DISABLED" not in up_text,
+        "auto_create_new_columns": (not schema_mode) and "AUTO-CREATE NEW COLUMNS: DISABLED" not in up_text,
+        "schema_mode": schema_mode,
+        "schema_keys": schema_keys,
+        "col_types": col_types,
+        "col_allowed": col_allowed,
+        "col_required_if": col_required_if,
+        "record_id_style": record_id_style,
         "auto_convert_units": "AUTOMATIC UNIT CONVERSION: DISABLED" not in up_text,
         "extract_from_figures": "EXTRACT DATA FROM FIGURES: DISABLED" not in up_text,
         "extract_from_charts": "EXTRACT DATA FROM CHARTS/GRAPHS: DISABLED" not in up_text,
@@ -251,6 +358,9 @@ def build_local_dictionary(meta: Dict[str, Any]) -> List[Dict[str, str]]:
     for col in meta["columns"]:
         desc = (meta["col_descriptions"].get(col) or "").strip() or "NaN"
         jtype = infer_column_json_type(col, desc)
+        stype = meta.get("col_types", {}).get(col)
+        if stype:
+            jtype = {"number": "number", "integer": "number"}.get(stype, "string")
         if jtype.startswith("number"):
             data_type = "Numeric"
         elif jtype.startswith("Yes"):
@@ -269,6 +379,7 @@ def build_local_dictionary(meta: Dict[str, Any]) -> List[Dict[str, str]]:
             "Data_Type": data_type,
             "Unit": m_unit.group(1).strip() if m_unit else "NaN",
             "Provisional_Role": role,
+            "Allowed_Values": " | ".join(meta.get("col_allowed", {}).get(col, [])) or "NaN",
             "Notes": "Generated from the extraction protocol",
         })
     return rows
@@ -278,8 +389,23 @@ def build_json_schema_instruction(meta: Dict[str, Any]) -> str:
     """Builds the English JSON_SCHEMA_INSTRUCTION tailored to the parsed columns."""
     rec_prefix = meta["record_prefix"]
     db_fields_lines: List[str] = []
+    schema_mode = meta.get("schema_mode", False)
+    header_to_key = {h: k for k, h in meta.get("schema_keys", {}).items()}
 
-    for col in meta["columns"]:
+    if schema_mode:
+        for col in meta["columns"]:
+            key = header_to_key.get(col, col)
+            ctype = meta["col_types"].get(col, "text")
+            allowed = meta["col_allowed"].get(col)
+            if col == "Record_ID":
+                spec = "string (any unique label; the application assigns the final Record_ID)"
+            elif allowed:
+                spec = " | ".join(allowed) + " | null"
+            else:
+                spec = {"number": "number | null", "integer": "integer | null"}.get(ctype, "string | null")
+            db_fields_lines.append(f'      {json.dumps(key)}: {json.dumps(spec)}')
+
+    for col in ([] if schema_mode else meta["columns"]):
         desc = meta["col_descriptions"].get(col, "")
         short_desc = desc[:130].rstrip(".") + ("..." if len(desc) > 130 else "") if desc else ""
         jtype = infer_column_json_type(col, desc)
@@ -310,7 +436,20 @@ def build_json_schema_instruction(meta: Dict[str, Any]) -> str:
 
     db_block = ",\n".join(db_fields_lines)
 
-    article_cols = ", ".join(c for c in meta["columns"] if c.lower() in ARTICLE_LEVEL_COLUMN_KEYS) or "the bibliographic columns"
+    article_names = [header_to_key.get(c, c) for c in meta["columns"] if c.lower() in ARTICLE_LEVEL_COLUMN_KEYS]
+    article_cols = ", ".join(article_names) or "the bibliographic columns"
+    if schema_mode:
+        missing_rule = (
+            "CLOSED SCHEMA: inside each Database record use ONLY the keys listed above (exactly as written). Never add, rename or split keys;\n"
+            "a reported value without a key goes briefly into \"Notes\". Keys with listed values accept only those exact values.\n"
+            "Essential rule: for missing or unverifiable values use null (or omit the key); never use 0, \"\" or \"Not reported\" for missing data.\n"
+            "In Evidence, \"Column_Name\" is the record key (e.g., one of the keys above)."
+        )
+    else:
+        missing_rule = (
+            'Essential rule: For missing numeric values or unavailable data, strictly use the string "NaN" '
+            '(never use null, empty string "", or 0 for unreported data).'
+        )
 
     return f"""
 MANDATORY OUTPUT FORMAT: VALID JSON ONLY.
@@ -373,7 +512,7 @@ from the protocol.
     }}
   ]
 }}
-Essential rule: For missing numeric values or unavailable data, strictly use the string "NaN" (never use null, empty string "", or 0 for unreported data).
+{missing_rule}
 
 OUTPUT SIZE RULES (they override any other instruction about how the JSON is written; they never reduce WHICH records are extracted):
 1. ENUMERATE FIRST: in the main-article Screening entry, list EVERY record you identified in "Records_List" (one short unique label each,
@@ -383,3017 +522,47 @@ OUTPUT SIZE RULES (they override any other instruction about how the JSON is wri
    The application copies them to the other records of that article.
 4. NEVER merge, summarize or drop records to save space, and never pick a single "representative" record. If the response may not
    fit all records, write the records in the order of Records_List and stop cleanly: the application will request the remaining ones.
+5. EVIDENCE COMES LATER: return "Evidence": [] in this answer. The application asks for the Evidence of the extracted records in
+   separate, smaller requests, so the whole output budget here goes to Screening and Database.
 """
 
 
-EXTRACTOR_TEMPLATE = r'''#!/usr/bin/env python3
+# The extraction engine is extractor/engine.py; the generated script only holds its settings.
+
+
+_SCRIPT_TEMPLATE = '''#!/usr/bin/env python3
 """
-Automated Academic Literature Data Extractor
-Domain: __RESEARCH_DOMAIN__
-Generated automatically from: __PROMPT_FILENAME__
-
-Multi-provider AI engine with RPM/TPM/RPD rate control, model fallback,
-graceful Ctrl+C pause/resume, scheduled start/stop windows, Pilot Mode,
-failed-article logging/retry, live multi-batch ASCII progress bar + ETA,
-and styled 6-sheet English Excel workbook + UTF-8 CSV export.
-"""
-
-import os
-import sys
-import csv
-import time
-import json
-import hashlib
-import base64
-import signal
-import random
-import argparse
-import datetime
-import tempfile
-import shutil
-import unicodedata
-import re
-import zipfile
-import xml.etree.ElementTree as ET
-from pathlib import Path
-from typing import List, Dict, Any, Optional, Tuple
-
-import openpyxl
-import requests
-from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
-from openpyxl.utils import get_column_letter
-from pypdf import PdfReader
-
-from aldet_shared import AUDIT_COLUMNS, add_audit_sheet, is_supplement_name, read_docx_xml_safely, redact_secrets, validate_http_url
-
-genai = None
-types = None
-APIError = Exception
-
-# ==============================================================================
-# AI PROVIDER, MODEL & API PLAN RATE CONFIGURATION
-# ==============================================================================
-DEFAULT_PROVIDER = __DEFAULT_PROVIDER_REPR__
-DEFAULT_MODEL = __DEFAULT_MODEL_REPR__
-DEFAULT_FALLBACK_MODELS: List[str] = __DEFAULT_FALLBACK_MODELS_REPR__
-DEFAULT_BASE_URL = __DEFAULT_BASE_URL_REPR__
-
-FREE_TIER_RPM = __DEFAULT_RPM__
-FREE_TIER_TPM = __DEFAULT_TPM__
-FREE_TIER_DAILY_LIMIT = __DEFAULT_RPD__
-
-PROVIDER_ENV_KEYS = {
-    "gemini": "GEMINI_API_KEY",
-    "claude": "ANTHROPIC_API_KEY",
-    "openai": "OPENAI_API_KEY",
-    "deepseek": "DEEPSEEK_API_KEY",
-    "openrouter": "OPENROUTER_API_KEY",
-    "custom": "CUSTOM_API_KEY",
-}
-
-PROVIDER_DEFAULT_URLS = {
-    "openai": "https://api.openai.com/v1",
-    "deepseek": "https://api.deepseek.com/v1",
-    "openrouter": "https://openrouter.ai/api/v1",
-    "custom": "http://localhost:11434/v1",
-}
-
-SUPPORTED_PROVIDERS = list(PROVIDER_ENV_KEYS.keys())
-
-# One article per request: two articles in one call had to share a single output budget,
-# which silently cut records from articles with many formulations/conditions.
-DEFAULT_BATCH_SIZE = 1
-MAX_BATCH_SIZE_MB = 3.5
-MAX_BATCH_EST_TOKENS = 34000
-MAX_FILES_PER_BATCH = 2
-# Gemini 2.5+/3.x accept up to 65,536 output tokens (thinking tokens count against it).
-# If a model rejects this value, ALDET falls back to FALLBACK_OUTPUT_TOKENS automatically.
-MAX_OUTPUT_TOKENS = 65536
-FALLBACK_OUTPUT_TOKENS = 32768
-# Completeness: when an article has more records identified than returned (output limit hit),
-# ALDET asks only for the missing records, RECORDS_PER_CONTINUATION at a time.
-RECORDS_PER_CONTINUATION = 8
-MAX_CONTINUATION_CALLS = 15
-HTTP_TIMEOUT_MS = 300000
-
-DEFAULT_INPUT_DIR = "Articles"
-STATE_FILE = "_internal/state/extraction_state.json"
-FAILED_FILE = "_internal/state/failed_files.json"
-EXCEL_OUTPUT = __EXCEL_OUTPUT_REPR__
-RECORD_ID_PREFIX = __RECORD_PREFIX_REPR__
-AUDIT_SAMPLE_PERCENT = __AUDIT_PERCENT__
-AUTO_CREATE_NEW_COLUMNS = __AUTO_CREATE_NEW_COLUMNS__
-EXTRACT_FROM_FIGURES = __EXTRACT_FROM_FIGURES__
-EXTRACT_FROM_CHARTS = __EXTRACT_FROM_CHARTS__
-
-PAUSE_REQUESTED = False
-LAST_API_ERROR = ""
-LAST_USED_MODEL = ""
-EXHAUSTED_MODELS: set = set()
-_ANSI_STRIP_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
-
-
-def _detect_ansi() -> bool:
-    if os.environ.get("NO_COLOR") or not sys.stdout.isatty():
-        return False
-    if os.name == "nt":
-        try:
-            import ctypes
-            k32 = ctypes.windll.kernel32
-            h = k32.GetStdHandle(-11)
-            mode = ctypes.c_ulong()
-            if k32.GetConsoleMode(h, ctypes.byref(mode)):
-                k32.SetConsoleMode(h, mode.value | 0x0004)
-                return True
-        except Exception:
-            return False
-    return True
-
-
-_USE_COLOR = _detect_ansi()
-
-
-def _st(text: str, code: str) -> str:
-    return f"\033[{code}m{text}\033[0m" if _USE_COLOR else text
-
-
-def _brand(s: str) -> str: return _st(s, "1;36")
-def _accent(s: str) -> str: return _st(s, "36")
-def _bold(s: str) -> str: return _st(s, "1;97")
-def _ok(s: str) -> str: return _st(s, "1;32")
-def _warn(s: str) -> str: return _st(s, "1;33")
-def _err(s: str) -> str: return _st(s, "1;31")
-def _dim(s: str) -> str: return _st(s, "90")
-
-
-def _vlen(s: str) -> int:
-    return len(_ANSI_STRIP_RE.sub("", s))
-
-
-def _pad(s: str, width: int) -> str:
-    return s + (" " * max(0, width - _vlen(s)))
-
-
-def _divider(width: int = 74) -> str:
-    return "  " + _dim("─" * width)
-
-
-def _banner(title: str, subtitle: str = "", badge: str = "", width: int = 74) -> None:
-    inner = width - 2
-    print()
-    print("  " + _brand("╭" + ("─" * inner) + "╮"))
-    if badge:
-        left = f"  {_bold(title)}"
-        right = f"{_brand(badge)}  "
-        gap = max(1, inner - _vlen(left) - _vlen(right))
-        line1 = left + (" " * gap) + right
-    else:
-        line1 = _pad(f"  {_bold(title)}", inner)
-    print("  " + _brand("│") + line1 + _brand("│"))
-    if subtitle:
-        print("  " + _brand("│") + _pad(f"  {_dim(subtitle)}", inner) + _brand("│"))
-    print("  " + _brand("╰" + ("─" * inner) + "╯"))
-
-
-def _log_step(tag: str, message: str) -> None:
-    print(f"    {_brand('▸')} {_bold(tag)}  {message}", flush=True)
-
-
-def _log_ok(message: str) -> None:
-    print(f"    {_ok('✓')} {message}", flush=True)
-
-
-def _log_warn(title: str, detail: str = "") -> None:
-    print(f"    {_warn('!')} {_warn(title)}", flush=True)
-    if detail:
-        print(f"      {_dim(detail)}", flush=True)
-
-
-def _log_err(title: str, detail: str = "") -> None:
-    print(f"    {_err('✗')} {_err(title)}", flush=True)
-    if detail:
-        print(f"      {_dim(detail)}", flush=True)
-
-
-def describe_api_error(raw_err: Any) -> Tuple[str, str]:
-    """Classifies raw API/network/parse errors into a clear title and plain-English explanation."""
-    clean = redact_secrets(str(raw_err or "")).replace("\n", " ").strip()
-    low = clean.lower()
-    if any(k in low for k in ("perday", "requests_per_day", "requests per day", "daily limit", "quota exceeded for metric")):
-        return (
-            "Daily API Quota Reached",
-            "Your provider's daily request cap was reached. Progress is saved — resume tomorrow or switch model/plan in Option [5].",
-        )
-    if any(k in low for k in ("401", "403", "api_key_invalid", "invalid_api_key", "unauthorized", "permission_denied", "authentication")):
-        return (
-            "API Authentication Error (401/403)",
-            "Your API key was rejected or does not have access to this model. Verify your key in Option [5].",
-        )
-    if any(k in low for k in ("429", "resource_exhausted", "rate_limit", "too many requests")):
-        return (
-            "Rate Limit Reached (429)",
-            "Too many requests or tokens sent in a short window. ALDET will pause automatically and retry.",
-        )
-    if any(k in low for k in ("500", "502", "503", "529", "overloaded", "unavailable", "service unavailable", "internal error")):
-        return (
-            "AI Server Temporarily Busy (5xx)",
-            "The AI provider's server is overloaded or restarting. ALDET will wait and retry automatically.",
-        )
-    if any(k in low for k in ("404", "not found", "model_not_found")):
-        return (
-            "Model Not Found (404)",
-            "This model ID is unavailable for your account/provider. Choose another model in Option [5].",
-        )
-    if any(k in low for k in ("timeout", "timed out", "readtimeout", "deadline_exceeded")):
-        return (
-            "Request Timed Out",
-            "The AI took too long to finish this batch. ALDET will retry (or split multi-article batches into single papers).",
-        )
-    if any(k in low for k in ("json", "unterminated", "expecting", "extra data", "eof")):
-        return (
-            "Incomplete / Invalid JSON Response",
-            "The AI returned a truncated or malformed JSON response. ALDET will retry automatically.",
-        )
-    if any(k in low for k in ("connection", "nameresolution", "ssl", "socket", "network", "dns")):
-        return (
-            "Network / Connection Error",
-            "Could not reach the AI server. Check your internet connection or custom Base URL.",
-        )
-    return ("API / Extraction Error", clean[:240] if clean else "Unknown error occurred.")
-
-
-def sanitize_spreadsheet_cell(val: Any) -> Any:
-    """Prevents Excel/CSV formula injection on untrusted string values."""
-    if not isinstance(val, str) or not val:
-        return val
-    if val[0] in ("=", "@", "\t", "\r"):
-        return "'" + val
-    if val[0] in ("+", "-"):
-        try:
-            float(val)
-        except ValueError:
-            return "'" + val
-    return val
-
-
-def _handle_pause_signal(signum, frame):
-    global PAUSE_REQUESTED
-    if not PAUSE_REQUESTED:
-        PAUSE_REQUESTED = True
-        print()
-        _log_warn("Pause Requested (Ctrl+C)", "Finishing current safe checkpoint and saving progress... Press Ctrl+C again to force quit.")
-    else:
-        print()
-        _log_err("Force Exit", "Exiting immediately.")
-        sys.exit(130)
-
-
-def parse_schedule_time(time_str: str, reference: Optional[datetime.datetime] = None) -> datetime.datetime:
-    ref = reference or datetime.datetime.now()
-    s = time_str.strip()
-    for fmt in ("%Y-%m-%d %H:%M", "%Y-%m-%d %H:%M:%S"):
-        try:
-            return datetime.datetime.strptime(s, fmt)
-        except ValueError:
-            pass
-    for fmt in ("%H:%M", "%H:%M:%S"):
-        try:
-            parsed_t = datetime.datetime.strptime(s, fmt).time()
-            candidate = datetime.datetime.combine(ref.date(), parsed_t)
-            if candidate <= ref:
-                candidate += datetime.timedelta(days=1)
-            return candidate
-        except ValueError:
-            pass
-    raise ValueError(f"Invalid schedule time format '{time_str}'. Use 'HH:MM' or 'YYYY-MM-DD HH:MM'.")
-
-
-def wait_until_start_time(start_dt: datetime.datetime) -> bool:
-    last_print = 0.0
-    print(f"[Schedule] Extraction scheduled to start at: {start_dt.strftime('%Y-%m-%d %H:%M:%S')}")
-    print("[Schedule] Waiting... (Press Ctrl+C anytime to cancel)")
-    while datetime.datetime.now() < start_dt:
-        if PAUSE_REQUESTED:
-            print("[Schedule] Cancelled before start.")
-            return False
-        remaining = (start_dt - datetime.datetime.now()).total_seconds()
-        now_t = time.time()
-        if now_t - last_print >= 60.0 or remaining <= 10:
-            mins, secs = divmod(max(0, int(remaining)), 60)
-            hrs, mins = divmod(mins, 60)
-            print(f"  -> [Schedule] Starts in {hrs:02d}h {mins:02d}m {secs:02d}s...", flush=True)
-            last_print = now_t
-        time.sleep(min(1.0, max(0.1, remaining)))
-    print(f"[Schedule] Start time reached ({datetime.datetime.now().strftime('%H:%M:%S')}). Starting extraction!")
-    return True
-
-
-SUPPORTED_EXTENSIONS = {
-    '.pdf': 'application/pdf',
-    '.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
-    '.doc': 'application/msword',
-    '.xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-    '.xls': 'application/vnd.ms-excel',
-    '.csv': 'text/csv',
-    '.txt': 'text/plain',
-    '.png': 'image/png',
-    '.jpg': 'image/jpeg',
-    '.jpeg': 'image/jpeg',
-    '.tif': 'image/tiff',
-    '.tiff': 'image/tiff'
-}
-
-HEADERS_SCREENING = [
-    "Document_ID", "Article_ID", "Filename", "Document_Type", "Title", "DOI",
-    "Main_Document", "Expected_Supplements", "Available_Supplements",
-    "Screening_Category", "Justification", "Canonical_ID", "Processing_Status",
-    "Records_Identified", "Records_Extracted", "Extraction_Model", "Pending_Issues"
-]
-
-HEADERS_DICTIONARY = [
-    "Column_Name", "Definition", "Data_Type", "Unit", "Basis_Denominator",
-    "Entity_or_Phase", "Method", "Time_Condition", "Original_Nomenclatures",
-    "Provisional_Role", "Allowed_Values", "Conversion_Rule", "Notes"
-]
-
-HEADERS_EVIDENCE = [
-    "Evidence_ID", "Article_ID", "Record_ID", "Column_Name", "Original_Value",
-    "Original_Unit", "Original_Basis", "Recorded_Value", "Value_Source",
-    "Filename", "PDF_Page", "Printed_Page", "Section", "Table_Figure",
-    "Sample_Series", "Short_Excerpt", "Conversion_Operation", "Missing_Reason",
-    "Pending_Issue", "Reviewer", "Verification_Status"
-]
-
-SHEET_THEMES = {
-    "Summary":    ("4B2C5E", "4B2C5E"),
-    "Database":   ("1F4E78", "1F4E78"),
-    "Dictionary": ("2E75B6", "2E75B6"),
-    "Screening":  ("3B5998", "3B5998"),
-    "Evidence":   ("375623", "375623"),
-    "Audit":      ("833C0C", "833C0C"),
-}
-
-CANONICAL_HEADERS_DATABASE = __CANONICAL_HEADERS_REPR__
-COLUMN_SYNONYM_MAP: Dict[str, str] = {}
-CUSTOM_VALIDATION_RULES = __CUSTOM_VALIDATION_RULES_REPR__
-EMBEDDED_OPERATIONAL_PROMPT = __EMBEDDED_PROMPT_REPR__
-JSON_SCHEMA_INSTRUCTION = __JSON_SCHEMA_REPR__
-LOCAL_DICTIONARY_ROWS: List[Dict[str, str]] = __LOCAL_DICTIONARY_REPR__
-ARTICLE_LEVEL_COLUMN_KEYS = {
-    "article_title", "authors", "year", "doi", "article_summary", "journal", "publication_year",
-}
-
-
-def estimate_file_tokens(file_path: Path) -> int:
-    try:
-        size_mb = file_path.stat().st_size / (1024.0 * 1024.0)
-    except Exception:
-        size_mb = 1.0
-    if file_path.suffix.lower() == '.pdf':
-        return max(3500, int(size_mb * 4500))
-    return max(1500, int(size_mb * 3500))
-
-
-def estimate_batch_tokens(batch: List[Tuple[Path, List[Path]]], prompt_text: str) -> int:
-    prompt_tokens = len(prompt_text) // 4 + 2500
-    doc_tokens = sum(estimate_file_tokens(m) + sum(estimate_file_tokens(s) for s in supps) for m, supps in batch)
-    return prompt_tokens + doc_tokens
-
-
-def compute_backoff_seconds(
-    err_msg: str,
-    attempt: int,
-    retry_after_header: Optional[str] = None,
-    base_delay: float = 4.0,
-    max_delay: float = 90.0,
-) -> float:
-    """Computes exponential backoff with jitter, honoring Retry-After / retryDelay when smaller/sensible."""
-    if retry_after_header:
-        try:
-            hdr_val = float(retry_after_header)
-            if 0.5 <= hdr_val <= max_delay:
-                return hdr_val + random.uniform(0.5, 2.0)
-        except ValueError:
-            pass
-    m = re.search(r"retryDelay['\"]?\s*:\s*['\"](\d+(?:\.\d+)?)s['\"]", err_msg or "")
-    if m:
-        try:
-            return min(max_delay, max(2.0, float(m.group(1)) + random.uniform(0.5, 2.0)))
-        except ValueError:
-            pass
-    return min(max_delay, base_delay * (2 ** attempt) + random.uniform(0.5, 2.5))
-
-
-class RateLimiter:
-    """Integrated RPM, 60s sliding-window TPM, and RPD rate controller."""
-    def __init__(self, rpm: int = FREE_TIER_RPM, tpm: int = FREE_TIER_TPM, daily_limit: int = FREE_TIER_DAILY_LIMIT, state_file: str = STATE_FILE):
-        self.rpm = max(1, int(rpm))
-        self.interval = 60.0 / float(self.rpm)
-        self.tpm_limit = tpm
-        self.daily_limit = daily_limit
-        self.state_file = state_file
-        self.last_call_start = 0.0
-        self.last_request_duration = 0.0
-        self.last_call_tokens = 0
-        self.request_timestamps: List[float] = []
-        self.token_history: List[Tuple[float, int]] = []
-        self.state = self.load_state()
-
-    def load_state(self) -> Dict[str, Any]:
-        today_str = datetime.date.today().isoformat()
-        if os.path.exists(self.state_file):
-            try:
-                with open(self.state_file, 'r', encoding='utf-8') as f:
-                    data = json.load(f)
-                    if data.get("date") == today_str:
-                        data.setdefault("requests_today", 0)
-                        data.setdefault("tokens_today", 0)
-                        data.setdefault("processed_files", {})
-                        return data
-                    data["date"] = today_str
-                    data["requests_today"] = 0
-                    data["tokens_today"] = 0
-                    return data
-            except Exception:
-                pass
-        return {"date": today_str, "requests_today": 0, "tokens_today": 0, "processed_files": {}}
-
-    def save_state(self):
-        state_p = Path(self.state_file)
-        state_p.parent.mkdir(parents=True, exist_ok=True)
-        tmp_p = state_p.with_suffix(".json.tmp")
-        with open(tmp_p, 'w', encoding='utf-8') as f:
-            json.dump(self.state, f, indent=2, ensure_ascii=False)
-        os.replace(tmp_p, state_p)
-
-    def can_make_request(self) -> bool:
-        today_str = datetime.date.today().isoformat()
-        if self.state.get("date") != today_str:
-            self.state["date"] = today_str
-            self.state["requests_today"] = 0
-            self.state["tokens_today"] = 0
-            self.save_state()
-        return self.state["requests_today"] < self.daily_limit
-
-    def record_request(self, estimated_tokens: int = 0):
-        self.state["requests_today"] = int(self.state.get("requests_today", 0)) + 1
-        if estimated_tokens > 0:
-            self.state["tokens_today"] = int(self.state.get("tokens_today", 0)) + int(estimated_tokens)
-            self.token_history.append((time.monotonic(), estimated_tokens))
-        self.last_call_tokens = estimated_tokens
-        self.save_state()
-
-    def update_actual_tokens(self, actual_tokens: int, estimated_tokens: int):
-        effective_tok = max(actual_tokens, estimated_tokens)
-        self.last_call_tokens = effective_tok
-        if actual_tokens > 0:
-            delta = int(actual_tokens) - int(estimated_tokens)
-            self.state["tokens_today"] = max(0, int(self.state.get("tokens_today", 0)) + delta)
-            self.save_state()
-        if not self.token_history:
-            self.token_history.append((time.monotonic(), effective_tok))
-            return
-        last_ts, _ = self.token_history[-1]
-        self.token_history[-1] = (last_ts, effective_tok)
-
-    def _prune_token_window(self, now: float):
-        self.token_history = [(ts, tok) for ts, tok in self.token_history if now - ts < 62.0]
-        self.request_timestamps = [ts for ts in self.request_timestamps if now - ts < 60.5]
-
-    def record_request_duration(self, duration_sec: float) -> None:
-        """Records real request latency so RPM cooldowns subtract actual request time."""
-        self.last_request_duration = max(0.0, float(duration_sec))
-
-    def wait_for_slot(self, estimated_tokens: int = 0):
-        """Dynamic RPM + TPM rate limiter that measures real request time and waits only the exact remainder."""
-        now = time.monotonic()
-        self._prune_token_window(now)
-
-        if self.last_call_start > 0:
-            real_elapsed = now - self.last_call_start
-            proportional_delay = (float(self.last_call_tokens) / float(max(self.tpm_limit, 1))) * 60.0 if self.last_call_tokens > 0 else 0.0
-            required_interval = max(self.interval, proportional_delay)
-            if real_elapsed < required_interval:
-                sleep_needed = required_interval - real_elapsed
-                print(f"    {_dim(f'[RPM Sync] Request took {self.last_request_duration:.1f}s — waiting {sleep_needed:.1f}s for {self.rpm} RPM window...')}", flush=True)
-                time.sleep(sleep_needed)
-
-        while True:
-            now = time.monotonic()
-            self._prune_token_window(now)
-            if len(self.request_timestamps) < self.rpm:
-                break
-            oldest_req = self.request_timestamps[0]
-            wait_rpm = max(0.5, 60.2 - (now - oldest_req))
-            print(f"    {_dim(f'[RPM Sync] {len(self.request_timestamps)}/{self.rpm} requests in last 60s — waiting {wait_rpm:.1f}s...')}", flush=True)
-            time.sleep(wait_rpm)
-
-        if estimated_tokens > 0:
-            while True:
-                now = time.monotonic()
-                self._prune_token_window(now)
-                used_tpm = sum(tok for _, tok in self.token_history)
-                if used_tpm == 0 or (used_tpm + estimated_tokens <= self.tpm_limit):
-                    break
-                oldest_ts = self.token_history[0][0]
-                wait_tpm = max(1.0, 62.5 - (now - oldest_ts))
-                print(
-                    f"    {_dim(f'[TPM Sync] Token window near limit ({used_tpm:,}/{self.tpm_limit:,} TPM) — pausing {wait_tpm:.1f}s...')}",
-                    flush=True
-                )
-                time.sleep(wait_tpm)
-
-        now = time.monotonic()
-        self.last_call_start = now
-        self.request_timestamps.append(now)
-
-
-def normalize_text_for_matching(text: str) -> str:
-    if not text:
-        return ""
-    s = unicodedata.normalize('NFKD', str(text)).encode('ascii', 'ignore').decode('ascii').lower()
-    s = re.sub(r'[^a-z0-9]', ' ', s)
-    return ' '.join(s.split())
-
-
-def normalize_doi(doi: Any) -> str:
-    if not doi or str(doi).strip() in ("", "NaN", "None", "null"):
-        return ""
-    s = str(doi).strip().lower()
-    s = re.sub(r'^https?://(dx\.)?doi\.org/', '', s)
-    s = re.sub(r'^doi:\s*', '', s)
-    return s.strip()
-
-
-def extract_docx_snippet(path: Path) -> str:
-    try:
-        xml_content = read_docx_xml_safely(path)
-        tree = ET.fromstring(xml_content)
-        ns = {'w': 'http://schemas.openxmlformats.org/wordprocessingml/2006/main'}
-        texts = [t.text for t in tree.findall('.//w:t', ns) if t.text]
-        return ' '.join(texts[:60])
-    except Exception:
-        return ''
-
-
-def is_supplementary_file(path: Path) -> bool:
-    return is_supplement_name(path.name)
-
-
-def catalog_input_files(input_dir: Path) -> Tuple[List[Path], Dict[str, List[Path]]]:
-    all_files = [
-        f for f in input_dir.iterdir()
-        if f.is_file()
-        and not f.name.startswith(".")
-        and not f.name.startswith("~$")
-        and f.suffix.lower() in SUPPORTED_EXTENSIONS
-    ]
-    supp_files = [f for f in all_files if is_supplementary_file(f)]
-    main_papers = sorted([f for f in all_files if not is_supplementary_file(f)], key=lambda x: x.name)
-    main_to_supps: Dict[str, List[Path]] = {m.name: [] for m in main_papers}
-
-    marker_suffix = re.compile(
-        r"[_\-. ]+(?:supplementary|supplement|suppl|supp|si|esm)"
-        r"(?:[_\-. ]*(?:materials?|data|info|information|file))?(?:[_\-. ]*\d+)?$",
-        re.IGNORECASE,
-    )
-    for s in supp_files:
-        # Explicit marker ('<article name>_supplement', '_supplement_2', ...): exact link.
-        base = marker_suffix.sub("", s.stem).lower()
-        exact = [m for m in main_papers if m.stem.lower() == base]
-        if exact:
-            main_to_supps[exact[0].name].append(s)
-            continue
-        s_stem_norm = normalize_text_for_matching(s.stem)
-        s_snippet_norm = normalize_text_for_matching(extract_docx_snippet(s) if s.suffix.lower() == '.docx' else "")
-        best_main, best_score = None, 0.0
-        for m in main_papers:
-            words_m = set(normalize_text_for_matching(m.stem).split())
-            words_s = set(s_stem_norm.split())
-            words_snip = set(s_snippet_norm.split()) if s_snippet_norm else set()
-            overlap_stem = len(words_m.intersection(words_s)) / max(len(words_m), 1)
-            overlap_snip = len(words_m.intersection(words_snip)) / max(len(words_m), 1) if words_snip else 0.0
-            score = max(overlap_stem, overlap_snip)
-            if score > best_score:
-                best_score, best_main = score, m
-        if best_main and best_score >= 0.40:
-            main_to_supps[best_main.name].append(s)
-    return main_papers, main_to_supps
-
-
-def build_smart_batches(
-    pending_papers: List[Path],
-    main_to_supps: Dict[str, List[Path]],
-    prompt_len_chars: int = 30000,
-    target_batch_size: int = DEFAULT_BATCH_SIZE,
-    max_batch_mb: float = MAX_BATCH_SIZE_MB,
-    max_batch_tokens: int = MAX_BATCH_EST_TOKENS,
-    max_files_per_batch: int = MAX_FILES_PER_BATCH
-) -> List[List[Tuple[Path, List[Path]]]]:
-    base_prompt_tokens = (prompt_len_chars // 4) + 2500
-    batches: List[List[Tuple[Path, List[Path]]]] = []
-    current_batch: List[Tuple[Path, List[Path]]] = []
-    current_mb, current_doc_tokens, current_file_count = 0.0, 0, 0
-
-    for main_p in pending_papers:
-        supps = main_to_supps.get(main_p.name, [])
-        all_bundle = [main_p] + supps
-        bundle_mb = sum((f.stat().st_size / (1024.0 * 1024.0)) for f in all_bundle if f.exists())
-        bundle_tokens = sum(estimate_file_tokens(f) for f in all_bundle if f.exists())
-        bundle_count = len(all_bundle)
-
-        if current_batch and (
-            len(current_batch) >= target_batch_size
-            or (current_mb + bundle_mb > max_batch_mb)
-            or (base_prompt_tokens + current_doc_tokens + bundle_tokens > max_batch_tokens)
-            or (current_file_count + bundle_count > max_files_per_batch)
-        ):
-            batches.append(current_batch)
-            current_batch, current_mb, current_doc_tokens, current_file_count = [], 0.0, 0, 0
-
-        current_batch.append((main_p, supps))
-        current_mb += bundle_mb
-        current_doc_tokens += bundle_tokens
-        current_file_count += bundle_count
-
-    if current_batch:
-        batches.append(current_batch)
-    return batches
-
-
-def extract_json_from_response(text: str) -> Dict[str, Any]:
-    text = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL | re.IGNORECASE).strip()
-    if text.startswith("```json"):
-        text = text[7:]
-    elif text.startswith("```"):
-        text = text[3:]
-    if text.endswith("```"):
-        text = text[:-3]
-    text = text.strip()
-    try:
-        return json.loads(text)
-    except json.JSONDecodeError as e:
-        start, end = text.find('{'), text.rfind('}')
-        if start != -1 and end != -1 and end > start:
-            return json.loads(text[start:end + 1])
-        raise e
-
-
-def _strip_json_wrappers(text: str) -> str:
-    text = re.sub(r"<think>.*?</think>", "", text or "", flags=re.DOTALL | re.IGNORECASE).strip()
-    if text.startswith("```json"):
-        text = text[7:]
-    elif text.startswith("```"):
-        text = text[3:]
-    if text.endswith("```"):
-        text = text[:-3]
-    return text.strip()
-
-
-def salvage_truncated_json(text: str) -> Dict[str, Any]:
-    """Recovers every COMPLETE item of each top-level list from a JSON response cut off by the output limit.
-
-    A response that hits the output-token limit ends mid-record, so json.loads fails on all of it.
-    Instead of discarding (and paying again for) everything, keep the records that were fully written.
-    """
-    text = _strip_json_wrappers(text)
-    decoder = json.JSONDecoder()
-    out: Dict[str, Any] = {}
-    for key in ("Screening", "Database", "Evidence", "Dictionary"):
-        m = re.search(r'"' + key + r'"\s*:\s*\[', text)
-        if not m:
-            continue
-        pos = m.end()
-        items: List[Any] = []
-        while True:
-            while pos < len(text) and text[pos] in " \t\r\n,":
-                pos += 1
-            if pos >= len(text) or text[pos] == "]":
-                break
-            try:
-                obj, pos = decoder.raw_decode(text, pos)
-            except json.JSONDecodeError:
-                break
-            items.append(obj)
-        out[key] = items
-    return out
-
-
-def parse_model_output(text: str, truncated: bool) -> Optional[Dict[str, Any]]:
-    """Parses the model's JSON; on a truncated/broken response keeps the complete records and flags it."""
-    if not truncated:
-        try:
-            parsed = extract_json_from_response(text)
-            if isinstance(parsed, dict):
-                return parsed
-        except (json.JSONDecodeError, ValueError):
-            pass
-    salvaged = salvage_truncated_json(text)
-    if not salvaged.get("Screening") and not salvaged.get("Database"):
-        return None
-    salvaged["_truncated"] = True
-    n_db = len(salvaged.get("Database", []))
-    _log_warn(
-        "Response cut by the output-token limit" if truncated else "Malformed JSON response",
-        f"Kept {n_db} complete record(s); ALDET will request the missing records separately.",
-    )
-    return salvaged
-
-
-def sanitize_filename_for_upload(name: str) -> str:
-    s = name.replace('\r', ' ').replace('\n', ' ')
-    s = unicodedata.normalize('NFKD', s).encode('ascii', 'ignore').decode('ascii')
-    s = s.replace(':', '_').replace('–', '-').replace('—', '-')
-    return re.sub(r'\s+', '_', s)
-
-
-def wait_for_file_active(client: Any, uploaded_file: Any, timeout_sec: float = 60.0) -> Any:
-    start_t = time.time()
-    current = uploaded_file
-    while True:
-        state_obj = getattr(current, "state", None)
-        state_str = str(getattr(state_obj, "name", state_obj) or "").upper()
-        if not state_str or "ACTIVE" in state_str:
-            return current
-        if "FAILED" in state_str:
-            raise RuntimeError(f"File API processing failed for '{current.name}' (state={state_str}).")
-        if time.time() - start_t > timeout_sec:
-            return current
-        time.sleep(2.0)
-        current = client.files.get(name=current.name)
-
-
-def upload_file_safely(client: Any, file_path: Path, max_retries: int = 4) -> Any:
-    clean_upload_name = sanitize_filename_for_upload(file_path.name)
-    mime_type = SUPPORTED_EXTENSIONS.get(file_path.suffix.lower(), 'application/octet-stream')
-    with tempfile.TemporaryDirectory() as tmpdir:
-        tmp_upload_file = Path(tmpdir) / clean_upload_name
-        shutil.copy2(file_path, tmp_upload_file)
-        for attempt in range(max_retries):
-            try:
-                uploaded = client.files.upload(file=str(tmp_upload_file), config={'mime_type': mime_type} if mime_type else None)
-                return wait_for_file_active(client, uploaded)
-            except Exception:
-                if attempt < max_retries - 1:
-                    time.sleep((6.0 * (1.5 ** attempt)) + random.uniform(1.0, 3.0))
-                else:
-                    raise
-
-
-def match_item_to_paper(item: Dict[str, Any], batch: List[Tuple[Path, List[Path]]]) -> Optional[str]:
-    if len(batch) == 1:
-        return batch[0][0].name
-    candidates = [str(item.get(k, "")).strip() for k in ("Source_File", "Main_Document", "Filename")]
-    for main_p, supps in batch:
-        valid_names = {main_p.name, sanitize_filename_for_upload(main_p.name)}
-        valid_norms = {normalize_text_for_matching(main_p.stem)}
-        for s in supps:
-            valid_names.update({s.name, sanitize_filename_for_upload(s.name)})
-            valid_norms.add(normalize_text_for_matching(s.stem))
-        for cand in candidates:
-            if not cand or cand == "NaN":
-                continue
-            if cand in valid_names:
-                return main_p.name
-            cn = normalize_text_for_matching(Path(cand).stem)
-            if cn and cn in valid_norms:
-                return main_p.name
-    item_title = normalize_text_for_matching(item.get("Article_Title") or item.get("Title") or "")
-    if item_title:
-        best_name, best_score = None, 0.0
-        words_t = set(item_title.split())
-        for main_p, _ in batch:
-            words_m = set(normalize_text_for_matching(main_p.stem).split())
-            if words_m:
-                score = len(words_t.intersection(words_m)) / max(len(words_m), 1)
-                if score > best_score:
-                    best_score, best_name = score, main_p.name
-        if best_name and best_score >= 0.35:
-            return best_name
-    return None
-
-
-def split_batch_extraction_by_paper(batch_data: Dict[str, Any], batch: List[Tuple[Path, List[Path]]]) -> Dict[str, Dict[str, Any]]:
-    if len(batch) == 1:
-        return {batch[0][0].name: batch_data}
-    per_paper: Dict[str, Dict[str, Any]] = {
-        main_p.name: {"Screening": [], "Database": [], "Dictionary": batch_data.get("Dictionary", []), "Evidence": []}
-        for main_p, _ in batch
-    }
-    art_id_to_paper: Dict[str, str] = {}
-    for section in ("Screening", "Database", "Evidence"):
-        raw_list = batch_data.get(section, [])
-        if isinstance(raw_list, dict):
-            raw_list = [raw_list]
-        elif not isinstance(raw_list, list):
-            raw_list = []
-        for item in raw_list:
-            if not isinstance(item, dict):
-                continue
-            matched = match_item_to_paper(item, batch)
-            art_id = str(item.get("Article_ID", "")).strip()
-            if matched and art_id and art_id != "NaN":
-                art_id_to_paper[art_id] = matched
-            elif not matched and art_id in art_id_to_paper:
-                matched = art_id_to_paper[art_id]
-            if matched and matched in per_paper:
-                per_paper[matched][section].append(item)
-    if batch_data.get("_truncated"):
-        for pdata in per_paper.values():
-            pdata["_truncated"] = True
-    return per_paper
-
-
-PDF_CACHE_DIR = Path("_internal/state/.pdf_cache")
-TRIM_PDF_REFERENCES = True
-
-_TRAILING_SECTION_RE = re.compile(
-    r"(?im)^(?:---\s*PDF\s+Page\s+\d+\s*---\s*\n+)?\s*(?:\d+(?:\.\d+)?\.?\s+)?"
-    r"(?:references|bibliography|works\s+cited|literature\s+cited|acknowledg(?:e)?ments?|"
-    r"funding\s+acknowledg(?:e)?ments?|author\s+contributions|competing\s+interests|"
-    r"conflict(?:s)?\s+of\s+interest)\s*:?\s*$"
-)
-
-
-def _normalize_hf_line(line: str) -> str:
-    """Normalizes a header/footer candidate by stripping page digits and collapsing whitespace."""
-    s = re.sub(r"\d+", "#", line.strip())
-    return re.sub(r"\s+", " ", s).strip().lower()
-
-
-def clean_extracted_pdf_text(page_texts: List[str]) -> str:
-    """
-    Cleans PDF text before sending to AI:
-      1. Detects and removes repeated headers/footers across pages
-      2. Fixes hyphenated and broken line wraps inside paragraphs
-      3. Collapses duplicate spaces and excessive blank lines
-    """
-    if not page_texts:
-        return ""
-
-    split_pages = [[ln.rstrip() for ln in pt.splitlines()] for pt in page_texts]
-    repeated_norms: set = set()
-    if len(split_pages) >= 3:
-        counts: Dict[str, int] = {}
-        for lines in split_pages:
-            non_empty = [ln.strip() for ln in lines if ln.strip()]
-            if not non_empty:
-                continue
-            candidates = set()
-            for cand in (non_empty[:2] + non_empty[-2:]):
-                if 4 <= len(cand) <= 120:
-                    candidates.add(_normalize_hf_line(cand))
-            for norm in candidates:
-                counts[norm] = counts.get(norm, 0) + 1
-        threshold = max(3, int(len(split_pages) * 0.45))
-        repeated_norms = {k for k, v in counts.items() if v >= threshold}
-
-    cleaned_pages: List[str] = []
-    for p_idx, lines in enumerate(split_pages, 1):
-        kept_lines: List[str] = []
-        non_empty_indices = [i for i, ln in enumerate(lines) if ln.strip()]
-        edge_set = set(non_empty_indices[:2] + non_empty_indices[-2:])
-        for idx, ln in enumerate(lines):
-            stripped = ln.strip()
-            if not stripped:
-                kept_lines.append("")
-                continue
-            if idx in edge_set and _normalize_hf_line(stripped) in repeated_norms:
-                continue
-            kept_lines.append(re.sub(r"[ \t]{2,}", " ", stripped))
-
-        page_body = "\n".join(kept_lines)
-        # Rejoin words split by end-of-line hyphenation
-        page_body = re.sub(r"([A-Za-z])-\n([a-z])", r"\1\2", page_body)
-        # Join broken single line wraps inside prose paragraphs (preserve double newlines & headings/lists)
-        page_body = re.sub(
-            r"(?<=[a-z0-9,;:\)])\n(?=[a-z(\[])",
-            " ",
-            page_body,
-        )
-        page_body = re.sub(r"\n{3,}", "\n\n", page_body).strip()
-        if page_body:
-            cleaned_pages.append(f"--- PDF Page {p_idx} ---\n{page_body}")
-
-    return re.sub(r"[ \t]{2,}", " ", "\n\n".join(cleaned_pages)).strip()
-
-
-def trim_trailing_pdf_sections(text: str) -> str:
-    """Cuts trailing References / Bibliography / Acknowledgments sections (second half of paper only)."""
-    if not text:
-        return text
-    min_pos = int(len(text) * 0.45)
-    for m in _TRAILING_SECTION_RE.finditer(text):
-        if m.start() >= min_pos:
-            heading = m.group(0).strip().splitlines()[-1].strip()
-            return text[:m.start()].rstrip() + f"\n\n[Trimmed trailing section: {heading}]"
-    return text
-
-
-def _compute_file_sha256(file_path: Path) -> str:
-    h = hashlib.sha256()
-    with open(file_path, "rb") as f:
-        while True:
-            chunk = f.read(1024 * 1024)
-            if not chunk:
-                break
-            h.update(chunk)
-    return h.hexdigest()
-
-
-def extract_text_from_pdf(file_path: Path, max_chars: int = 160000, trim_references: Optional[bool] = None) -> str:
-    do_trim = TRIM_PDF_REFERENCES if trim_references is None else bool(trim_references)
-    cache_file: Optional[Path] = None
-    try:
-        file_hash = _compute_file_sha256(file_path)
-        cache_file = PDF_CACHE_DIR / f"{file_hash}_trim{1 if do_trim else 0}.txt"
-        if cache_file.exists() and cache_file.stat().st_size > 0:
-            return cache_file.read_text(encoding="utf-8", errors="replace")[:max_chars]
-    except Exception:
-        cache_file = None
-
-    try:
-        reader = PdfReader(str(file_path))
-        raw_pages = [(p.extract_text() or "") for p in reader.pages]
-        cleaned = clean_extracted_pdf_text(raw_pages)
-        if do_trim:
-            cleaned = trim_trailing_pdf_sections(cleaned)
-        if cache_file is not None and cleaned:
-            try:
-                PDF_CACHE_DIR.mkdir(parents=True, exist_ok=True)
-                tmp_c = cache_file.with_suffix(".txt.tmp")
-                tmp_c.write_text(cleaned, encoding="utf-8")
-                os.replace(tmp_c, cache_file)
-            except OSError:
-                pass
-        return cleaned[:max_chars]
-    except Exception as e:
-        return f"[Could not extract text from PDF '{file_path.name}': {e}]"
-
-
-# ---------------------------------------------------------------------------
-# Non-PDF documents (Word, Excel, text). Supplementary materials often come as
-# .doc/.docx/.xls/.xlsx: they are converted to structured text (tables kept as
-# "cell | cell" rows) and sent to every provider as text.
-# ---------------------------------------------------------------------------
-
-NATIVE_UPLOAD_EXTENSIONS = {'.pdf', '.png', '.jpg', '.jpeg'}
-DOC_TEXT_CACHE_VERSION = "v3"
-_W_NS = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
-
-
-def _docx_xml_to_text(xml_bytes: bytes, rels: Optional[Dict[str, str]] = None,
-                      image_order: Optional[List[str]] = None) -> str:
-    """Word XML -> text with paragraphs on their own lines, tables as 'a | b | c' rows and,
-    when rels/image_order are given, an [Image N] marker where each picture appears."""
-    root = ET.fromstring(xml_bytes)
-    body = root.find(f"{_W_NS}body")
-    if body is None:
-        return ""
-
-    def para_text(p: Any) -> str:
-        parts: List[str] = []
-        for node in p.iter():
-            if node.tag == f"{_W_NS}t" and node.text:
-                parts.append(node.text)
-            elif node.tag == f"{_W_NS}tab":
-                parts.append("\t")
-            elif node.tag in (f"{_W_NS}br", f"{_W_NS}cr"):
-                parts.append(" ")
-            elif rels is not None and image_order is not None and node.tag in (_A_BLIP, _V_IMAGEDATA):
-                target = rels.get(node.get(f"{_R_NS}embed") or node.get(f"{_R_NS}id") or "")
-                if target:
-                    if target not in image_order:
-                        image_order.append(target)
-                    parts.append(f" [Image {image_order.index(target) + 1}] ")
-        return "".join(parts).strip()
-
-    lines: List[str] = []
-
-    def walk(container: Any) -> None:
-        for child in container:
-            if child.tag == f"{_W_NS}p":
-                t = para_text(child)
-                if t:
-                    lines.append(t)
-            elif child.tag == f"{_W_NS}tbl":
-                lines.append("[Table]")
-                for tr in child.findall(f"{_W_NS}tr"):
-                    cells = []
-                    for tc in tr.findall(f"{_W_NS}tc"):
-                        cell_parts = [para_text(p) for p in tc.iter(f"{_W_NS}p")]
-                        cells.append(" ".join(c for c in cell_parts if c))
-                    if any(cells):
-                        lines.append(" | ".join(cells))
-                lines.append("[End of table]")
-            elif child.tag == f"{_W_NS}sdt":
-                content = child.find(f"{_W_NS}sdtContent")
-                if content is not None:
-                    walk(content)
-
-    walk(body)
-    return "\n".join(lines)
-
-
-def _read_cfb_streams(data: bytes, wanted: Tuple[str, ...]) -> Dict[str, bytes]:
-    """Minimal reader for OLE2 compound files (legacy .doc/.xls containers)."""
-    import struct
-    if data[:8] != bytes.fromhex("d0cf11e0a1b11ae1"):
-        raise ValueError("not an OLE2 compound file")
-    sec_size = 1 << struct.unpack_from("<H", data, 0x1E)[0]
-    mini_size = 1 << struct.unpack_from("<H", data, 0x20)[0]
-    first_dir = struct.unpack_from("<I", data, 0x30)[0]
-    mini_cutoff = struct.unpack_from("<I", data, 0x38)[0]
-    first_minifat = struct.unpack_from("<I", data, 0x3C)[0]
-    first_difat = struct.unpack_from("<I", data, 0x44)[0]
-    n_difat = struct.unpack_from("<I", data, 0x48)[0]
-    ENDCHAIN = 0xFFFFFFFE
-
-    def sector(n: int) -> bytes:
-        off = (n + 1) * sec_size
-        return data[off:off + sec_size]
-
-    fat_sectors = [s for s in struct.unpack_from("<109I", data, 0x4C) if s < 0xFFFFFFFA]
-    d, seen = first_difat, 0
-    while d < 0xFFFFFFFA and seen < n_difat:
-        vals = struct.unpack_from(f"<{sec_size // 4}I", sector(d))
-        fat_sectors += [s for s in vals[:-1] if s < 0xFFFFFFFA]
-        d, seen = vals[-1], seen + 1
-    fat: List[int] = []
-    for s in fat_sectors:
-        fat.extend(struct.unpack_from(f"<{sec_size // 4}I", sector(s)))
-
-    def chain(start: int, table: List[int]) -> List[int]:
-        out, cur = [], start
-        while cur < len(table) and cur != ENDCHAIN and len(out) <= len(table):
-            out.append(cur)
-            cur = table[cur]
-        return out
-
-    def read_big(start: int) -> bytes:
-        return b"".join(sector(s) for s in chain(start, fat))
-
-    dir_data = read_big(first_dir)
-    entries = []
-    for i in range(0, len(dir_data) - 127, 128):
-        e = dir_data[i:i + 128]
-        name_len = struct.unpack_from("<H", e, 64)[0]
-        name = e[:max(0, name_len - 2)].decode("utf-16-le", errors="ignore")
-        etype = e[66]
-        start = struct.unpack_from("<I", e, 116)[0]
-        size = struct.unpack_from("<Q", e, 120)[0] & 0xFFFFFFFF
-        entries.append((name, etype, start, size))
-    root = next((e for e in entries if e[1] == 5), None)
-    mini_stream = read_big(root[2]) if root else b""
-    minifat: List[int] = []
-    if first_minifat < 0xFFFFFFFA:
-        mf = read_big(first_minifat)
-        minifat = list(struct.unpack_from(f"<{len(mf) // 4}I", mf))
-
-    out: Dict[str, bytes] = {}
-    for name, etype, start, size in entries:
-        if etype != 2 or name not in wanted:
-            continue
-        if size < mini_cutoff:
-            raw = b"".join(mini_stream[s * mini_size:(s + 1) * mini_size] for s in chain(start, minifat))
-        else:
-            raw = read_big(start)
-        out[name] = raw[:size]
-    return out
-
-
-def _legacy_doc_to_text(file_path: Path) -> str:
-    """Text of a Word 97-2003 .doc file (piece table), tables kept as 'a | b' rows."""
-    import struct
-    streams = _read_cfb_streams(file_path.read_bytes(), ("WordDocument", "0Table", "1Table"))
-    wd = streams.get("WordDocument", b"")
-    if len(wd) < 0x200 or struct.unpack_from("<H", wd, 0)[0] != 0xA5EC:
-        raise ValueError("not a Word 97-2003 document")
-    flags = struct.unpack_from("<H", wd, 0x0A)[0]
-    if flags & 0x0100:
-        raise ValueError("the document is password-protected")
-    table = streams.get("1Table" if flags & 0x0200 else "0Table", b"")
-    csw = struct.unpack_from("<H", wd, 32)[0]
-    pos = 34 + csw * 2
-    cslw = struct.unpack_from("<H", wd, pos)[0]
-    pos += 2 + cslw * 4 + 2
-    fc_clx, lcb_clx = struct.unpack_from("<II", wd, pos + 33 * 8)
-    clx = table[fc_clx:fc_clx + lcb_clx]
-
-    i = 0
-    while i < len(clx) and clx[i] == 0x01:  # skip Prc blocks
-        i += 3 + struct.unpack_from("<h", clx, i + 1)[0]
-    if i >= len(clx) or clx[i] != 0x02:
-        raise ValueError("piece table not found")
-    lcb = struct.unpack_from("<I", clx, i + 1)[0]
-    plc = clx[i + 5:i + 5 + lcb]
-    n = (lcb - 4) // 12
-    cps = struct.unpack_from(f"<{n + 1}I", plc, 0)
-    pieces: List[str] = []
-    for k in range(n):
-        fc = struct.unpack_from("<I", plc, (n + 1) * 4 + k * 8 + 2)[0]
-        count = cps[k + 1] - cps[k]
-        if fc & 0x40000000:
-            off = (fc & ~0x40000000) // 2
-            pieces.append(wd[off:off + count].decode("cp1252", errors="replace"))
-        else:
-            pieces.append(wd[fc:fc + 2 * count].decode("utf-16-le", errors="replace"))
-    text = "".join(pieces)
-
-    # Field codes: drop the instruction (\x13 ... \x14), keep the displayed result.
-    text = re.sub(r"\x13[^\x13\x14\x15]*\x14", "", text)
-    text = re.sub(r"\x13[^\x13\x14\x15]*\x15", "", text)
-    text = text.replace("\x15", "")
-    text = text.replace("\x07\r\x07", "\x07\x07")
-    text = text.replace("\x07\x07", "\n").replace("\x07", " | ")
-    text = text.replace("\r", "\n").replace("\x0b", "\n").replace("\x0c", "\n")
-    text = text.replace("\x1e", "-").replace("\x1f", "").replace("\xa0", " ")
-    text = re.sub(r"[\x00-\x08\x0e-\x1f]", "", text)
-    text = re.sub(r"[ \t]+\n", "\n", text)
-    return re.sub(r"\n{3,}", "\n\n", text).strip()
-
-
-def _find_libreoffice() -> Optional[str]:
-    for name in ("soffice", "libreoffice"):
-        found = shutil.which(name)
-        if found:
-            return found
-    for base in (os.environ.get("ProgramFiles", ""), os.environ.get("ProgramFiles(x86)", "")):
-        if base:
-            cand = Path(base) / "LibreOffice" / "program" / "soffice.exe"
-            if cand.exists():
-                return str(cand)
-    if sys.platform == "darwin":
-        cand = Path("/Applications/LibreOffice.app/Contents/MacOS/soffice")
-        if cand.exists():
-            return str(cand)
-    return None
-
-
-def _convert_with_libreoffice(file_path: Path, target_ext: str, workdir: Path) -> Optional[Path]:
-    """Converts .doc -> .docx or .xls -> .xlsx with a headless LibreOffice, if installed."""
-    soffice = _find_libreoffice()
-    if not soffice:
-        return None
-    import subprocess
-    src = workdir / ("input" + file_path.suffix.lower())
-    shutil.copy2(file_path, src)
-    profile = (workdir / "lo_profile").resolve().as_uri()
-    try:
-        subprocess.run(
-            [soffice, f"-env:UserInstallation={profile}", "--headless", "--norestore",
-             "--convert-to", target_ext.lstrip("."), "--outdir", str(workdir), str(src)],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=180, check=False,
-        )
-    except Exception:
-        return None
-    out = workdir / ("input" + target_ext)
-    return out if out.exists() and out.stat().st_size > 0 else None
-
-
-def _xlsx_to_text(file_path: Path) -> str:
-    wb = openpyxl.load_workbook(file_path, data_only=True, read_only=True)
-    try:
-        lines = []
-        for ws in wb.worksheets:
-            lines.append(f"--- Sheet: {ws.title} ---")
-            for row in ws.iter_rows(values_only=True):
-                vals = [str(c) if c is not None else "" for c in row]
-                if any(v.strip() for v in vals):
-                    lines.append(" | ".join(vals).rstrip(" |"))
-        return "\n".join(lines)
-    finally:
-        wb.close()
-
-
-def _document_to_text_uncached(file_path: Path) -> str:
-    ext = file_path.suffix.lower()
-    if ext == ".docx":
-        return _docx_to_text_and_images(file_path)[0]
-    if ext in (".xlsx", ".xlsm"):
-        return _xlsx_to_text(file_path)
-    if ext in (".txt", ".csv"):
-        return file_path.read_text(encoding="utf-8", errors="replace")
-    if ext == ".doc":
-        problems: List[str] = []
-        try:
-            text = _legacy_doc_to_text(file_path)
-            if len(text.strip()) >= 20:
-                return text
-            problems.append("built-in reader found no text")
-        except Exception as e:
-            problems.append(f"built-in reader: {e}")
-        with tempfile.TemporaryDirectory() as tmp:
-            converted = _convert_with_libreoffice(file_path, ".docx", Path(tmp))
-            if converted:
-                return _docx_to_text_and_images(converted)[0]
-        for tool in ("antiword", "catdoc"):
-            exe = shutil.which(tool)
-            if exe:
-                import subprocess
-                res = subprocess.run([exe, str(file_path)], capture_output=True, timeout=120)
-                if res.returncode == 0 and res.stdout.strip():
-                    return res.stdout.decode("utf-8", errors="replace")
-        raise ValueError("; ".join(problems) + ". Open it in Word/LibreOffice and save it as .docx")
-    if ext == ".xls":
-        with tempfile.TemporaryDirectory() as tmp:
-            converted = _convert_with_libreoffice(file_path, ".xlsx", Path(tmp))
-            if converted:
-                return _xlsx_to_text(converted)
-        raise ValueError("legacy .xls needs LibreOffice installed, or save it as .xlsx")
-    raise ValueError("no text reader for this file type")
-
-
-def extract_text_from_non_pdf(file_path: Path, max_chars: int = 120000) -> str:
-    """Readable text of any supported non-PDF document (cached by file hash in the PDF text cache)."""
-    ext = file_path.suffix.lower()
-    if ext == ".pdf":
-        return extract_text_from_pdf(file_path, max_chars=max_chars)
-    if ext in (".png", ".jpg", ".jpeg", ".tif", ".tiff"):
-        return f"[Image file '{file_path.name}' cannot be sent as text]"
-    cache_file: Optional[Path] = None
-    try:
-        cache_file = PDF_CACHE_DIR / f"{_compute_file_sha256(file_path)}_{ext.lstrip('.')}_{DOC_TEXT_CACHE_VERSION}.txt"
-        if cache_file.exists() and cache_file.stat().st_size > 0:
-            return cache_file.read_text(encoding="utf-8", errors="replace")[:max_chars]
-    except Exception:
-        cache_file = None
-    try:
-        text = _document_to_text_uncached(file_path)
-    except Exception as e:
-        return f"[Could not extract text from '{file_path.name}': {e}]"
-    if cache_file is not None and text.strip():
-        try:
-            PDF_CACHE_DIR.mkdir(parents=True, exist_ok=True)
-            tmp_c = cache_file.with_suffix(".txt.tmp")
-            tmp_c.write_text(text, encoding="utf-8")
-            os.replace(tmp_c, cache_file)
-        except OSError:
-            pass
-    if len(text) > max_chars:
-        return text[:max_chars] + f"\n[... truncated: '{file_path.name}' is longer than {max_chars:,} characters]"
-    return text
-
-
-def document_as_text_part(file_path: Path) -> str:
-    return f"[Attached document converted to text: {file_path.name}]\n{extract_text_from_non_pdf(file_path)}"
-
-
-# ---------------------------------------------------------------------------
-# Figures embedded in Word supplements: extracted, converted to PNG/JPEG
-# (TIFF/GIF/BMP via Qt, EMF/WMF via LibreOffice), and sent to the AI as images
-# labelled "Image N" to match the [Image N] markers in the document text.
-# ---------------------------------------------------------------------------
-
-MAX_IMAGES_PER_DOCUMENT = 40
-MAX_IMAGES_PER_REQUEST = 90
-MAX_IMAGE_SIDE_PX = 1600
-MIN_IMAGE_BYTES = 3000
-DOC_IMAGE_CACHE_VERSION = "v3"
-_A_BLIP = "{http://schemas.openxmlformats.org/drawingml/2006/main}blip"
-_V_IMAGEDATA = "{urn:schemas-microsoft-com:vml}imagedata"
-_R_NS = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}"
-_RELS_NS = "{http://schemas.openxmlformats.org/package/2006/relationships}"
-
-
-def _docx_relationships(zf: zipfile.ZipFile) -> Dict[str, str]:
-    """rId -> path inside the .docx zip (internal targets only)."""
-    import posixpath
-    try:
-        root = ET.fromstring(zf.read("word/_rels/document.xml.rels"))
-    except Exception:
-        return {}
-    rels: Dict[str, str] = {}
-    for rel in root.findall(f"{_RELS_NS}Relationship"):
-        if rel.get("TargetMode") == "External":
-            continue
-        target = rel.get("Target") or ""
-        path = target.lstrip("/") if target.startswith("/") else posixpath.normpath(posixpath.join("word", target))
-        rels[rel.get("Id") or ""] = path
-    return rels
-
-
-def _docx_to_text_and_images(file_path: Path) -> Tuple[str, List[str]]:
-    """Text with [Image N] markers where pictures appear, plus the zip paths of those pictures in order."""
-    with zipfile.ZipFile(file_path) as zf:
-        rels = _docx_relationships(zf)
-    order: List[str] = []
-    text = _docx_xml_to_text(read_docx_xml_safely(file_path), rels=rels, image_order=order)
-    return text, order
-
-
-def _qt_image_module() -> Any:
-    try:
-        from PySide6 import QtCore, QtGui  # installed with ALDET's interface
-        return QtCore, QtGui
-    except Exception:
-        return None
-
-
-def _autocrop_white(img: Any, QtCore: Any, QtGui: Any) -> Any:
-    """Trims the blank page around a vector drawing rendered by LibreOffice."""
-    gray = img.convertToFormat(QtGui.QImage.Format_Grayscale8)
-    w, h, bpl = gray.width(), gray.height(), gray.bytesPerLine()
-    data = bytes(gray.constBits())[:bpl * h]
-    top, bottom, left, right = None, None, w, 0
-    for y in range(h):
-        row = data[y * bpl:y * bpl + w]
-        stripped_l = row.lstrip(b"\xff")
-        if not stripped_l:
-            continue
-        if top is None:
-            top = y
-        bottom = y
-        left = min(left, w - len(stripped_l))
-        right = max(right, len(row.rstrip(b"\xff")))
-    if top is None:
-        return img
-    pad = 12
-    x0, y0 = max(0, left - pad), max(0, top - pad)
-    x1, y1 = min(w, right + pad), min(h, bottom + 1 + pad)
-    return img.copy(QtCore.QRect(x0, y0, x1 - x0, y1 - y0))
-
-
-def _encode_image(data: bytes, ext: str, crop: bool = False) -> Optional[Tuple[bytes, str]]:
-    """Returns (bytes, mime) as PNG/JPEG no larger than MAX_IMAGE_SIDE_PX, or None if unreadable."""
-    ext = ext.lower()
-    qt = _qt_image_module()
-    if qt is None:
-        if ext == ".png":
-            return data, "image/png"
-        if ext in (".jpg", ".jpeg"):
-            return data, "image/jpeg"
-        return None
-    QtCore, QtGui = qt
-    img = QtGui.QImage.fromData(data)
-    if img.isNull():
-        return None
-    if crop:
-        img = _autocrop_white(img, QtCore, QtGui)
-    small_enough = max(img.width(), img.height()) <= MAX_IMAGE_SIDE_PX
-    if not crop and small_enough and len(data) <= 1024 * 1024:
-        if ext == ".png":
-            return data, "image/png"
-        if ext in (".jpg", ".jpeg"):
-            return data, "image/jpeg"
-    if not small_enough:
-        img = img.scaled(MAX_IMAGE_SIDE_PX, MAX_IMAGE_SIDE_PX, QtCore.Qt.KeepAspectRatio, QtCore.Qt.SmoothTransformation)
-    buf = QtCore.QBuffer()
-    buf.open(QtCore.QIODevice.WriteOnly)
-    if ext in (".jpg", ".jpeg") or (not img.hasAlphaChannel() and ext in (".tif", ".tiff", ".bmp")):
-        img.convertToFormat(QtGui.QImage.Format_RGB888).save(buf, "JPEG", 88)
-        mime = "image/jpeg"
-    else:
-        img.save(buf, "PNG")
-        mime = "image/png"
-    out = bytes(buf.data())
-    buf.close()
-    if mime == "image/png" and len(out) > 1024 * 1024:
-        # Large photo-like PNGs (micrographs, photos): JPEG is ~5-10x smaller at no visible cost.
-        buf = QtCore.QBuffer()
-        buf.open(QtCore.QIODevice.WriteOnly)
-        img.convertToFormat(QtGui.QImage.Format_RGB888).save(buf, "JPEG", 88)
-        jpeg = bytes(buf.data())
-        buf.close()
-        if jpeg and len(jpeg) < len(out):
-            out, mime = jpeg, "image/jpeg"
-    return (out, mime) if out else None
-
-
-def _drawing_box(png: bytes) -> Optional[Tuple[int, int, int, int]]:
-    """(page_w, page_h, drawing_w, drawing_h) of a LibreOffice page render, or None."""
-    qt = _qt_image_module()
-    if qt is None:
-        return None
-    QtCore, QtGui = qt
-    img = QtGui.QImage.fromData(png)
-    if img.isNull():
-        return None
-    cropped = _autocrop_white(img, QtCore, QtGui)
-    return img.width(), img.height(), cropped.width(), cropped.height()
-
-
-def _render_vector_images(items: List[Tuple[int, bytes, str]]) -> Dict[int, bytes]:
-    """EMF/WMF -> PNG with a headless LibreOffice.
-
-    LibreOffice draws the picture at its nominal size on a whole page, so charts
-    pasted small into Word come out unreadable (~150 px). After a first render we
-    measure the drawing and render small ones again at 2-6x before cropping.
-    """
-    soffice = _find_libreoffice()
-    if not soffice or not items:
-        return {}
-    import subprocess
-    out: Dict[int, bytes] = {}
-    with tempfile.TemporaryDirectory() as tmp:
-        tmp_p = Path(tmp)
-        profile = f"-env:UserInstallation={(tmp_p / 'lo_profile').resolve().as_uri()}"
-        inputs: Dict[int, str] = {}
-        for idx, data, ext in items:
-            src = tmp_p / f"img{idx}{ext}"
-            src.write_bytes(data)
-            inputs[idx] = str(src)
-
-        def convert(target: str, outdir: Path, files: List[str]) -> None:
-            subprocess.run(
-                [soffice, profile, "--headless", "--norestore", "--convert-to", target,
-                 "--outdir", str(outdir)] + files,
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=300, check=False,
-            )
-
-        try:
-            convert("png", tmp_p / "png", list(inputs.values()))
-        except Exception:
-            return {}
-        groups: Dict[Tuple[int, int, int], List[int]] = {}
-        for idx in inputs:
-            png = tmp_p / "png" / f"img{idx}.png"
-            if not png.exists() or png.stat().st_size == 0:
-                continue
-            out[idx] = png.read_bytes()
-            box = _drawing_box(out[idx])
-            if not box:
-                continue
-            page_w, page_h, draw_w, draw_h = box
-            longest = max(draw_w, draw_h)
-            if longest >= 900:
-                continue
-            factor = min(6, max(2, -(-1400 // max(longest, 1))))
-            groups.setdefault((page_w * factor, page_h * factor, factor), []).append(idx)
-        for (width, height, factor), idxs in groups.items():
-            target = ('png:draw_png_Export:{"PixelWidth":{"type":"long","value":"%d"},'
-                      '"PixelHeight":{"type":"long","value":"%d"}}' % (width, height))
-            outdir = tmp_p / f"png_x{factor}"
-            try:
-                convert(target, outdir, [inputs[i] for i in idxs])
-            except Exception:
-                continue
-            for idx in idxs:
-                png = outdir / f"img{idx}.png"
-                if png.exists() and png.stat().st_size > 0:
-                    out[idx] = png.read_bytes()
-    return out
-
-
-def _collect_docx_images(docx_path: Path) -> Tuple[List[Dict[str, Any]], List[str]]:
-    """Images of a .docx in reading order. Returns (images, notes about skipped ones)."""
-    notes: List[str] = []
-    try:
-        _text, order = _docx_to_text_and_images(docx_path)
-        with zipfile.ZipFile(docx_path) as zf:
-            names = set(zf.namelist())
-            raw: List[Tuple[int, str, bytes]] = []
-            for n, path in enumerate(order, 1):
-                if path in names and zf.getinfo(path).file_size <= 40 * 1024 * 1024:
-                    raw.append((n, path, zf.read(path)))
-    except Exception as e:
-        return [], [f"figures could not be read ({e})"]
-
-    vector = [(n, data, Path(path).suffix.lower()) for n, path, data in raw
-              if Path(path).suffix.lower() in (".emf", ".wmf", ".emz", ".wmz")]
-    rendered = _render_vector_images(vector)
-    if vector and not rendered:
-        notes.append(f"{len(vector)} vector drawing(s) (EMF/WMF) skipped — install LibreOffice to include them")
-
-    images: List[Dict[str, Any]] = []
-    seen = set()
-    for n, path, data in raw:
-        ext = Path(path).suffix.lower()
-        if ext in (".emf", ".wmf", ".emz", ".wmz"):
-            if n not in rendered:
-                continue
-            encoded = _encode_image(rendered[n], ".png", crop=True)
-        else:
-            if len(data) < MIN_IMAGE_BYTES:
-                continue  # icons, bullets, logos
-            encoded = _encode_image(data, ext)
-        if not encoded:
-            notes.append(f"Image {n} ({Path(path).name}) has an unsupported format")
-            continue
-        digest = hashlib.sha1(encoded[0]).hexdigest()
-        if digest in seen:
-            continue
-        seen.add(digest)
-        images.append({"number": n, "source": Path(path).name, "data": encoded[0], "mime": encoded[1]})
-    if len(images) > MAX_IMAGES_PER_DOCUMENT:
-        notes.append(f"only the first {MAX_IMAGES_PER_DOCUMENT} of {len(images)} figures are sent")
-        images = images[:MAX_IMAGES_PER_DOCUMENT]
-    return images, notes
-
-
-def extract_document_images(file_path: Path) -> Tuple[List[Dict[str, Any]], List[str]]:
-    """Figures embedded in a Word file (.docx; .doc through LibreOffice). Cached by file hash."""
-    if not (EXTRACT_FROM_FIGURES or EXTRACT_FROM_CHARTS):
-        return [], []
-    ext = file_path.suffix.lower()
-    if ext not in (".docx", ".doc"):
-        return [], []
-    cache_dir: Optional[Path] = None
-    try:
-        cache_dir = PDF_CACHE_DIR / f"{_compute_file_sha256(file_path)}_figures_{DOC_IMAGE_CACHE_VERSION}"
-        manifest = cache_dir / "manifest.json"
-        if manifest.exists():
-            meta = json.loads(manifest.read_text(encoding="utf-8"))
-            imgs = [dict(m, data=(cache_dir / m["file"]).read_bytes()) for m in meta.get("images", [])]
-            return imgs, meta.get("notes", [])
-    except Exception:
-        cache_dir = None
-
-    if ext == ".docx":
-        images, notes = _collect_docx_images(file_path)
-    else:
-        with tempfile.TemporaryDirectory() as tmp:
-            converted = _convert_with_libreoffice(file_path, ".docx", Path(tmp))
-            if converted:
-                images, notes = _collect_docx_images(converted)
-            else:
-                images, notes = [], ["figures inside .doc files need LibreOffice (or save the file as .docx)"]
-
-    if cache_dir is not None:
-        try:
-            cache_dir.mkdir(parents=True, exist_ok=True)
-            entries = []
-            for img in images:
-                fname = f"image{img['number']}.{'png' if img['mime'] == 'image/png' else 'jpg'}"
-                (cache_dir / fname).write_bytes(img["data"])
-                entries.append({k: v for k, v in img.items() if k != "data"} | {"file": fname})
-            (cache_dir / "manifest.json").write_text(json.dumps({"images": entries, "notes": notes}), encoding="utf-8")
-        except Exception:
-            pass
-    return images, notes
-
-
-def document_parts_with_figures(file_path: Path) -> Tuple[str, List[Dict[str, Any]]]:
-    """(text part, figure images) for a non-PDF document."""
-    text = document_as_text_part(file_path)
-    images, notes = extract_document_images(file_path)
-    if images:
-        text += (f"\n[{len(images)} figure image(s) from '{file_path.name}' are attached right after this text. "
-                 f"Each is labelled 'Image N' and matches the [Image N] marker where it appears in the text above. "
-                 f"Read them like the figures of a PDF (record Table_Figure as the figure caption/number when available).]")
-    for note in notes:
-        text += f"\n[Note: {note}]"
-    return text, images
-
-
-def figure_label(file_path: Path, img: Dict[str, Any]) -> str:
-    return f"[Image {img['number']} from '{file_path.name}' ({img['source']})]"
-
-
-def build_batch_instruction(batch: List[Tuple[Path, List[Path]]], system_prompt: str, include_system_prompt: bool = True) -> str:
-    packages_lines: List[str] = []
-    total_files = 0
-    for pkg_idx, (main_path, supplement_paths) in enumerate(batch, 1):
-        total_files += 1 + len(supplement_paths)
-        clean_main = sanitize_filename_for_upload(main_path.name)
-        supp_str = "; ".join([s.name for s in supplement_paths]) if supplement_paths else "None provided"
-        packages_lines.append(
-            f"PACKAGE {pkg_idx}:\n"
-            f"  - Main Article (exact filename to record in JSON): '{main_path.name}' (attached as: '{clean_main}')\n"
-            f"  - Linked Supplementary Files: '{supp_str}'"
-        )
-    custom_rules_block = ""
-    if CUSTOM_VALIDATION_RULES:
-        custom_rules_block = "\n5. PROTOCOL-SPECIFIC VALIDATION RULES:\n" + "\n".join(f"   - {r}" for r in CUSTOM_VALIDATION_RULES) + "\n"
-
-    prefix = f"{system_prompt}\n\n--------------------------------------------------------------------------------\n" if include_system_prompt else ""
-    return f"""{prefix}MULTI-DOCUMENT BATCH STRUCTURE & CRITICAL EXTRACTION CHECKLIST:
-You have been provided {total_files} attached file(s) corresponding to {len(batch)} article package(s):
-
-{chr(10).join(packages_lines)}
-
-MANDATORY RULES FOR COMPLETE READING WITHOUT SKIPPING ANY DOCUMENT OR RECORD:
-1. COMPLETE READING: Read ALL {total_files} attached document(s) in full (main articles + all supplements) and extract ALL {len(batch)} package(s) completely without omitting any article, supplement, or record.
-2. EXACT SOURCE FILE ATTRIBUTION:
-   - In 'Screening': create rows for the Main Article and every Supplementary File of EACH package.
-   - In 'Database': on every extracted record row, set 'Source_File' to the exact Main Article filename and 'Supplements_Consulted' to its linked supplements.
-   - In 'Evidence': set 'Filename' to the exact filename where each value was found.
-3. SCREENING & SCOPE: Papers that are Reviews, Duplicates, or Out of scope must be tagged accordingly in 'Screening' and must NOT generate rows in 'Database'.
-4. MISSING VALUES & PURE NUMBERS: Strictly use "NaN" for all unavailable values (never leave blank, null, or 0 for unreported data).{custom_rules_block}
-{JSON_SCHEMA_INSTRUCTION}
+ALDET extraction job
+Domain: {domain}
+Generated automatically from: {prompt}
+
+Only the settings of this extraction (prompt, columns, AI model and limits) are here.
+The extraction engine is ALDET's _internal/src/extractor/engine.py.
 """
 
-
-_GEMINI_PROMPT_CACHE: Dict[Tuple[str, str], Optional[str]] = {}
-
-
-def _get_gemini_prompt_cache_name(client: Any, model: str, system_prompt: str) -> Optional[str]:
-    """Creates/reuses a Gemini explicit context cache for the fixed protocol when supported."""
-    if not system_prompt or len(system_prompt) < 4200:
-        return None
-    cache_key = (model, hashlib.sha256(system_prompt.encode("utf-8", errors="ignore")).hexdigest()[:16])
-    if cache_key in _GEMINI_PROMPT_CACHE:
-        return _GEMINI_PROMPT_CACHE[cache_key]
-    try:
-        cached = client.caches.create(
-            model=model,
-            config=types.CreateCachedContentConfig(
-                system_instruction=system_prompt,
-                ttl="3600s",
-            ),
-        )
-        cname = getattr(cached, "name", None)
-        _GEMINI_PROMPT_CACHE[cache_key] = cname
-        if cname:
-            _log_ok(f"Gemini Context Cache active for protocol ({model})")
-        return cname
-    except Exception:
-        _GEMINI_PROMPT_CACHE[cache_key] = None
-        return None
-
-
-def _gemini_add_document(client: Any, fpath: Path, content_parts: List[Any], uploaded_files: List[Any]) -> None:
-    """Adds a Word/Excel/text document as text, followed by its embedded figures as uploaded images."""
-    doc_text, figures = document_parts_with_figures(fpath)
-    content_parts.append(doc_text)
-    if not figures:
-        return
-    _log_step("Step 1/3 · Figures", f"{len(figures)} figure(s) from {sanitize_filename_for_upload(fpath.name)}")
-    with tempfile.TemporaryDirectory() as tmp:
-        for img in figures:
-            img_path = Path(tmp) / f"{sanitize_filename_for_upload(fpath.stem)[:60]}_image{img['number']}.{'png' if img['mime'] == 'image/png' else 'jpg'}"
-            img_path.write_bytes(img["data"])
-            try:
-                up = upload_file_safely(client, img_path)
-            except Exception as e:
-                cat, detail = describe_api_error(e)
-                _log_warn(f"Skipped figure {img['number']} of '{fpath.name}' ({cat})", detail)
-                continue
-            uploaded_files.append(up)
-            content_parts.append(figure_label(fpath, img))
-            content_parts.append(up)
-
-
-def retry_after_api_error(err: Any, attempt: int, max_retries: int, err_text: str = "", retry_after: Optional[str] = None) -> bool:
-    """Records an API error; waits with exponential backoff and returns True if another attempt is left."""
-    global LAST_API_ERROR
-    cat, detail = describe_api_error(err)
-    LAST_API_ERROR = f"{cat}: {detail}"
-    if attempt < max_retries - 1:
-        wait_s = compute_backoff_seconds(err_text or str(err), attempt, retry_after_header=retry_after)
-        _log_warn(f"{cat} (Attempt {attempt + 1}/{max_retries})", f"{detail} Exponential backoff: {wait_s:.1f}s...")
-        time.sleep(wait_s)
-        return True
-    _log_err(f"{cat} — failed after {max_retries} attempts", detail)
-    return False
-
-
-def process_batch_with_gemini(client: Any, model: str, batch: List[Tuple[Path, List[Path]]], system_prompt: str, rate_limiter: RateLimiter, max_retries: int = 4, extra_instruction: str = "") -> Optional[Dict[str, Any]]:
-    global LAST_API_ERROR
-    uploaded_files = []
-    content_parts: List[Any] = []
-    try:
-        for pkg_idx, (main_path, supplement_paths) in enumerate(batch, 1):
-            clean_main = sanitize_filename_for_upload(main_path.name)
-            if main_path.suffix.lower() in NATIVE_UPLOAD_EXTENSIONS:
-                _log_step(f"Step 1/3 · Uploading ({pkg_idx}/{len(batch)})", f"{clean_main}")
-                try:
-                    up = upload_file_safely(client, main_path)
-                    uploaded_files.append(up)
-                    content_parts.append(up)
-                except Exception as e:
-                    cat, detail = describe_api_error(e)
-                    LAST_API_ERROR = f"Upload failed ({cat}): {detail}"
-                    _log_err(f"Could not upload '{clean_main}' — {cat}", detail)
-                    return None
-            else:
-                _log_step(f"Step 1/3 · Reading ({pkg_idx}/{len(batch)})", f"{clean_main} (converted to text)")
-                _gemini_add_document(client, main_path, content_parts, uploaded_files)
-            for s_path in supplement_paths:
-                clean_supp = sanitize_filename_for_upload(s_path.name)
-                if s_path.suffix.lower() not in NATIVE_UPLOAD_EXTENSIONS:
-                    _log_step("Step 1/3 · Supplement", f"{clean_supp} (converted to text)")
-                    _gemini_add_document(client, s_path, content_parts, uploaded_files)
-                    continue
-                _log_step("Step 1/3 · Supplement", f"{clean_supp}")
-                try:
-                    up = upload_file_safely(client, s_path)
-                    uploaded_files.append(up)
-                    content_parts.append(up)
-                except Exception as e:
-                    cat, detail = describe_api_error(e)
-                    _log_warn(f"Skipped supplement '{clean_supp}' ({cat})", f"{detail} Continuing with main article...")
-
-        batch_instruction = build_batch_instruction(batch, system_prompt, include_system_prompt=False) + extra_instruction
-        call_contents = content_parts + [batch_instruction]
-        out_tokens = MAX_OUTPUT_TOKENS
-        est_tokens = estimate_batch_tokens(batch, system_prompt + "\n" + batch_instruction)
-        cache_name = _get_gemini_prompt_cache_name(client, model, system_prompt)
-
-        for attempt in range(max_retries):
-            if PAUSE_REQUESTED or not rate_limiter.can_make_request():
-                return None
-            rate_limiter.wait_for_slot(estimated_tokens=est_tokens)
-            _log_step(
-                "Step 2/3 · AI Reading",
-                f"{_accent(model)} analyzing {sum(1 + len(sp) for _m, sp in batch)} file(s) {_dim(f'(Attempt {attempt + 1}/{max_retries})')}"
-            )
-            try:
-                rate_limiter.record_request(estimated_tokens=est_tokens)
-                start_gen_t = time.monotonic()
-                chunks_text: List[str] = []
-                chars_received = 0
-                last_print = start_gen_t
-                last_usage = None
-                finish_reason = ""
-
-                gen_cfg_kwargs: Dict[str, Any] = {
-                    "response_mime_type": "application/json",
-                    "temperature": 0.0,
-                    "max_output_tokens": out_tokens,
-                }
-                if cache_name:
-                    gen_cfg_kwargs["cached_content"] = cache_name
-                else:
-                    gen_cfg_kwargs["system_instruction"] = system_prompt
-
-                response_stream = client.models.generate_content_stream(
-                    model=model,
-                    contents=call_contents,
-                    config=types.GenerateContentConfig(**gen_cfg_kwargs),
-                )
-                for chunk in response_stream:
-                    ct = getattr(chunk, "text", None)
-                    if ct:
-                        chunks_text.append(ct)
-                        chars_received += len(ct)
-                    u = getattr(chunk, "usage_metadata", None)
-                    if u:
-                        last_usage = u
-                    for cand in (getattr(chunk, "candidates", None) or []):
-                        fr = getattr(cand, "finish_reason", None)
-                        if fr:
-                            finish_reason = str(getattr(fr, "name", fr))
-                    now_t = time.monotonic()
-                    if now_t - last_print >= 4.0:
-                        print(f"      {_dim(f'↳ Streaming extracted data: {chars_received / 1024.0:.1f} KB ({now_t - start_gen_t:.0f}s elapsed)...')}", flush=True)
-                        last_print = now_t
-
-                elapsed_gen = time.monotonic() - start_gen_t
-                rate_limiter.record_request_duration(elapsed_gen)
-                if last_usage:
-                    actual_total = getattr(last_usage, "total_token_count", 0) or 0
-                    if actual_total > 0:
-                        rate_limiter.update_actual_tokens(actual_total, est_tokens)
-                truncated = "MAX_TOKENS" in finish_reason.upper()
-                parsed = parse_model_output("".join(chunks_text), truncated)
-                if parsed is None:
-                    raise ValueError(f"Unterminated/invalid JSON response (finish_reason={finish_reason or 'unknown'})")
-                thoughts = getattr(last_usage, "thoughts_token_count", 0) if last_usage else 0
-                think_note = f" · thinking: {thoughts:,} tok" if thoughts else ""
-                _log_ok(f"AI response received ({chars_received / 1024.0:.1f} KB in {elapsed_gen:.1f}s{think_note})")
-                return parsed
-            except APIError as e:
-                rate_limiter.record_request_duration(time.monotonic() - start_gen_t)
-                err_msg = str(e)
-                cat, detail = describe_api_error(err_msg)
-                LAST_API_ERROR = f"{cat}: {detail}"
-                if cache_name and ("cachedcontent" in err_msg.lower() or "cached_content" in err_msg.lower() or "not found" in err_msg.lower()):
-                    cache_name = None
-                    _GEMINI_PROMPT_CACHE.pop(
-                        (model, hashlib.sha256(system_prompt.encode("utf-8", errors="ignore")).hexdigest()[:16]),
-                        None,
-                    )
-                    continue
-                if out_tokens > FALLBACK_OUTPUT_TOKENS and any(k in err_msg.lower() for k in ("max_output_tokens", "maxoutputtokens", "max output tokens")):
-                    out_tokens = FALLBACK_OUTPUT_TOKENS
-                    _log_warn(f"'{model}' rejected {MAX_OUTPUT_TOKENS:,} output tokens", f"Retrying with {out_tokens:,}.")
-                    continue
-                if any(k in err_msg for k in ["Generate Content API requests per day", "PerDay", "requests_per_day"]):
-                    EXHAUSTED_MODELS.add(model)
-                    _log_warn(f"Daily Quota Reached for '{model}'", "This model hit its daily limit. ALDET will try your next backup model if configured.")
-                    return None
-                if not retry_after_api_error(err_msg, attempt, max_retries):
-                    return None
-            except Exception as e:
-                rate_limiter.record_request_duration(time.monotonic() - start_gen_t)
-                if len(batch) > 1 and any(k in str(e).lower() for k in ["timeout", "timed out", "unterminated", "eof"]):
-                    cat, detail = describe_api_error(e)
-                    LAST_API_ERROR = f"{cat}: {detail}"
-                    _log_warn(f"{cat} on multi-article batch", "Will split and retry each article individually for reliability.")
-                    return None
-                if not retry_after_api_error(e, attempt, max_retries):
-                    return None
-        return None
-    finally:
-        for up in uploaded_files:
-            try:
-                client.files.delete(name=up.name)
-            except Exception:
-                pass
-
-
-def iter_document_parts(batch: List[Tuple[Path, List[Path]]], text_only: bool = False):
-    """Provider-neutral content of a batch, file by file:
-    ("text", text) | ("pdf", label, filename, base64) | ("image", label, mime, base64).
-    text_only sends every file as extracted text (for endpoints without file support)."""
-    image_count = 0
-    for main_path, supps in batch:
-        for fpath in [main_path] + supps:
-            ext = fpath.suffix.lower()
-            if text_only:
-                yield ("text", document_as_text_part(fpath))
-            elif ext == ".pdf":
-                yield ("pdf", f"[Attached PDF: {fpath.name}]", fpath.name, base64.b64encode(fpath.read_bytes()).decode("ascii"))
-            elif ext in (".png", ".jpg", ".jpeg"):
-                yield ("image", f"[Attached Image: {fpath.name}]", SUPPORTED_EXTENSIONS[ext], base64.b64encode(fpath.read_bytes()).decode("ascii"))
-            else:
-                doc_text, figures = document_parts_with_figures(fpath)
-                yield ("text", doc_text)
-                for img in figures:
-                    if image_count >= MAX_IMAGES_PER_REQUEST:
-                        yield ("text", f"[Further figures of '{fpath.name}' omitted: per-request image limit reached]")
-                        break
-                    image_count += 1
-                    yield ("image", figure_label(fpath, img), img["mime"], base64.b64encode(img["data"]).decode("ascii"))
-
-
-def process_batch_with_claude(api_key: str, model: str, batch: List[Tuple[Path, List[Path]]], system_prompt: str, rate_limiter: RateLimiter, timeout_sec: int = 300, max_retries: int = 4, extra_instruction: str = "") -> Optional[Dict[str, Any]]:
-    _log_step("Step 1/3 · Preparing", f"Encoding {len(batch)} article package(s) for Claude...")
-    batch_instruction = build_batch_instruction(batch, system_prompt, include_system_prompt=False) + extra_instruction
-    content_blocks: List[Dict[str, Any]] = []
-    for part in iter_document_parts(batch):
-        if part[0] == "text":
-            content_blocks.append({"type": "text", "text": part[1]})
-            continue
-        kind, label, detail, b64 = part
-        content_blocks.append({"type": "text", "text": label})
-        if kind == "pdf":
-            content_blocks.append({"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": b64}})
-        else:
-            content_blocks.append({"type": "image", "source": {"type": "base64", "media_type": detail, "data": b64}})
-    content_blocks.append({"type": "text", "text": batch_instruction})
-    est_tokens = estimate_batch_tokens(batch, system_prompt + "\n" + batch_instruction)
-
-    headers = {"x-api-key": api_key, "anthropic-version": "2023-06-01", "content-type": "application/json"}
-    use_prompt_cache = bool(system_prompt.strip())
-
-    for attempt in range(max_retries):
-        if PAUSE_REQUESTED or not rate_limiter.can_make_request():
-            return None
-        rate_limiter.wait_for_slot(estimated_tokens=est_tokens)
-        _log_step(
-            "Step 2/3 · AI Reading",
-            f"Claude {_accent(model)} analyzing {len(batch)} article(s) {_dim(f'(Attempt {attempt + 1}/{max_retries})')}"
-        )
-        payload: Dict[str, Any] = {
-            "model": model,
-            "max_tokens": min(MAX_OUTPUT_TOKENS, 16384),
-            "temperature": 0.0,
-            "messages": [{"role": "user", "content": content_blocks}],
-        }
-        if use_prompt_cache:
-            payload["system"] = [{"type": "text", "text": system_prompt, "cache_control": {"type": "ephemeral"}}]
-        elif system_prompt.strip():
-            payload["system"] = system_prompt
-        try:
-            start_gen_t = time.monotonic()
-            rate_limiter.record_request(estimated_tokens=est_tokens)
-            resp = requests.post("https://api.anthropic.com/v1/messages", headers=headers, json=payload, timeout=timeout_sec)
-            rate_limiter.record_request_duration(time.monotonic() - start_gen_t)
-            if resp.status_code == 400 and use_prompt_cache and "cache_control" in resp.text.lower():
-                use_prompt_cache = False
-                continue
-            if resp.status_code in (429, 500, 502, 503, 529):
-                if retry_after_api_error(f"HTTP {resp.status_code}", attempt, max_retries, resp.text, resp.headers.get("retry-after")):
-                    continue
-                return None
-            resp.raise_for_status()
-            body = resp.json()
-            usage = body.get("usage", {})
-            cache_read = usage.get("cache_read_input_tokens", 0) or 0
-            actual_tok = (
-                (usage.get("input_tokens", 0) or 0)
-                + (usage.get("output_tokens", 0) or 0)
-                + (usage.get("cache_creation_input_tokens", 0) or 0)
-                + cache_read
-            )
-            if actual_tok > 0:
-                rate_limiter.update_actual_tokens(actual_tok, est_tokens)
-            text_out = "".join(b.get("text", "") for b in body.get("content", []) if b.get("type") == "text")
-            parsed = parse_model_output(text_out, body.get("stop_reason") == "max_tokens")
-            if parsed is None:
-                raise ValueError(f"Unterminated/invalid JSON response (stop_reason={body.get('stop_reason')})")
-            cache_note = f" · cache hit: {cache_read:,} tok" if cache_read > 0 else ""
-            _log_ok(f"AI response received ({len(text_out) / 1024.0:.1f} KB in {time.monotonic() - start_gen_t:.1f}s{cache_note})")
-            return parsed
-        except Exception as e:
-            rate_limiter.record_request_duration(time.monotonic() - start_gen_t)
-            if not retry_after_api_error(e, attempt, max_retries):
-                return None
-    return None
-
-
-def process_batch_with_openai(api_key: str, model: str, batch: List[Tuple[Path, List[Path]]], system_prompt: str, rate_limiter: RateLimiter, base_url: str = "https://api.openai.com/v1", timeout_sec: int = 300, max_retries: int = 4, prefer_text_pdf: bool = False, extra_instruction: str = "") -> Optional[Dict[str, Any]]:
-    global LAST_API_ERROR
-    _log_step("Step 1/3 · Preparing", f"Preparing {len(batch)} article package(s)...")
-    full_instruction = build_batch_instruction(batch, system_prompt) + extra_instruction
-
-    def _build_blocks(use_text_pdf: bool) -> List[Dict[str, Any]]:
-        blocks: List[Dict[str, Any]] = []
-        for part in iter_document_parts(batch, text_only=use_text_pdf):
-            if part[0] == "text":
-                blocks.append({"type": "text", "text": part[1]})
-                continue
-            kind, label, detail, b64 = part
-            blocks.append({"type": "text", "text": label})
-            if kind == "pdf":
-                blocks.append({"type": "file", "file": {"filename": detail, "file_data": f"data:application/pdf;base64,{b64}"}})
-            else:
-                blocks.append({"type": "image_url", "image_url": {"url": f"data:{detail};base64,{b64}"}})
-        blocks.append({"type": "text", "text": full_instruction})
-        return blocks
-
-    use_text_mode = prefer_text_pdf
-    use_json_format = not any(k in model.lower() for k in ("o1", "o3", "o4", "reasoner", "reasoning", "r1", ":free"))
-    est_tokens = estimate_batch_tokens(batch, full_instruction)
-    endpoint = base_url.rstrip("/") + "/chat/completions"
-    headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
-
-    for attempt in range(max_retries):
-        if PAUSE_REQUESTED or not rate_limiter.can_make_request():
-            return None
-        rate_limiter.wait_for_slot(estimated_tokens=est_tokens)
-        _log_step(
-            "Step 2/3 · AI Reading",
-            f"{_accent(model)} analyzing {len(batch)} article(s) {_dim(f'(Attempt {attempt + 1}/{max_retries})')}"
-        )
-        payload: Dict[str, Any] = {"model": model, "messages": [{"role": "user", "content": _build_blocks(use_text_mode)}]}
-        if not any(k in model.lower() for k in ("o1", "o3", "o4", "reasoner", "reasoning", "r1")):
-            payload["temperature"] = 0.0
-        if use_json_format:
-            payload["response_format"] = {"type": "json_object"}
-        try:
-            start_gen_t = time.monotonic()
-            rate_limiter.record_request(estimated_tokens=est_tokens)
-            resp = requests.post(endpoint, headers=headers, json=payload, timeout=timeout_sec)
-            rate_limiter.record_request_duration(time.monotonic() - start_gen_t)
-            if resp.status_code in (400, 422):
-                if not use_text_mode:
-                    use_text_mode = True
-                    _log_warn("PDF Attachment Not Supported by Endpoint", "Automatically switching to extracted-text mode and retrying...")
-                    continue
-                if use_json_format:
-                    use_json_format = False
-                    _log_warn("JSON Mode Flag Not Supported by Model", "Retrying with standard prompt-enforced JSON output...")
-                    continue
-            if resp.status_code in (429, 500, 502, 503):
-                if resp.status_code == 429 and any(k in resp.text.lower() for k in ("per day", "daily", "rpd")):
-                    cat, detail = describe_api_error(f"HTTP {resp.status_code}")
-                    LAST_API_ERROR = f"{cat}: {detail}"
-                    EXHAUSTED_MODELS.add(model)
-                    _log_warn(f"Daily Quota Reached for '{model}'", "Rolling over to backup model if configured.")
-                    return None
-                if retry_after_api_error(f"HTTP {resp.status_code}", attempt, max_retries, resp.text, resp.headers.get("retry-after")):
-                    continue
-                return None
-            resp.raise_for_status()
-            body = resp.json()
-            actual_tok = body.get("usage", {}).get("total_tokens", 0) or 0
-            if actual_tok > 0:
-                rate_limiter.update_actual_tokens(actual_tok, est_tokens)
-            raw_txt = body["choices"][0]["message"]["content"]
-            parsed = parse_model_output(raw_txt, body["choices"][0].get("finish_reason") == "length")
-            if parsed is None:
-                raise ValueError(f"Unterminated/invalid JSON response (finish_reason={body['choices'][0].get('finish_reason')})")
-            _log_ok(f"AI response received ({len(raw_txt) / 1024.0:.1f} KB in {time.monotonic() - start_gen_t:.1f}s)")
-            return parsed
-        except Exception as e:
-            rate_limiter.record_request_duration(time.monotonic() - start_gen_t)
-            if not retry_after_api_error(e, attempt, max_retries):
-                return None
-    return None
-
-
-def process_batch(provider: str, api_key: str, gemini_client: Any, model: str, batch: List[Tuple[Path, List[Path]]], system_prompt: str, rate_limiter: RateLimiter, base_url: str = "", timeout_sec: int = 300, fallback_models: Optional[List[str]] = None, extra_instruction: str = "") -> Optional[Dict[str, Any]]:
-    global LAST_USED_MODEL
-    models_to_try = [model] + [m for m in (fallback_models or []) if m and m != model]
-    active_models = [m for m in models_to_try if m not in EXHAUSTED_MODELS]
-    if not active_models:
-        rate_limiter.state["requests_today"] = rate_limiter.daily_limit
-        rate_limiter.save_state()
-        return None
-    for idx, current_model in enumerate(active_models):
-        if PAUSE_REQUESTED:
-            return None
-        if idx > 0 or current_model != model:
-            _log_warn(f"Using Backup Model '{current_model}'", "Rolling over to a backup model with separate quota/capacity.")
-        if provider == "gemini":
-            result = process_batch_with_gemini(gemini_client, current_model, batch, system_prompt, rate_limiter, extra_instruction=extra_instruction)
-        elif provider == "claude":
-            result = process_batch_with_claude(api_key, current_model, batch, system_prompt, rate_limiter, timeout_sec=timeout_sec, extra_instruction=extra_instruction)
-        else:
-            url = base_url or PROVIDER_DEFAULT_URLS.get(provider, "https://api.openai.com/v1")
-            result = process_batch_with_openai(api_key, current_model, batch, system_prompt, rate_limiter, base_url=url, timeout_sec=timeout_sec, prefer_text_pdf=(provider in ("deepseek", "custom")), extra_instruction=extra_instruction)
-        if result is not None:
-            LAST_USED_MODEL = f"{provider} / {current_model}"
-            return result
-    if all(m in EXHAUSTED_MODELS for m in models_to_try):
-        rate_limiter.state["requests_today"] = rate_limiter.daily_limit
-        rate_limiter.save_state()
-    return None
-
-
-def is_missing_val(val: Any) -> bool:
-    if val is None:
-        return True
-    return str(val).strip() in ("", "NaN", "nan", "None", "null", "NULL", "N/A", "n/a", "-")
-
-
-def sanitize_record(record: Dict[str, Any], canonical_article_id: str, record_index: int) -> Dict[str, Any]:
-    cleaned: Dict[str, Any] = {}
-    for k, v in record.items():
-        k_clean = COLUMN_SYNONYM_MAP.get(k.strip(), k.strip())
-        v_norm = "NaN" if is_missing_val(v) else v
-        if k_clean not in cleaned or is_missing_val(cleaned[k_clean]):
-            cleaned[k_clean] = v_norm
-    for col in CANONICAL_HEADERS_DATABASE:
-        if col not in cleaned or is_missing_val(cleaned[col]):
-            cleaned[col] = "NaN"
-    cleaned["Article_ID"] = canonical_article_id
-    cleaned["Record_ID"] = f"{RECORD_ID_PREFIX}-{record_index:03d}"
-    for std_col in ("Standardized_Primary_Outcome", "Standardized_Outcome"):
-        if std_col in cleaned:
-            cleaned[std_col] = "NaN"
-    if "Outcome_Criterion" in cleaned:
-        cleaned["Outcome_Criterion"] = "NOT_DEFINED"
-    if "Verification_Status" in cleaned:
-        if is_missing_val(cleaned.get("Verification_Status")) or str(cleaned.get("Verification_Status")).upper() == "VERIFIED":
-            cleaned["Verification_Status"] = "PENDING_HUMAN"
-    return cleaned
-
-
-def safe_save_workbook(wb: openpyxl.Workbook, excel_path: Path, max_attempts: int = 8) -> None:
-    excel_path = Path(excel_path)
-    excel_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = excel_path.with_suffix(".tmp.xlsx")
-    for attempt in range(1, max_attempts + 1):
-        try:
-            wb.save(tmp_path)
-            os.replace(tmp_path, excel_path)
-            return
-        except PermissionError:
-            print(f"  [Excel Locked] Close '{excel_path.name}' in Excel/LibreOffice to save (Retry {attempt}/{max_attempts} in 5s)...", flush=True)
-            time.sleep(5.0)
-        except Exception:
-            if tmp_path.exists():
-                try:
-                    tmp_path.unlink()
-                except OSError:
-                    pass
-            raise
-    fallback_path = excel_path.with_name(f"{excel_path.stem}_unsaved_backup.xlsx")
-    wb.save(fallback_path)
-    print(f"  [Backup Saved] Saved batch safely to '{fallback_path.name}'.")
-
-
-def export_database_to_csv(excel_path: Path) -> Optional[Path]:
-    excel_path = Path(excel_path)
-    if not excel_path.exists():
-        return None
-    wb = None
-    try:
-        wb = openpyxl.load_workbook(excel_path, data_only=True, read_only=True)
-        if "Database" not in wb.sheetnames:
-            return None
-        ws = wb["Database"]
-        csv_path = excel_path.with_suffix(".csv")
-        with open(csv_path, "w", newline="", encoding="utf-8-sig") as f:
-            writer = csv.writer(f)
-            for row in ws.iter_rows(values_only=True):
-                writer.writerow(["" if v is None else sanitize_spreadsheet_cell(v) for v in row])
-        return csv_path
-    except Exception:
-        return None
-    finally:
-        if wb is not None:
-            try:
-                wb.close()
-            except Exception:
-                pass
-
-
-def update_summary_sheet(wb: openpyxl.Workbook) -> None:
-    if "Summary" in wb.sheetnames:
-        del wb["Summary"]
-    ws_sum = wb.create_sheet("Summary", index=0)
-
-    total_files, main_articles, supp_files = 0, 0, 0
-    cat_counts = {"Included": 0, "Review": 0, "Duplicate": 0, "Out of scope": 0, "Pending": 0}
-    model_counts: Dict[str, int] = {}
-    if "Screening" in wb.sheetnames:
-        ws_scr = wb["Screening"]
-        scr_hdrs = [c.value for c in ws_scr[1]] if ws_scr.max_row >= 1 else []
-        t_idx = scr_hdrs.index("Document_Type") + 1 if "Document_Type" in scr_hdrs else None
-        c_idx = scr_hdrs.index("Screening_Category") + 1 if "Screening_Category" in scr_hdrs else None
-        m_idx = scr_hdrs.index("Extraction_Model") + 1 if "Extraction_Model" in scr_hdrs else None
-        for r in range(2, ws_scr.max_row + 1):
-            total_files += 1
-            dtype = str(ws_scr.cell(r, t_idx).value or "") if t_idx else ""
-            cat = str(ws_scr.cell(r, c_idx).value or "").strip() if c_idx else ""
-            if "supplementary" in dtype.lower():
-                supp_files += 1
-            else:
-                main_articles += 1
-                if m_idx:
-                    m_val = str(ws_scr.cell(r, m_idx).value or "").strip()
-                    if m_val and not is_missing_val(m_val):
-                        model_counts[m_val] = model_counts.get(m_val, 0) + 1
-                for k in cat_counts:
-                    if cat.lower() == k.lower():
-                        cat_counts[k] += 1
-                        break
-
-    n_records = 0
-    col_stats: List[Tuple[str, int, int, float]] = []
-    if "Database" in wb.sheetnames:
-        ws_db = wb["Database"]
-        n_records = max(0, ws_db.max_row - 1)
-        if ws_db.max_row >= 1:
-            for ci, cell in enumerate(ws_db[1], 1):
-                cname = str(cell.value or "")
-                if not cname:
-                    continue
-                filled = sum(1 for r in range(2, ws_db.max_row + 1) if not is_missing_val(ws_db.cell(r, ci).value))
-                missing = n_records - filled
-                pct = round((filled / n_records) * 100.0, 1) if n_records > 0 else 0.0
-                col_stats.append((cname, filled, missing, pct))
-
-    audit_total, audit_verified, audit_divergent = 0, 0, 0
-    if "Audit" in wb.sheetnames:
-        ws_aud = wb["Audit"]
-        aud_hdrs = [c.value for c in ws_aud[1]] if ws_aud.max_row >= 1 else []
-        st_idx = aud_hdrs.index("Audit_Status") + 1 if "Audit_Status" in aud_hdrs else None
-        for r in range(2, ws_aud.max_row + 1):
-            audit_total += 1
-            st = str(ws_aud.cell(r, st_idx).value or "").strip().upper() if st_idx else ""
-            if st == "VERIFIED":
-                audit_verified += 1
-            elif st == "DIVERGENT":
-                audit_divergent += 1
-
-    models_summary = ", ".join(f"{m} ({cnt})" for m, cnt in sorted(model_counts.items(), key=lambda x: -x[1])) if model_counts else "Not recorded"
-    ws_sum.append(["Metric", "Value", "Notes", "Details"])
-    for row in [
-        ["Last Updated", datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"), "Automatic timestamp", ""],
-        ["AI Model(s) Used", models_summary, "Exact provider / model per extracted article", "Screening & Database"],
-        ["Total Files Screened", total_files, f"{main_articles} main article(s) + {supp_files} supplementary file(s)", "Screening sheet"],
-        ["Included Articles", cat_counts["Included"], "Primary studies included in Database", "PRISMA Included"],
-        ["Excluded - Review", cat_counts["Review"], "Reviews without original eligible data", "PRISMA Excluded"],
-        ["Excluded - Duplicate", cat_counts["Duplicate"], "Blocked automatically by DOI / Title", "PRISMA Duplicate"],
-        ["Excluded - Out of Scope", cat_counts["Out of scope"], "Outside protocol scope", "PRISMA Excluded"],
-        ["Pending Articles", cat_counts["Pending"], "Requires human eligibility review", "Screening sheet"],
-        ["Total Records Extracted", n_records, "Total rows in Database", "Database sheet"],
-        ["Human Audit Sample", audit_total, f"Verified: {audit_verified} | Divergent: {audit_divergent} | Pending: {max(0, audit_total - audit_verified - audit_divergent)}", "Audit sheet"],
-        ["", "", "", ""],
-        ["Column_Name", "Filled_Rows", "Missing_NaN_Rows", "Completeness (%)"],
-    ]:
-        ws_sum.append(row)
-    for cname, filled, missing, pct in col_stats:
-        ws_sum.append([cname, filled, missing, pct])
-
-
-def style_workbook(wb: openpyxl.Workbook) -> None:
-    thin_side = Side(style="thin", color="D9E1F2")
-    hdr_bottom = Side(style="medium", color="112B44")
-    cell_border = Border(left=thin_side, right=thin_side, top=thin_side, bottom=thin_side)
-    hdr_border = Border(left=thin_side, right=thin_side, top=thin_side, bottom=hdr_bottom)
-
-    header_font = Font(name="Calibri", size=10.5, bold=True, color="FFFFFF")
-    body_font = Font(name="Calibri", size=10, color="1F2937")
-    nan_font = Font(name="Calibri", size=10, italic=True, color="9CA3AF")
-    id_font = Font(name="Calibri", size=10, bold=True, color="1F4E78")
-
-    zebra_fill = PatternFill(start_color="F5F8FC", end_color="F5F8FC", fill_type="solid")
-    white_fill = PatternFill(start_color="FFFFFF", end_color="FFFFFF", fill_type="solid")
-    fill_green = PatternFill(start_color="E2EFDA", end_color="E2EFDA", fill_type="solid")
-    fill_amber = PatternFill(start_color="FFF2CC", end_color="FFF2CC", fill_type="solid")
-    fill_rose = PatternFill(start_color="FCE4D6", end_color="FCE4D6", fill_type="solid")
-    green_font = Font(name="Calibri", size=10, bold=True, color="274E13")
-    amber_font = Font(name="Calibri", size=10, bold=True, color="7F6000")
-    rose_font = Font(name="Calibri", size=10, bold=True, color="9C0006")
-    db_hdr_fill = PatternFill(start_color="1F4E78", end_color="1F4E78", fill_type="solid")
-    audit_suffix_set = set(AUDIT_COLUMNS)
-    wrap_keywords = ("title", "summary", "notes", "definition", "excerpt", "justification", "issues", "description", "discrepancies", "corrected")
-
-    for sheet in wb.worksheets:
-        tab_hex, hdr_hex = SHEET_THEMES.get(sheet.title, ("1F4E78", "1F4E78"))
-        sheet.sheet_properties.tabColor = tab_hex
-        if sheet.max_row < 1 or not sheet.cell(1, 1).value:
-            continue
-
-        sheet.freeze_panes = None  # no frozen rows/columns: workbooks scroll freely
-        sheet.auto_filter.ref = sheet.dimensions
-        sheet.row_dimensions[1].height = 28
-        hdr_fill = PatternFill(start_color=hdr_hex, end_color=hdr_hex, fill_type="solid")
-        headers = [str(c.value or "") for c in sheet[1]]
-
-        for cell in sheet[1]:
-            cell.font = header_font
-            cell.fill = (hdr_fill if str(cell.value or "") in audit_suffix_set else db_hdr_fill) if sheet.title == "Audit" else hdr_fill
-            cell.border = hdr_border
-            cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
-
-        for r_idx in range(2, sheet.max_row + 1):
-            row_fill = zebra_fill if r_idx % 2 == 0 else white_fill
-            sheet.row_dimensions[r_idx].height = 22
-            for c_idx in range(1, sheet.max_column + 1):
-                cell = sheet.cell(r_idx, c_idx)
-                hdr_low = headers[c_idx - 1].lower() if c_idx - 1 < len(headers) else ""
-                val = cell.value
-                val_str = str(val).strip() if val is not None else ""
-                val_up = val_str.upper()
-                cell.border = cell_border
-                cell.fill = row_fill
-                should_wrap = any(k in hdr_low for k in wrap_keywords)
-
-                if val_str == "NaN" or val is None:
-                    cell.font = nan_font
-                    cell.alignment = Alignment(horizontal="center", vertical="center")
-                elif val_up in ("INCLUDED", "COMPLETE", "VERIFIED", "YES"):
-                    cell.fill, cell.font = fill_green, green_font
-                    cell.alignment = Alignment(horizontal="center", vertical="center")
-                elif val_up in ("PENDING", "PENDING_HUMAN", "PARTIAL", "NOT_DEFINED"):
-                    cell.fill, cell.font = fill_amber, amber_font
-                    cell.alignment = Alignment(horizontal="center", vertical="center")
-                elif val_up in ("DUPLICATE", "OUT OF SCOPE", "FAILED", "DIVERGENT", "CONFLICT"):
-                    cell.fill, cell.font = fill_rose, rose_font
-                    cell.alignment = Alignment(horizontal="center", vertical="center")
-                elif hdr_low.endswith("_id") or hdr_low == "database_row":
-                    cell.font = id_font
-                    cell.alignment = Alignment(horizontal="center", vertical="center")
-                elif isinstance(val, (int, float)):
-                    cell.font = body_font
-                    cell.alignment = Alignment(horizontal="right", vertical="center")
-                else:
-                    cell.font = body_font
-                    cell.alignment = Alignment(horizontal="left", vertical="center", wrap_text=should_wrap)
-
-        for col in sheet.columns:
-            col_idx = col[0].column
-            hdr_low = headers[col_idx - 1].lower() if col_idx - 1 < len(headers) else ""
-            max_len = max((len(str(c.value or "")) for c in col[:60]), default=10)
-            width = min(max(max_len + 4, 22), 46) if any(k in hdr_low for k in wrap_keywords) else min(max(max_len + 4, 14), 34)
-            sheet.column_dimensions[get_column_letter(col_idx)].width = width
-
-
-def ensure_local_dictionary(wb: openpyxl.Workbook, database_headers: List[Any]) -> None:
-    """Fills the Dictionary from the protocol (no AI tokens) and documents any column the AI auto-created."""
-    if "Dictionary" not in wb.sheetnames:
-        wb.create_sheet("Dictionary").append(HEADERS_DICTIONARY)
-    ws_dict = wb["Dictionary"]
-    headers_dict = [c.value for c in ws_dict[1]]
-    existing = {ws_dict.cell(r, 1).value for r in range(2, ws_dict.max_row + 1)}
-    local = {row["Column_Name"]: row for row in LOCAL_DICTIONARY_ROWS}
-    for col in database_headers:
-        if not col or col in existing:
-            continue
-        if col in local:
-            item = local[col]
-        elif col == "Extraction_Model":
-            item = {"Column_Name": col, "Definition": "Provider / model that produced this record.", "Data_Type": "Text", "Notes": "Added by ALDET"}
-        else:
-            item = {"Column_Name": col, "Definition": "Column created by the AI during extraction (not defined in the protocol); review before analysis.",
-                    "Data_Type": "Text", "Notes": "Auto-created column"}
-        ws_dict.append([sanitize_spreadsheet_cell(item.get(h, "NaN")) if not is_missing_val(item.get(h)) else "NaN" for h in headers_dict])
-        existing.add(col)
-
-
-class ExcelManager:
-    def __init__(self, excel_path: str = EXCEL_OUTPUT):
-        self.excel_path = Path(excel_path)
-        self.init_workbook()
-
-    def init_workbook(self):
-        self.excel_path.parent.mkdir(parents=True, exist_ok=True)
-        if not self.excel_path.exists():
-            wb = openpyxl.Workbook()
-            ws_base = wb.active
-            ws_base.title = "Database"
-            base_hdrs = list(CANONICAL_HEADERS_DATABASE)
-            if "Extraction_Model" not in base_hdrs:
-                base_hdrs.append("Extraction_Model")
-            ws_base.append(base_hdrs)
-            wb.create_sheet("Dictionary").append(HEADERS_DICTIONARY)
-            ensure_local_dictionary(wb, base_hdrs)
-            wb.create_sheet("Screening").append(HEADERS_SCREENING)
-            wb.create_sheet("Evidence").append(HEADERS_EVIDENCE)
-            update_summary_sheet(wb)
-            style_workbook(wb)
-            safe_save_workbook(wb, self.excel_path)
-
-    def _get_next_article_id(self, wb: openpyxl.Workbook) -> str:
-        max_num = 0
-        for sheet_name in ("Screening", "Database"):
-            if sheet_name not in wb.sheetnames:
-                continue
-            ws = wb[sheet_name]
-            if ws.max_row < 2:
-                continue
-            headers = [c.value for c in ws[1]]
-            if "Article_ID" not in headers:
-                continue
-            ci = headers.index("Article_ID") + 1
-            for r in range(2, ws.max_row + 1):
-                m = re.match(r'^ART-(\d+)$', str(ws.cell(r, ci).value or "").strip())
-                if m:
-                    max_num = max(max_num, int(m.group(1)))
-        return f"ART-{max_num + 1:03d}"
-
-    def _find_duplicate_article(self, wb: openpyxl.Workbook, doi: str, title: str) -> Optional[str]:
-        norm_doi = normalize_doi(doi)
-        norm_title = normalize_text_for_matching(title)
-        for sheet_name, title_col in (("Database", "Article_Title"), ("Screening", "Title")):
-            if sheet_name not in wb.sheetnames:
-                continue
-            ws = wb[sheet_name]
-            if ws.max_row < 2:
-                continue
-            headers = [c.value for c in ws[1]]
-            id_idx = headers.index("Article_ID") + 1 if "Article_ID" in headers else None
-            doi_idx = headers.index("DOI") + 1 if "DOI" in headers else None
-            tit_idx = headers.index(title_col) + 1 if title_col in headers else None
-            type_idx = headers.index("Document_Type") + 1 if "Document_Type" in headers else None
-            if not id_idx:
-                continue
-            for r in range(2, ws.max_row + 1):
-                if type_idx and str(ws.cell(r, type_idx).value or "") == "Supplementary material":
-                    continue
-                ex_id = str(ws.cell(r, id_idx).value or "").strip()
-                if not ex_id or ex_id == "NaN":
-                    continue
-                if norm_doi and doi_idx and normalize_doi(ws.cell(r, doi_idx).value) == norm_doi:
-                    return ex_id
-                if len(norm_title) >= 25 and tit_idx and normalize_text_for_matching(ws.cell(r, tit_idx).value) == norm_title:
-                    return ex_id
-        return None
-
-    def append_data(self, extraction_result: Dict[str, Any], main_path: Path, supplement_paths: List[Path], model_used: str = ""):
-        wb = openpyxl.load_workbook(self.excel_path)
-        model_label = model_used or LAST_USED_MODEL or f"{DEFAULT_PROVIDER} / {DEFAULT_MODEL}"
-        try:
-            raw_records = extraction_result.get("Database", [])
-            if not isinstance(raw_records, list):
-                raw_records = []
-            first_rec = raw_records[0] if raw_records else {}
-
-            scr_raw = extraction_result.get("Screening", [])
-            scr_entries = [scr_raw] if isinstance(scr_raw, dict) else (scr_raw if isinstance(scr_raw, list) else [])
-            main_scr = next((t for t in scr_entries if t.get("Document_Type") == "Main article" or t.get("Filename") == main_path.name), None) or (scr_entries[0] if scr_entries else {})
-
-            default_title = first_rec.get("Article_Title") or main_scr.get("Title") or "NaN"
-            default_doi = first_rec.get("DOI") or main_scr.get("DOI") or "NaN"
-            supp_str = "; ".join([s.name for s in supplement_paths]) if supplement_paths else "NaN"
-
-            duplicate_of_id = self._find_duplicate_article(wb, str(default_doi), str(default_title))
-            canonical_article_id = self._get_next_article_id(wb)
-            scr_cat = str(main_scr.get("Screening_Category") or "Included").strip()
-
-            if duplicate_of_id:
-                scr_cat, raw_records = "Duplicate", []
-            elif scr_cat.lower() in ("out of scope", "review", "duplicate"):
-                raw_records = []
-
-            raw_records = [r for r in raw_records if isinstance(r, dict)]
-            article_cols = [c for c in CANONICAL_HEADERS_DATABASE if c.lower() in ARTICLE_LEVEL_COLUMN_KEYS]
-            if raw_records:
-                first_vals = {c: raw_records[0].get(c) for c in article_cols if not is_missing_val(raw_records[0].get(c))}
-                for raw_r in raw_records:
-                    for c, v in first_vals.items():
-                        if is_missing_val(raw_r.get(c)):
-                            raw_r[c] = v
-            for raw_r in raw_records:
-                if "Record_Label" not in CANONICAL_HEADERS_DATABASE:
-                    raw_r.pop("Record_Label", None)
-
-            records, id_rec_map = [], {}
-            for idx, raw_r in enumerate(raw_records, 1):
-                old_r_id = str(raw_r.get("Record_ID", "")).strip()
-                san = sanitize_record(raw_r, canonical_article_id, idx)
-                if old_r_id:
-                    id_rec_map[old_r_id] = san["Record_ID"]
-                records.append(san)
-
-            identified = max(_to_int(extraction_result.get("_identified")), _to_int(main_scr.get("Records_Identified")))
-            records_identified = max(identified, len(records))
-            excluded = duplicate_of_id or scr_cat.lower() in ("out of scope", "review", "duplicate")
-            is_partial = not excluded and (len(records) < identified or (bool(extraction_result.get("_truncated")) and identified == 0))
-            processing_status = "PARTIAL" if is_partial else "COMPLETE"
-            pending_issues = main_scr.get("Pending_Issues") or "None"
-            if is_partial:
-                note = (f"Only {len(records)} of {identified} identified records were extracted (AI output limit)"
-                        if identified else "AI response was cut by the output limit; records may be missing")
-                pending_issues = note if str(pending_issues).strip() in ("", "None", "NaN") else f"{pending_issues}; {note}"
-
-            ws_scr = wb["Screening"]
-            headers_scr = [c.value for c in ws_scr[1]]
-            if "Extraction_Model" not in headers_scr:
-                headers_scr.append("Extraction_Model")
-                ws_scr.cell(row=1, column=len(headers_scr), value="Extraction_Model")
-                for prev_r in range(2, ws_scr.max_row + 1):
-                    ws_scr.cell(row=prev_r, column=len(headers_scr), value="NaN")
-            main_scr.update({
-                "Filename": main_path.name,
-                "Document_ID": canonical_article_id,
-                "Article_ID": canonical_article_id,
-                "Document_Type": "Main article",
-                "Title": default_title if not is_missing_val(default_title) else "NaN",
-                "DOI": default_doi if not is_missing_val(default_doi) else "NaN",
-                "Main_Document": main_path.name,
-                "Expected_Supplements": main_scr.get("Expected_Supplements") or ("Yes" if supplement_paths else "Not reported"),
-                "Available_Supplements": supp_str if supplement_paths else "No",
-                "Screening_Category": scr_cat,
-                "Justification": f"Duplicate of {duplicate_of_id}" if duplicate_of_id else (main_scr.get("Justification") or "Primary study within scope"),
-                "Canonical_ID": duplicate_of_id or canonical_article_id,
-                "Processing_Status": processing_status,
-                "Records_Identified": records_identified,
-                "Records_Extracted": len(records),
-                "Extraction_Model": model_label,
-                "Pending_Issues": pending_issues,
-            })
-            ws_scr.append([sanitize_spreadsheet_cell(main_scr.get(h, "NaN")) if not is_missing_val(main_scr.get(h)) else "NaN" for h in headers_scr])
-
-            for s_idx, s_path in enumerate(supplement_paths, 1):
-                supp_entry = {
-                    "Document_ID": f"{canonical_article_id}-SUPP-{s_idx:02d}",
-                    "Article_ID": canonical_article_id,
-                    "Filename": s_path.name,
-                    "Document_Type": "Supplementary material",
-                    "Title": f"Supplementary Material of: {default_title}",
-                    "DOI": default_doi if not is_missing_val(default_doi) else "NaN",
-                    "Main_Document": main_path.name,
-                    "Expected_Supplements": "Not applicable",
-                    "Available_Supplements": "Available and consulted",
-                    "Screening_Category": scr_cat,
-                    "Justification": f"Linked supplement analyzed jointly with {canonical_article_id}",
-                    "Canonical_ID": duplicate_of_id or canonical_article_id,
-                    "Processing_Status": processing_status,
-                    "Records_Identified": records_identified,
-                    "Records_Extracted": len(records),
-                    "Extraction_Model": model_label,
-                    "Pending_Issues": "None",
-                }
-                ws_scr.append([sanitize_spreadsheet_cell(supp_entry.get(h, "NaN")) for h in headers_scr])
-
-            ws_base = wb["Database"]
-            headers_base = [c.value for c in ws_base[1]]
-            if "Extraction_Model" not in headers_base:
-                headers_base.append("Extraction_Model")
-                ws_base.cell(row=1, column=len(headers_base), value="Extraction_Model")
-                for prev_r in range(2, ws_base.max_row + 1):
-                    ws_base.cell(row=prev_r, column=len(headers_base), value="NaN")
-            if records:
-                if AUTO_CREATE_NEW_COLUMNS:
-                    for rec in records:
-                        for k in rec.keys():
-                            if k not in headers_base:
-                                headers_base.append(k)
-                                ws_base.cell(row=1, column=len(headers_base), value=sanitize_spreadsheet_cell(k))
-                                for prev_r in range(2, ws_base.max_row + 1):
-                                    ws_base.cell(row=prev_r, column=len(headers_base), value="NaN")
-                for rec in records:
-                    rec["Source_File"] = main_path.name
-                    rec["Supplements_Consulted"] = supp_str
-                    rec["Extraction_Model"] = model_label
-                    row_data = []
-                    for h in headers_base:
-                        val = rec.get(h, "NaN")
-                        if is_missing_val(val):
-                            row_data.append("NaN")
-                        elif isinstance(val, (int, float)):
-                            row_data.append(val)
-                        elif isinstance(val, str):
-                            vc = val.strip()
-                            try:
-                                row_data.append(float(vc) if "." in vc else int(vc))
-                            except ValueError:
-                                row_data.append(sanitize_spreadsheet_cell(vc))
-                        else:
-                            row_data.append(sanitize_spreadsheet_cell(str(val)))
-                    ws_base.append(row_data)
-
-            ensure_local_dictionary(wb, [c.value for c in wb["Database"][1]])
-
-            ws_evid = wb["Evidence"]
-            headers_evid = [c.value for c in ws_evid[1]]
-            evid_entries = extraction_result.get("Evidence", [])
-            if isinstance(evid_entries, list) and not duplicate_of_id:
-                next_ev = ws_evid.max_row
-                for ev in evid_entries:
-                    ev["Evidence_ID"] = f"EV-{next_ev:04d}"
-                    next_ev += 1
-                    ev["Article_ID"] = canonical_article_id
-                    old_r = str(ev.get("Record_ID", "")).strip()
-                    if old_r in id_rec_map:
-                        ev["Record_ID"] = id_rec_map[old_r]
-                    if is_missing_val(ev.get("Filename")):
-                        ev["Filename"] = main_path.name
-                    ws_evid.append([sanitize_spreadsheet_cell(ev.get(h, "NaN")) if not is_missing_val(ev.get(h)) else "NaN" for h in headers_evid])
-
-            update_summary_sheet(wb)
-            style_workbook(wb)
-            safe_save_workbook(wb, self.excel_path)
-        finally:
-            wb.close()
-        export_database_to_csv(self.excel_path)
-
-
-def sample_human_verification(excel_path: str = EXCEL_OUTPUT, seed: int = 42, percent: int = AUDIT_SAMPLE_PERCENT):
-    """Generates the 'Audit' sheet containing FULL copied Database rows + brown-headed audit columns."""
-    if not os.path.exists(excel_path):
-        print("[Audit] Excel output file has not been created yet.")
-        return
-
-    wb = openpyxl.load_workbook(excel_path)
-    try:
-        n_total, sampled = add_audit_sheet(wb, percent, seed)
-        if not n_total:
-            print("[Audit] No records found in Database for audit sampling.")
-            return
-        update_summary_sheet(wb)
-        style_workbook(wb)
-        safe_save_workbook(wb, Path(excel_path))
-    finally:
-        wb.close()
-    export_database_to_csv(Path(excel_path))
-
-    print()
-    _banner(
-        f"{percent}% HUMAN AUDIT SAMPLING SAVED",
-        f"Sheet: 'Audit'  ·  Total Database rows: {n_total}  ·  Sampled: {len(sampled)}  ·  Seed: {seed}",
-        badge="AUDIT",
-    )
-    print()
-
-
-def load_failed_log(failed_path: str) -> Dict[str, Any]:
-    if os.path.exists(failed_path):
-        try:
-            with open(failed_path, "r", encoding="utf-8") as f:
-                return json.load(f)
-        except Exception:
-            pass
-    return {}
-
-
-def save_failed_log(failed_path: str, data: Dict[str, Any]) -> None:
-    Path(failed_path).parent.mkdir(parents=True, exist_ok=True)
-    with open(failed_path, "w", encoding="utf-8") as f:
-        json.dump(data, f, indent=2, ensure_ascii=False)
-
-
-def record_failed_file(failed_path: str, filename: str, reason: str) -> None:
-    clean_reason = redact_secrets(str(reason))[:300]
-    data = load_failed_log(failed_path)
-    prev = data.get(filename, {})
-    attempts = int(prev.get("attempts", 0)) + 1
-    ts = datetime.datetime.now().isoformat()
-    data[filename] = {"timestamp": ts, "reason": clean_reason, "attempts": attempts}
-    save_failed_log(failed_path, data)
-    try:
-        dev_log = Path(os.environ.get("ALDET_ERROR_LOG") or "_internal/logs/aldet_error.log")
-        dev_log.parent.mkdir(parents=True, exist_ok=True)
-        fd = os.open(str(dev_log), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-        with os.fdopen(fd, "a", encoding="utf-8") as lf:
-            lf.write(
-                f"{'=' * 78}\n"
-                f"[{datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] [EXTRACTION_ERROR] File: {filename} (Attempt #{attempts})\n"
-                f"Reason: {clean_reason}\n\n"
-            )
-    except OSError:
-        pass
-
-
-def clear_failed_file(failed_path: str, filename: str) -> None:
-    data = load_failed_log(failed_path)
-    if filename in data:
-        del data[filename]
-        save_failed_log(failed_path, data)
-
-
-def format_eta(seconds: float) -> str:
-    secs = max(0, int(seconds))
-    hrs, rem = divmod(secs, 3600)
-    mins, s = divmod(rem, 60)
-    if hrs > 0:
-        return f"~{hrs}h {mins:02d}m remaining"
-    if mins > 0:
-        return f"~{mins}m {s:02d}s remaining"
-    return f"~{s}s remaining"
-
-
-def render_progress_bar(done: int, total: int, width: int = 24) -> str:
-    ratio = min(1.0, max(0.0, float(done) / float(max(total, 1))))
-    filled = int(round(ratio * width))
-    bar = _brand("━" * filled) + _dim("─" * (width - filled))
-    return f"{bar} {_bold(f'{ratio * 100.0:5.1f}%')} {_dim(f'({done}/{total})')}"
-
-
-def _as_dict_list(val: Any) -> List[Dict[str, Any]]:
-    if isinstance(val, dict):
-        return [val]
-    if isinstance(val, list):
-        return [v for v in val if isinstance(v, dict)]
-    return []
-
-
-def _record_label(rec: Dict[str, Any]) -> str:
-    return str(rec.get("Record_Label") or "").strip()
-
-
-def _main_screening_entry(pdata: Dict[str, Any], main_path: Path) -> Dict[str, Any]:
-    entries = _as_dict_list(pdata.get("Screening"))
-    for t in entries:
-        if t.get("Document_Type") == "Main article" or t.get("Filename") == main_path.name:
-            return t
-    return entries[0] if entries else {}
-
-
-def _to_int(val: Any) -> int:
-    try:
-        return int(float(str(val).strip()))
-    except (TypeError, ValueError):
-        return 0
-
-
-def complete_missing_records(pdata: Dict[str, Any], main_path: Path, call_ai: Any) -> Dict[str, Any]:
-    """Requests, in small groups, the records the AI identified but did not return (output limit).
-
-    Articles with few records finish in the first call and cost nothing extra; only articles whose
-    Records_List is longer than what came back trigger follow-up calls, each asking for at most
-    RECORDS_PER_CONTINUATION specific records.
-    """
-    db = _as_dict_list(pdata.get("Database"))
-    pdata["Database"] = db
-    evidence = _as_dict_list(pdata.get("Evidence"))
-    pdata["Evidence"] = evidence
-    scr = _main_screening_entry(pdata, main_path)
-    if str(scr.get("Screening_Category") or "Included").strip().lower() in ("out of scope", "review", "duplicate"):
-        return pdata
-    labels: List[str] = []
-    raw_list = scr.get("Records_List")
-    if isinstance(raw_list, list):
-        for x in raw_list:
-            lx = str(x).strip()
-            if lx and lx not in labels:
-                labels.append(lx)
-    identified = max(_to_int(scr.get("Records_Identified")), len(labels))
-    pdata["_identified"] = identified
-
-    calls = 0
-    while len(db) < identified and calls < MAX_CONTINUATION_CALLS and not PAUSE_REQUESTED:
-        done = {_record_label(r) for r in db if _record_label(r)}
-        if labels:
-            missing = [lb for lb in labels if lb not in done]
-            if not done and db:
-                missing = labels[len(db):]
-            if not missing:
-                break
-            target = missing[:RECORDS_PER_CONTINUATION]
-            wanted = "Return exactly these records (use each label verbatim as its \"Record_Label\"):\n" + "\n".join(f"- {lb}" for lb in target)
-        else:
-            already = [_record_label(r) or str(r.get("Original_Code") or r.get("Record_ID") or "") for r in db]
-            target = []
-            wanted = (
-                f"Return the next {min(RECORDS_PER_CONTINUATION, identified - len(db))} record(s) that are NOT among these already extracted ones:\n"
-                + "\n".join(f"- {a}" for a in already if a)
-            )
-        instruction = (
-            "\n\n================================================================================\n"
-            "CONTINUATION REQUEST FOR THIS ARTICLE (the previous answer stopped at the output limit):\n"
-            f"Screening is already done: {identified} records identified, {len(db)} already extracted.\n"
-            "Answer ONLY with a JSON object {\"Database\": [...], \"Evidence\": [...]}: no Screening, no Dictionary, no other records.\n"
-            f"{wanted}\n"
-            f"Number \"Record_ID\" continuing from {RECORD_ID_PREFIX}-{len(db) + 1:03d}. Apply the OUTPUT SIZE RULES "
-            "(omit NaN columns; article-level columns are not needed in these records).\n"
-        )
-        calls += 1
-        _log_step("Completing records", f"{len(db)}/{identified} extracted · requesting {len(target) or 'next'} more (call {calls})")
-        res = call_ai(instruction)
-        if not res:
-            break
-        added = 0
-        for rec in _as_dict_list(res.get("Database")):
-            lb = _record_label(rec)
-            if lb and lb in done:
-                continue
-            db.append(rec)
-            if lb:
-                done.add(lb)
-            added += 1
-        evidence.extend(_as_dict_list(res.get("Evidence")))
-        if added == 0:
-            break
-    if calls:
-        if len(db) >= identified:
-            _log_ok(f"Record completion: {len(db)}/{identified} record(s) after {calls} follow-up call(s)")
-        else:
-            _log_warn(f"Record completion: {len(db)}/{identified} record(s)", f"Stopped after {calls} follow-up call(s); the article is marked PARTIAL.")
-    return pdata
-
-
-def main():
-    signal.signal(signal.SIGINT, _handle_pause_signal)
-    signal.signal(signal.SIGTERM, _handle_pause_signal)
-
-    parser = argparse.ArgumentParser(description="Automated Academic Data Extractor (Multi-Provider AI + 6-Sheet Excel)")
-    parser.add_argument("--provider", type=str, default=DEFAULT_PROVIDER, choices=SUPPORTED_PROVIDERS)
-    parser.add_argument("--base-url", type=str, default=DEFAULT_BASE_URL)
-    parser.add_argument("--input-dir", type=str, default=DEFAULT_INPUT_DIR)
-    parser.add_argument("--output", type=str, default=EXCEL_OUTPUT)
-    parser.add_argument("--state-file", type=str, default=STATE_FILE)
-    parser.add_argument("--failed-file", type=str, default=FAILED_FILE)
-    parser.add_argument("--reset-state", action="store_true")
-    parser.add_argument("--max-articles", type=int, default=0)
-    parser.add_argument("--retry-failed-only", action="store_true")
-    parser.add_argument("--start-at", type=str, default=None)
-    parser.add_argument("--stop-at", type=str, default=None)
-    parser.add_argument("--model", type=str, default=DEFAULT_MODEL)
-    parser.add_argument("--fallback-models", type=str, default=",".join(DEFAULT_FALLBACK_MODELS))
-    parser.add_argument("--batch-size", type=int, default=DEFAULT_BATCH_SIZE)
-    parser.add_argument("--max-batch-mb", type=float, default=MAX_BATCH_SIZE_MB)
-    parser.add_argument("--max-batch-tokens", type=int, default=MAX_BATCH_EST_TOKENS)
-    parser.add_argument("--timeout-sec", type=int, default=HTTP_TIMEOUT_MS // 1000)
-    parser.add_argument("--daily-limit", type=int, default=FREE_TIER_DAILY_LIMIT)
-    parser.add_argument("--rpm", type=int, default=FREE_TIER_RPM)
-    parser.add_argument("--tpm", type=int, default=FREE_TIER_TPM)
-    parser.add_argument("--audit-sample", action="store_true")
-    parser.add_argument("--audit-percent", type=int, default=AUDIT_SAMPLE_PERCENT)
-    parser.add_argument("--audit-seed", type=int, default=42)
-    parser.add_argument("--single-file", type=str, default=None)
-    parser.add_argument("--trim-references", dest="trim_references", action="store_true", default=True)
-    parser.add_argument("--no-trim-references", dest="trim_references", action="store_false")
-    args = parser.parse_args()
-
-    global TRIM_PDF_REFERENCES
-    TRIM_PDF_REFERENCES = bool(args.trim_references)
-
-    if args.audit_sample:
-        sample_human_verification(excel_path=args.output, seed=args.audit_seed, percent=args.audit_percent)
-        return
-
-    if args.reset_state and os.path.exists(args.state_file):
-        os.remove(args.state_file)
-        print(f"[Reset] Removed previous state file '{args.state_file}'.")
-
-    if args.base_url and not validate_http_url(args.base_url):
-        print("ERROR: --base-url must be a valid http:// or https:// URL.")
-        sys.exit(1)
-
-    env_key_name = PROVIDER_ENV_KEYS.get(args.provider, "GEMINI_API_KEY")
-    api_key = os.environ.get(env_key_name)
-    if not api_key and args.provider == "custom" and any(h in (args.base_url or "").lower() for h in ("localhost", "127.0.0.1")):
-        api_key = "local-no-key"
-    if not api_key:
-        print(f"ERROR: {env_key_name} not found. Configure it in launcher Option [5] or .env.")
-        sys.exit(1)
-
-    start_dt = parse_schedule_time(args.start_at) if args.start_at else None
-    stop_dt = parse_schedule_time(args.stop_at, reference=start_dt or datetime.datetime.now()) if args.stop_at else None
-    if start_dt and not wait_until_start_time(start_dt):
-        return
-
-    gemini_client = None
-    if args.provider == "gemini":
-        try:
-            from google import genai as _genai
-            from google.genai import types as _types
-            from google.genai.errors import APIError as _APIError
-            globals()["genai"] = _genai
-            globals()["types"] = _types
-            globals()["APIError"] = _APIError
-        except ImportError:
-            print("ERROR: Package 'google-genai' not found. Install it with: pip install google-genai")
-            sys.exit(1)
-        gemini_client = genai.Client(api_key=api_key, http_options=types.HttpOptions(timeout=max(60, args.timeout_sec) * 1000))
-
-    rate_limiter = RateLimiter(rpm=args.rpm, tpm=args.tpm, daily_limit=args.daily_limit, state_file=args.state_file)
-    excel_manager = ExcelManager(args.output)
-    system_prompt = EMBEDDED_OPERATIONAL_PROMPT
-    fallback_list = [m.strip() for m in (args.fallback_models or "").split(",") if m.strip()]
-
-    input_dir = Path(args.input_dir)
-    if not args.single_file:
-        if not input_dir.exists():
-            input_dir.mkdir(parents=True, exist_ok=True)
-            print(f"[Notice] Created missing input directory '{args.input_dir}/'.")
-            print(f"Please place your articles and supplementary files in '{args.input_dir}/' and run again.")
-            return
-        main_papers, main_to_supps = catalog_input_files(input_dir)
-        if not main_papers:
-            print(f"[Notice] No supported article files found in '{args.input_dir}/'.")
-            print(f"Please place your articles and supplementary files in '{args.input_dir}/' and run again.")
-            return
-    else:
-        sp = Path(args.single_file)
-        if not sp.exists():
-            print(f"ERROR: Single file '{args.single_file}' not found.")
-            sys.exit(1)
-        main_papers = [sp]
-        main_to_supps = {sp.name: []}
-
-    failed_map = load_failed_log(args.failed_file)
-    pending_papers, already_done = [], 0
-    for mp in main_papers:
-        if mp.name in rate_limiter.state["processed_files"]:
-            already_done += 1
-        elif args.retry_failed_only and mp.name not in failed_map:
-            continue
-        else:
-            pending_papers.append(mp)
-    if args.max_articles and args.max_articles > 0:
-        pending_papers = pending_papers[:args.max_articles]
-
-    batches = build_smart_batches(pending_papers, main_to_supps, len(system_prompt), max(1, args.batch_size), args.max_batch_mb, args.max_batch_tokens)
-
-    _banner(
-        "ALDET  ·  DATA EXTRACTION RUNNING",
-        "Press Ctrl+C anytime to pause safely · progress saved per article",
-        badge=args.provider.upper(),
-    )
-    print()
-    print(f"    {_dim('AI Engine   ')} {_bold(args.provider.upper())} {_dim('→')} {_brand(args.model)}   {_dim('(Fallback: ' + (', '.join(fallback_list) if fallback_list else 'Disabled') + ')')}")
-    print(f"    {_dim('Queue       ')} {_ok(f'{already_done} done')}  {_dim('·')}  {_bold(f'{len(pending_papers)} queued')}  {_dim(f'({len(batches)} batch(es))')}")
-    print(f"    {_dim('Output      ')} {args.output}  {_dim('(+ .csv copy)')}")
-    print()
-    print(_divider())
-
-    processed_count = 0
-    failed_session: List[Tuple[str, str]] = []
-    batches_completed = 0
-    session_start_t = time.time()
-    skipped_for_retry: List[Tuple[Path, List[Path]]] = []
-    total_session_articles = len(pending_papers)
-    total_batches = len(batches)
-    target_total = (already_done + total_session_articles) if (args.max_articles and args.max_articles > 0) else len(main_papers)
-    stop_reason = "completed"
-
-    def _overall_progress_line(done_batches: int) -> str:
-        bar = render_progress_bar(already_done + processed_count, target_total)
-        rem = max(0, total_session_articles - processed_count)
-        if rem == 0:
-            eta_label = _ok("Done!")
-        elif processed_count > 0:
-            avg_s = (time.time() - session_start_t) / float(processed_count)
-            eta_label = _dim(f"ETA: {format_eta(avg_s * rem)}")
-        else:
-            eta_label = _dim("ETA: calculating...")
-        return f"{bar}  {_dim(f'· Batches {done_batches}/{total_batches} ·')}  {eta_label}"
-
-    for b_idx, batch in enumerate(batches, 1):
-        if PAUSE_REQUESTED:
-            stop_reason = "paused"
-            break
-        if stop_dt and datetime.datetime.now() >= stop_dt:
-            stop_reason = "scheduled_stop"
-            break
-        if not rate_limiter.can_make_request():
-            stop_reason = "daily_limit"
-            break
-
-        print()
-        print(f"  {_bold(f'BATCH {b_idx}/{total_batches}')}   {_overall_progress_line(batches_completed)}")
-        for p_idx, (m_path, s_paths) in enumerate(batch, 1):
-            s_list = ", ".join(sanitize_filename_for_upload(s.name) for s in s_paths) if s_paths else "None"
-            print(f"    {_dim(f'Article {p_idx}:')} {_bold(sanitize_filename_for_upload(m_path.name))}   {_dim(f'(Supplements: {s_list})')}")
-        print()
-
-        try:
-            batch_ext = process_batch(args.provider, api_key, gemini_client, args.model, batch, system_prompt, rate_limiter, args.base_url, args.timeout_sec, fallback_list)
-            if not batch_ext:
-                reason = LAST_API_ERROR or "AI provider returned an empty or failed response"
-                if len(batch) > 1:
-                    _log_warn(f"Batch {b_idx} did not complete ({reason[:120]})", "Queued these articles to be retried individually at the end of the run.")
-                    skipped_for_retry.extend(batch)
-                else:
-                    fn0 = batch[0][0].name
-                    record_failed_file(args.failed_file, fn0, reason)
-                    failed_session.append((fn0, reason))
-                    _log_err(f"Failed: '{sanitize_filename_for_upload(fn0)}'", f"{reason} (Saved to failed log — retry later via Option [3])")
-                continue
-
-            per_paper = split_batch_extraction_by_paper(batch_ext, batch)
-            for main_path, supps in batch:
-                fn = main_path.name
-                pdata = per_paper.get(fn, {})
-                if not pdata.get("Screening") and not pdata.get("Database") and len(batch) > 1:
-                    _log_warn(f"No data returned for '{sanitize_filename_for_upload(fn)}' in batch", "Queued for an individual retry.")
-                    skipped_for_retry.append((main_path, supps))
-                    continue
-                pdata = complete_missing_records(pdata, main_path, lambda extra, _m=main_path, _s=supps: process_batch(
-                    args.provider, api_key, gemini_client, args.model, [(_m, _s)], system_prompt, rate_limiter,
-                    args.base_url, args.timeout_sec, fallback_list, extra_instruction=extra))
-                _log_step("Step 3/3 · Saving", f"Writing '{sanitize_filename_for_upload(fn)}' to Excel & CSV...")
-                excel_manager.append_data(pdata, main_path, supps, model_used=LAST_USED_MODEL or f"{args.provider} / {args.model}")
-                rate_limiter.state["processed_files"][fn] = datetime.datetime.now().isoformat()
-                rate_limiter.state["last_completed_article"] = fn
-                rate_limiter.save_state()
-                clear_failed_file(args.failed_file, fn)
-                processed_count += 1
-                n_rec = len(pdata.get("Database", []))
-                _log_ok(f"Saved '{sanitize_filename_for_upload(fn)}' — {_bold(f'{n_rec} record(s)')} written")
-
-            batches_completed += 1
-            print(f"  {_dim(f'Batch {b_idx}/{total_batches} finished')}  {_overall_progress_line(batches_completed)}")
-            print(_divider())
-        except Exception as e:
-            cat, detail = describe_api_error(e)
-            _log_err(f"Unexpected Batch Error ({cat})", detail)
-            if len(batch) > 1:
-                _log_warn("Recovering batch", "Queued these articles for individual retry.")
-                skipped_for_retry.extend(batch)
-            else:
-                fn0 = batch[0][0].name
-                record_failed_file(args.failed_file, fn0, f"{cat}: {detail}")
-                failed_session.append((fn0, f"{cat}: {detail}"))
-
-    if skipped_for_retry and not PAUSE_REQUESTED:
-        print()
-        print(f"  {_bold(f'INDIVIDUAL RETRY PHASE')}  {_dim(f'({len(skipped_for_retry)} article(s) being retried one-by-one)')}")
-        print(_divider())
-        for main_path, supps in skipped_for_retry:
-            if PAUSE_REQUESTED:
-                stop_reason = "paused"
-                break
-            if stop_dt and datetime.datetime.now() >= stop_dt:
-                stop_reason = "scheduled_stop"
-                break
-            if not rate_limiter.can_make_request():
-                stop_reason = "daily_limit"
-                break
-            fn = main_path.name
-            if fn in rate_limiter.state["processed_files"]:
-                continue
-            print(f"\n    {_dim('Retrying individually:')} {_bold(sanitize_filename_for_upload(fn))}")
-            try:
-                single_ext = process_batch(args.provider, api_key, gemini_client, args.model, [(main_path, supps)], system_prompt, rate_limiter, args.base_url, args.timeout_sec, fallback_list)
-                if single_ext:
-                    single_ext = complete_missing_records(single_ext, main_path, lambda extra, _m=main_path, _s=supps: process_batch(
-                        args.provider, api_key, gemini_client, args.model, [(_m, _s)], system_prompt, rate_limiter,
-                        args.base_url, args.timeout_sec, fallback_list, extra_instruction=extra))
-                    _log_step("Step 3/3 · Saving", f"Writing '{sanitize_filename_for_upload(fn)}' to Excel & CSV...")
-                    excel_manager.append_data(single_ext, main_path, supps, model_used=LAST_USED_MODEL or f"{args.provider} / {args.model}")
-                    rate_limiter.state["processed_files"][fn] = datetime.datetime.now().isoformat()
-                    rate_limiter.save_state()
-                    clear_failed_file(args.failed_file, fn)
-                    processed_count += 1
-                    n_rec = len(single_ext.get("Database", []))
-                    _log_ok(f"Recovered '{sanitize_filename_for_upload(fn)}' — {_bold(f'{n_rec} record(s)')} saved")
-                else:
-                    reason = LAST_API_ERROR or "Individual retry returned no data"
-                    record_failed_file(args.failed_file, fn, reason)
-                    failed_session.append((fn, reason))
-                    _log_err(f"Still failed: '{sanitize_filename_for_upload(fn)}'", reason)
-            except Exception as e:
-                cat, detail = describe_api_error(e)
-                record_failed_file(args.failed_file, fn, f"{cat}: {detail}")
-                failed_session.append((fn, f"{cat}: {detail}"))
-                _log_err(f"Failed: '{sanitize_filename_for_upload(fn)}' ({cat})", detail)
-
-    remaining_total = sum(1 for m in main_papers if m.name not in rate_limiter.state["processed_files"])
-    stopped_early = PAUSE_REQUESTED or (stop_dt and datetime.datetime.now() >= stop_dt) or stop_reason in ("paused", "scheduled_stop", "daily_limit")
-    all_completed = (len(main_papers) > 0 and remaining_total == 0 and not stopped_early)
-    pilot_completed = (bool(args.max_articles and args.max_articles > 0) and processed_count >= len(pending_papers) and processed_count > 0 and not stopped_early)
-
-    elapsed_total = time.time() - session_start_t
-    e_mins, e_secs = divmod(int(elapsed_total), 60)
-    e_hrs, e_mins = divmod(e_mins, 60)
-    elapsed_str = f"{e_hrs}h {e_mins:02d}m {e_secs:02d}s" if e_hrs else (f"{e_mins}m {e_secs:02d}s" if e_mins else f"{e_secs}s")
-
-    status_titles = {
-        "completed": ("EXTRACTION SESSION COMPLETE", "All queued batches finished", "DONE"),
-        "paused": ("EXTRACTION PAUSED SAFELY", "All completed articles are saved — resume anytime via Option [3]", "PAUSED"),
-        "scheduled_stop": ("SCHEDULED STOP TIME REACHED", "Progress saved — resume anytime via Option [3]", "SCHEDULED"),
-        "daily_limit": ("DAILY API LIMIT REACHED", "Progress saved — resume tomorrow or switch model/plan in Option [5]", "QUOTA"),
-    }
-    st_title, st_sub, st_badge = status_titles.get(stop_reason, status_titles["completed"])
-    _banner(st_title, st_sub, badge=st_badge)
-    print()
-    print(f"    {_dim('Progress    ')} {render_progress_bar(len(main_papers) - remaining_total, len(main_papers))}")
-    print(f"    {_dim('This Run    ')} {_ok(f'{processed_count} extracted')}  {_dim('·')}  {_err(f'{len(failed_session)} failed') if failed_session else _dim('0 failed')}  {_dim('·')}  {_dim(f'{remaining_total} remaining')}  {_dim(f'· Elapsed {elapsed_str}')}")
-    print(f"    {_dim('Output      ')} {args.output}  {_dim('(+ .csv copy)')}")
-
-    if failed_session:
-        print()
-        print(f"    {_err('Failed Articles (saved for easy retry):')}")
-        for f_name, f_reason in failed_session[:10]:
-            print(f"      {_err('✗')} {_bold(sanitize_filename_for_upload(f_name))}")
-            print(f"        {_dim(f_reason[:140])}")
-        if len(failed_session) > 10:
-            print(f"      {_dim(f'... and {len(failed_session) - 10} more (see {args.failed_file})')}")
-        print(f"    {_dim('Tip: Run Option [3] -> Retry ONLY failed articles to re-process them.')}")
-
-    print()
-    print(_divider())
-    if all_completed or pilot_completed:
-        sample_human_verification(excel_path=args.output, seed=args.audit_seed, percent=args.audit_percent)
-    else:
-        print(f"  {_dim(f'Audit sheet will be generated automatically once all articles finish (or anytime via Option [4]).')}")
-
+CONFIG = {{
+{config}
+}}
 
 if __name__ == "__main__":
-    main()
+    from extractor import job
+
+    job.configure(CONFIG)
+    from extractor import engine
+
+    engine.main()
 '''
+
+
+def _indent_continuation(value: str) -> str:
+    """Indents the continuation lines of a multi-line value so the CONFIG dict stays readable."""
+    return value.replace("\n", "\n    ")
+
+
+def _docstring_safe(text: str) -> str:
+    """Text from a prompt (or its file name) placed inside the generated script's docstring:
+    one line, no quotes or backslashes, so it can never end the docstring or break the script."""
+    return re.sub(r"[\x00-\x1f\x7f]+", " ", str(text)).replace("\\", "/").replace('"', "'").strip()[:200]
 
 
 def render_extractor_script(
@@ -3413,35 +582,79 @@ def render_extractor_script(
     cols_formatted = "[\n" + ",\n".join(f"    {json.dumps(c, ensure_ascii=False)}" for c in meta["columns"]) + "\n]"
     rules_formatted = "[\n" + ",\n".join(f"    {json.dumps(r, ensure_ascii=False)}" for r in meta["validation_bullets"]) + "\n]" if meta["validation_bullets"] else "[]"
 
-    code = EXTRACTOR_TEMPLATE
-    for placeholder, val in {
-        "__RESEARCH_DOMAIN__": meta["research_domain"].replace('"""', "'''"),
-        "__PROMPT_FILENAME__": meta["prompt_filename"],
-        "__DEFAULT_PROVIDER_REPR__": repr(provider),
-        "__DEFAULT_MODEL_REPR__": repr(model),
-        "__DEFAULT_FALLBACK_MODELS_REPR__": repr(fallback_models or []),
-        "__DEFAULT_BASE_URL_REPR__": repr(base_url),
-        "__DEFAULT_RPM__": str(rpm),
-        "__DEFAULT_TPM__": str(tpm),
-        "__DEFAULT_RPD__": str(daily_limit),
-        "__EXCEL_OUTPUT_REPR__": repr(excel_output),
-        "__RECORD_PREFIX_REPR__": repr(meta["record_prefix"]),
-        "__AUDIT_PERCENT__": str(meta["audit_percent"]),
-        "__AUTO_CREATE_NEW_COLUMNS__": repr(meta["auto_create_new_columns"]),
-        "__EXTRACT_FROM_FIGURES__": repr(meta["extract_from_figures"]),
-        "__EXTRACT_FROM_CHARTS__": repr(meta["extract_from_charts"]),
-        "__CANONICAL_HEADERS_REPR__": cols_formatted,
-        "__CUSTOM_VALIDATION_RULES_REPR__": rules_formatted,
-        "__EMBEDDED_PROMPT_REPR__": repr(meta["operational_text"]),
-        "__JSON_SCHEMA_REPR__": repr(json_schema),
-        "__LOCAL_DICTIONARY_REPR__": repr(build_local_dictionary(meta)),
-    }.items():
-        code = code.replace(placeholder, val)
-    return code
+    settings = {
+        "DEFAULT_PROVIDER": repr(provider),
+        "DEFAULT_MODEL": repr(model),
+        "DEFAULT_FALLBACK_MODELS": repr(fallback_models or []),
+        "DEFAULT_BASE_URL": repr(base_url),
+        "FREE_TIER_RPM": str(rpm),
+        "FREE_TIER_TPM": str(tpm),
+        "FREE_TIER_DAILY_LIMIT": str(daily_limit),
+        "EXCEL_OUTPUT": repr(excel_output),
+        "RECORD_ID_PREFIX": repr(meta["record_prefix"]),
+        "AUDIT_SAMPLE_PERCENT": str(meta["audit_percent"]),
+        "AUTO_CREATE_NEW_COLUMNS": repr(meta["auto_create_new_columns"]),
+        "EXTRACT_FROM_FIGURES": repr(meta["extract_from_figures"]),
+        "EXTRACT_FROM_CHARTS": repr(meta["extract_from_charts"]),
+        "CANONICAL_HEADERS_DATABASE": cols_formatted,
+        "SCHEMA_MODE": repr(meta.get("schema_mode", False)),
+        "SCHEMA_KEY_TO_HEADER": repr(meta.get("schema_keys", {})),
+        "SCHEMA_COLUMN_TYPES": repr(meta.get("col_types", {})),
+        "SCHEMA_ALLOWED_VALUES": repr(meta.get("col_allowed", {})),
+        "RECORD_ID_STYLE": repr(meta.get("record_id_style", "prefix")),
+        "SCHEMA_REQUIRED_IF": repr(meta.get("col_required_if", {})),
+        "CUSTOM_VALIDATION_RULES": rules_formatted,
+        "EMBEDDED_OPERATIONAL_PROMPT": repr(meta["operational_text"]),
+        "JSON_SCHEMA_INSTRUCTION": repr(json_schema),
+        "EVIDENCE_GUIDE": repr(meta.get("evidence_guide", "")),
+        "LOCAL_DICTIONARY_ROWS": repr(build_local_dictionary(meta)),
+    }
+    config = "\n".join(f"    {name!r}: {_indent_continuation(val)}," for name, val in settings.items())
+    return _SCRIPT_TEMPLATE.format(
+        domain=_docstring_safe(meta["research_domain"]),
+        prompt=_docstring_safe(meta["prompt_filename"]),
+        config=config,
+    )
+
+
+def write_extractor_script(
+    prompt_path: Path,
+    out_path: Path,
+    excel_override: Optional[str] = None,
+    provider: str = "gemini",
+    model: str = "gemini-4-neon",
+    fallback_models: Optional[List[str]] = None,
+    base_url: str = "",
+    rpm: int = 6,
+    tpm: int = 180000,
+    daily_limit: int = 450,
+) -> Dict[str, Any]:
+    """Reads a prompt, writes its extraction script to out_path and returns the prompt metadata."""
+    op_elements, operational_text = read_prompt_elements(Path(prompt_path))
+    meta = parse_prompt_metadata(op_elements, operational_text, Path(prompt_path))
+    meta["evidence_guide"] = read_evidence_guide(Path(prompt_path))
+    script_code = render_extractor_script(
+        meta,
+        excel_override=excel_override,
+        provider=provider,
+        model=model,
+        fallback_models=fallback_models,
+        base_url=base_url,
+        rpm=rpm,
+        tpm=tpm,
+        daily_limit=daily_limit,
+    )
+    compile(script_code, str(out_path), "exec")  # also catches errors ast.parse misses (e.g. global order)
+    out_path = Path(out_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = out_path.with_name(out_path.name + ".tmp")
+    tmp_path.write_text(script_code, encoding="utf-8")
+    os.replace(tmp_path, out_path)
+    return meta
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Generate a standalone English data extraction script from an operational prompt.")
+    parser = argparse.ArgumentParser(description="Generate the extraction script (job settings) from an operational prompt.")
     parser.add_argument("--prompt", type=str, default="Prompts/prompt_data_extraction_guide.docx")
     parser.add_argument("--output", type=str, default="_internal/generated_scripts/generated_data_extraction.py")
     parser.add_argument("--excel-output", type=str, default=None)
@@ -3460,10 +673,10 @@ def main() -> None:
         sys.exit(1)
 
     fallback_models = [m.strip() for m in (args.fallback_models or "").split(",") if m.strip()]
-    op_elements, operational_text = read_prompt_elements(prompt_path)
-    meta = parse_prompt_metadata(op_elements, operational_text, prompt_path)
-    script_code = render_extractor_script(
-        meta,
+    out_path = Path(args.output)
+    meta = write_extractor_script(
+        prompt_path,
+        out_path,
         excel_override=args.excel_output,
         provider=args.provider,
         model=args.model,
@@ -3473,15 +686,6 @@ def main() -> None:
         tpm=args.tpm,
         daily_limit=args.daily_limit,
     )
-    ast.parse(script_code)
-
-    out_path = Path(args.output)
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(script_code, encoding="utf-8")
-    try:
-        os.chmod(out_path, 0o755)
-    except OSError:
-        pass
 
     print()
     print(f"  ✓ Extraction script ready: {out_path}")

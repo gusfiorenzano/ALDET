@@ -13,20 +13,26 @@ import re
 import sys
 from pathlib import Path
 
-from PyInstaller.utils.hooks import collect_submodules, copy_metadata
+from PyInstaller.utils.hooks import collect_data_files, collect_dynamic_libs, collect_submodules, copy_metadata
 
 ROOT = Path(SPECPATH).resolve().parent.parent  # noqa: F821 - SPECPATH is set by PyInstaller
 SRC = ROOT / "_internal" / "src"
 ASSETS = ROOT / "_internal" / "assets"
 TEMPLATES = ROOT / "_internal" / "templates"
 IS_WINDOWS = sys.platform == "win32"
+IS_MAC = sys.platform == "darwin"
 
 _launcher_text = (SRC / "launcher.py").read_text(encoding="utf-8")
 VERSION = re.search(r'^APP_VERSION_NUMBER = "([^"]+)"', _launcher_text, re.M).group(1)
 STAGE = re.search(r'^APP_RELEASE_STAGE = "([^"]+)"', _launcher_text, re.M).group(1)
 
-# ALDET's own modules (gui_app imports most; the helper scripts are started by name).
-own_modules = [p.stem for p in SRC.glob("*.py") if p.stem != "aldet_app"]
+# ALDET's own modules, packages included (gui_app imports most; the generated extraction
+# scripts import extractor.engine at run time, which PyInstaller cannot see).
+own_modules = sorted(
+    ".".join(p.relative_to(SRC).with_suffix("").parts).removesuffix(".__init__")
+    for p in SRC.rglob("*.py")
+    if p.stem != "aldet_app" and "__pycache__" not in p.parts
+)
 
 # Generated extraction scripts are written at run time, so PyInstaller cannot see what
 # they import: bundle those packages (and the standard-library modules they use) here.
@@ -45,21 +51,53 @@ datas = [
     (str(TEMPLATES), "_internal/templates"),
 ]
 # Package versions shown on ALDET's Requirements page (importlib.metadata).
-for dist in ("PySide6-Essentials", "openpyxl", "requests", "pypdf", "google-genai"):
+for dist in ("PySide6-Essentials", "openpyxl", "requests", "pypdf", "pypdfium2", "google-genai"):
     datas += copy_metadata(dist)
+# PDF viewer of the Review Audit screen: PDFium's shared library and its version files.
+binaries = collect_dynamic_libs("pypdfium2_raw")
+datas += collect_data_files("pypdfium2") + collect_data_files("pypdfium2_raw")
+hiddenimports += collect_submodules("pypdfium2") + collect_submodules("pypdfium2_raw")
+
+# Packages ALDET never uses. A build from a big environment (e.g. conda base) would
+# otherwise pull them in through optional imports, making the executable much larger
+# and slower to unpack at every start.
+EXCLUDES = [
+    "tkinter", "_tkinter", "pytest", "IPython", "ipykernel", "jupyter_client", "traitlets",
+    "matplotlib", "numpy", "pandas", "scipy", "PIL", "qtpy", "jinja2", "pygments", "rich",
+    "psutil", "chardet", "dateutil", "pytz", "sympy", "PyQt5", "PyQt6", "PySide2",
+]
 
 a = Analysis(  # noqa: F821
     [str(SRC / "aldet_app.py")],
     pathex=[str(SRC)],
-    binaries=[],
+    binaries=binaries,
     datas=datas,
     hiddenimports=hiddenimports,
     hookspath=[],
     runtime_hooks=[],
-    excludes=["tkinter", "_tkinter", "pytest", "IPython", "matplotlib", "numpy.tests"],
+    excludes=EXCLUDES,
     noarchive=False,
 )
 pyz = PYZ(a.pure)  # noqa: F821
+
+# Loading screen shown by the PyInstaller bootloader itself: a one-file executable
+# first unpacks itself (several seconds on a cold start) before Python, and thus the
+# Qt splash in gui_app, can run. aldet_app closes it once the Qt splash is up.
+# Helper runs set PYINSTALLER_SUPPRESS_SPLASH_SCREEN so only the interface shows it.
+splash = None
+if not IS_MAC:
+    splash = Splash(  # noqa: F821
+        str(ASSETS / "aldet_splash.png"),
+        binaries=a.binaries,
+        datas=a.datas,
+        text_pos=(36, 222),
+        text_size=-12,
+        text_color="#94A3B8",
+        text_default="Unpacking ALDET...",
+        minify_script=True,
+        always_on_top=False,
+    )
+splash_parts = [splash, splash.binaries] if splash is not None else []
 
 version_file = None
 if IS_WINDOWS:
@@ -90,6 +128,7 @@ if IS_WINDOWS:
 exe = EXE(  # noqa: F821
     pyz,
     a.scripts,
+    *splash_parts,
     a.binaries,
     a.datas,
     [],

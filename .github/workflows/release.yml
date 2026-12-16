@@ -66,7 +66,7 @@ jobs:
         run: python -m pip install -r _internal/requirements-build.txt
 
       - name: Syntax check all Python sources
-        run: python -m compileall -q _internal/src _internal/bin/build_release.py
+        run: python -m compileall -q _internal/src _internal/bin/build_release.py _internal/bin/changelog.py
 
       - name: Build and self-test the executable
         run: python _internal/bin/build_release.py
@@ -119,12 +119,23 @@ jobs:
           path: release
           merge-multiple: true
 
+      - name: Release notes from the README
+        if: steps.tag.outputs.publish == 'true'
+        shell: bash
+        run: |
+          # "## What's New in v<version>" of README.md (or "## Unreleased"); GitHub adds its PR list below.
+          version="${{ steps.tag.outputs.name }}"
+          python3 _internal/bin/changelog.py notes "${version}" --out RELEASE_NOTES.md \
+            || echo "_See README.md for what changed._" > RELEASE_NOTES.md
+          cat RELEASE_NOTES.md
+
       - name: Create GitHub Release
         if: steps.tag.outputs.publish == 'true'
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.tag.outputs.name }}
           target_commitish: ${{ github.sha }}
+          body_path: RELEASE_NOTES.md
           generate_release_notes: true
           # Every published version (beta included) is the one users should download.
           prerelease: false
