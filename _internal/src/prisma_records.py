@@ -2,7 +2,9 @@
 ALDET · PRISMA records of a project (no Qt here: the window is in prisma_dialog.py).
 
 Everything comes from files ALDET already writes:
-  Search/search_log.csv        one row per database per online search (Find Articles Online)
+  Search/search_log.csv        one row per database per online search (Find Articles Online),
+                               with the strategy as run and its limits (PRISMA-S)
+  Search/search_strategy_*.txt the full report of each online search (PRISMA-S)
   Search/import_log.csv        one row per imported file (Import List)
   Search/results_*.csv,
   Search/imported_*.csv        the full list of each search / import
@@ -43,7 +45,9 @@ def collect(project_dir: Path, state_dir: Path) -> Dict[str, Any]:
     sd = search_dir(project_dir)
     searches = [{
         "date": r.get("Date", ""), "kind": "Online search", "source": r.get("Database", ""),
-        "detail": r.get("Query", ""), "records": _int(r.get("Records_retrieved")),
+        "detail": (r.get("Query_as_run") or r.get("Query", ""))
+                  + (f"  [limits: {r['Limits']}]" if r.get("Limits") and r.get("Limits") != "none" else ""),
+        "records": _int(r.get("Records_retrieved")),
         "in_database": _int(r.get("Records_in_database")), "error": r.get("Error", ""),
         "unique": _int(r.get("Unique_after_duplicates_removed")),
     } for r in _read_csv(sd / "search_log.csv")]
@@ -71,7 +75,8 @@ def collect(project_dir: Path, state_dir: Path) -> Dict[str, Any]:
     retrieval["retrieved"] = retrieval["open_access"] + retrieval["capes"]
     retrieval["not_retrieved_total"] = retrieval["not_retrieved"] + retrieval["skipped"]
 
-    files = sorted([p for p in list(sd.glob("*.csv")) + list(sd.glob("prisma_summary_*.txt")) if p.is_file()],
+    found = list(sd.glob("*.csv")) + list(sd.glob("prisma_summary_*.txt")) + list(sd.glob("search_strategy_*.txt"))
+    files = sorted([p for p in found if p.is_file()],
                    key=lambda p: p.stat().st_mtime, reverse=True) if sd.is_dir() else []
     return {"entries": entries, "retrieval": retrieval, "files": files, "folder": sd}
 
