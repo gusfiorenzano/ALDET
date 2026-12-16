@@ -3,18 +3,23 @@ Follow-up requests for one article: missing records, record-list check and Evide
 """
 
 import json
+import re
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional, Tuple
+
+from extractor import state
 
 from extractor.util import _as_dict_list, _to_int
 from extractor.console import _log_ok, _log_step, _log_warn
 from extractor.config import (
-    ARTICLE_LEVEL_COLUMN_KEYS, EVIDENCE_GUIDE, EVIDENCE_PASS, EVIDENCE_RECORDS_PER_CALL, HEADERS_EVIDENCE,
+    ARTICLE_LEVEL_COLUMN_KEYS, EVIDENCE_GUIDE, EVIDENCE_PASS, EVIDENCE_RECORDS_PER_CALL, EVIDENCE_VALUES_PER_CALL,
+    HEADERS_EVIDENCE,
     MAX_CONTINUATION_CALLS, RECORD_ID_PREFIX, RECORDS_PER_CONTINUATION, VERIFY_RECORD_LIST,
 )
 from extractor.fields import _record_label, is_missing_val, normalize_evidence_entry
 from extractor.control import _stop_new_work
-from extractor.schema import repair_schema_errors
+from extractor.schema import header_for, repair_schema_errors
+from extractor.evidence import ArticleTexts, record_hint_words
 
 
 def _main_screening_entry(pdata: Dict[str, Any], main_path: Path) -> Dict[str, Any]:
@@ -35,7 +40,8 @@ PLAN_INSTRUCTION = (
     "Screening fields as usual.\n"
 )
 
-def complete_missing_records(pdata: Dict[str, Any], main_path: Path, call_ai: Any, plan_ai: Any = None) -> Dict[str, Any]:
+def complete_missing_records(pdata: Dict[str, Any], main_path: Path, call_ai: Any, plan_ai: Any = None,
+                             supplement_paths: Optional[List[Path]] = None) -> Dict[str, Any]:
     """Requests, in small groups, the records the AI identified but did not return (output limit).
 
     Articles with few records finish in the first call and cost nothing extra; only articles whose
@@ -130,7 +136,7 @@ def complete_missing_records(pdata: Dict[str, Any], main_path: Path, call_ai: An
             _log_warn(f"Record completion: {len(db)}/{identified} record(s)", f"Stopped after {calls} follow-up call(s); the article is marked PARTIAL.")
     pdata = repair_schema_errors(pdata, call_ai)
     if EVIDENCE_PASS:
-        pdata = collect_evidence(pdata, call_ai)
+        pdata = collect_evidence(pdata, call_ai, main_path, supplement_paths)
     return pdata
 
 def verify_record_list(scr: Dict[str, Any], labels: List[str], db: List[Dict[str, Any]], call_ai: Any) -> List[str]:
@@ -191,12 +197,38 @@ def _evidence_view(rec: Dict[str, Any]) -> Dict[str, Any]:
         out["Record_Label"] = label
     return out
 
-def collect_evidence(pdata: Dict[str, Any], call_ai: Any) -> Dict[str, Any]:
-    """Requests the Evidence of the extracted records, EVIDENCE_RECORDS_PER_CALL records per request.
+# Auto_Check results that keep an Evidence entry the AI already gave: the excerpt is in the article
+# (or cannot be checked: figure values, files without text) and supports the value.
+GOOD_AUTO_CHECKS = {
+    "VERIFIED", "VERIFIED_AMBIGUOUS_FORMAT", "VERIFIED_UNIT_CONVERSION", "VERIFIED_NOT_VERBATIM",
+    "TEXT_FOUND_CALCULATED", "TEXT_FOUND", "TEXT_NOT_VERBATIM", "FIGURE_REVIEW", "NOT_CHECKED",
+}
+
+def _norm_key(name: Any) -> str:
+    return re.sub(r"[^a-z0-9]", "", str(name).lower())
+
+# Identifiers the prompt builds (ART-001_LIG-001, ART-001_G01): nothing in the article to point to.
+_BUILT_ID_RE = re.compile(r"^[A-Z]{2,6}-\d{2,}(?:_[A-Z]{1,8}-?\d+)*$")
+
+def _value_keys(rec: Dict[str, Any]) -> List[str]:
+    """The record's keys whose values need Evidence."""
+    return [k for k, v in _evidence_view(rec).items()
+            if k not in ("Record_ID", "Record_Label") and not str(k).lower().endswith("_id")
+            and not _BUILT_ID_RE.match(str(v).strip())]
+
+def collect_evidence(pdata: Dict[str, Any], call_ai: Any, main_path: Optional[Path] = None,
+                     supplement_paths: Optional[List[Path]] = None) -> Dict[str, Any]:
+    """Evidence of every extracted value, with as few AI requests as possible.
+
+    1. Evidence the AI already gave with the records is kept when the Evidence check confirms it.
+    2. Values printed in the article are located by ALDET (no AI request): page and excerpt. A value
+       repeated in several records of the article (same column, same value) gets one Evidence for all.
+    3. Only the values left (figures, calculations, reworded text, numbers printed in many places)
+       are sent to the AI, EVIDENCE_VALUES_PER_CALL values at most per request; with --no-ai-evidence
+       they keep whatever the first answers gave.
 
     Records first get unique Record_IDs, so each Evidence entry links to its record when the
-    workbook is written. Evidence a request returns replaces whatever the first answer gave for the
-    same records; records whose request fails keep the first answer's Evidence."""
+    workbook is written."""
     db = _as_dict_list(pdata.get("Database"))
     if not db:
         return pdata
@@ -210,26 +242,125 @@ def collect_evidence(pdata: Dict[str, Any], call_ai: Any) -> Dict[str, Any]:
             rec["Record_ID"] = rid
         used.add(rid)
 
+    texts: Optional[ArticleTexts] = None
+    if main_path is not None:
+        try:
+            texts = ArticleTexts(main_path, list(supplement_paths or []))
+        except Exception:
+            texts = None
+
+    by_id = {str(r["Record_ID"]): r for r in db}
+    by_label = {_record_label(r): str(r["Record_ID"]) for r in db if _record_label(r)}
+    keys_of: Dict[str, Dict[str, str]] = {}
+    for rid, rec in by_id.items():
+        km: Dict[str, str] = {}
+        for k in _value_keys(rec):
+            km[_norm_key(k)] = k
+            km.setdefault(_norm_key(header_for(k)), k)
+        keys_of[rid] = km
+
+    def pair_of(ev: Dict[str, Any]) -> Optional[Tuple[str, str]]:
+        """(Record_ID, record key) an Evidence entry is about, if it names a value of a record."""
+        rid = str(ev.get("Record_ID", "")).strip()
+        if rid not in by_id and rid in by_label:
+            rid = ev["Record_ID"] = by_label[rid]
+        key = keys_of.get(rid, {}).get(_norm_key(ev.get("Column_Name")))
+        return (rid, key) if key else None
+
+    # 1. Evidence from the AI's answers
+    old = [normalize_evidence_entry(e) for e in _as_dict_list(pdata.get("Evidence"))]
+    good: set = set()
+    weak: set = set()
+    # Same column, same value in another record of the article (shared conditions such as the solvent
+    # or the oil): one Evidence entry serves them all.
+    shared: Dict[Tuple[str, str], Dict[str, Any]] = {}
+
+    def value_key(rid: str, k: str) -> Tuple[str, str]:
+        return (k, json.dumps(by_id[rid].get(k), ensure_ascii=False, sort_keys=True, default=str))
+
+    def copy_for(ev: Dict[str, Any], rid: str, k: str) -> Dict[str, Any]:
+        return dict(ev, Record_ID=rid, Column_Name=k)
+
+    for ev in old:
+        pr = pair_of(ev)
+        if pr is None or pr in good:
+            continue
+        verdict = "NOT_CHECKED"
+        if texts is not None:
+            try:
+                verdict = texts.check(ev, by_id[pr[0]].get(pr[1]))[0]
+            except Exception:
+                pass
+        if verdict in GOOD_AUTO_CHECKS:
+            good.add(pr)
+            weak.discard(pr)
+            shared.setdefault(value_key(*pr), ev)
+        else:
+            weak.add(pr)
+    n_confirmed = len(good)
+
+    # 2. Values located in the text, or given the Evidence of the same value in another record
+    local: List[Dict[str, Any]] = []
+    pending: Dict[str, List[str]] = {}
+    followers: Dict[Tuple[str, str], List[str]] = {}
+    total = n_located = n_followers = 0
+    for rid, rec in by_id.items():
+        hints = record_hint_words(rec)
+        for k in _value_keys(rec):
+            total += 1
+            if (rid, k) in good:
+                continue
+            vk = value_key(rid, k)
+            if vk in shared:
+                local.append(copy_for(shared[vk], rid, k))
+                good.add((rid, k))
+                continue
+            if vk in followers:
+                followers[vk].append(rid)
+                n_followers += 1
+                continue
+            found = None
+            if texts is not None:
+                try:
+                    found = texts.locate(rec.get(k), k, hints)
+                except Exception:
+                    found = None
+            if found:
+                found["Record_ID"] = rid
+                local.append(found)
+                good.add((rid, k))
+                shared[vk] = found
+                n_located += 1
+            else:
+                pending.setdefault(rid, []).append(k)
+                followers[vk] = []
+    n_pending = sum(len(v) for v in pending.values())
+    n_reused = len(local) - n_located
+    _log_step("Evidence", f"{total} value(s): {n_confirmed} confirmed from the AI's answers, {n_located} located in "
+                          f"the text by ALDET, {n_reused} shared with another record, {n_pending + n_followers} left "
+                          f"({n_pending} different)")
+
+    # 3. The rest from the AI
     guide = ("\nEvidence rules from the protocol:\n" + EVIDENCE_GUIDE + "\n") if EVIDENCE_GUIDE else ""
     new_evidence: List[Dict[str, Any]] = []
-    covered: set = set()
+    answered: set = set()
     calls = 0
 
     def ask(group: List[Dict[str, Any]]) -> None:
         nonlocal calls
         if not group or _stop_new_work():
             return
-        views = [_evidence_view(r) for r in group]
         instruction = (
             "\n\n================================================================================\n"
             "EVIDENCE REQUEST FOR THIS ARTICLE (records and Screening are already done):\n"
-            "These are records you extracted from this article:\n"
-            + json.dumps(views, ensure_ascii=False)
+            "These are values you extracted from this article (the others already have their Evidence):\n"
+            + json.dumps(group, ensure_ascii=False)
             + "\n\nFor EACH of these records, write one Evidence entry for every value shown (Column_Name = the key exactly "
             "as written, Record_ID = the record's Record_ID exactly as given), and one entry with Missing_Reason for each "
-            "value of the protocol you left null because of a conflict, range, inequality or censored value. Locate every "
-            "value in the files (filename, page, section, table or figure) and copy a short excerpt. Never change the "
-            "record values here: if the article does not support a value, say so in Pending_Issue.\n"
+            "value of the protocol you left null in these records because of a conflict, range, inequality or censored "
+            "value. Locate every value in the files (filename, "
+            "page, section, table or figure) and copy a short excerpt. Never change the record values here: if the article "
+            "does not support a value, say so in Pending_Issue.\n"
             + guide
             + "Answer ONLY with a JSON object {\"Evidence\": [...]}: no Screening, no Database, no other records. "
             "Each Evidence entry uses EXACTLY these field names (they replace any other names given above): "
@@ -237,7 +368,8 @@ def collect_evidence(pdata: Dict[str, Any], call_ai: Any) -> Dict[str, Any]:
             + ". Column_Name is always filled with the record key.\n"
         )
         calls += 1
-        _log_step("Collecting evidence", f"{len(covered) + len(group)}/{len(db)} record(s) · request {calls}")
+        n_vals = sum(len(v) - 2 for v in group)
+        _log_step("Collecting evidence", f"{n_vals} value(s) of {len(group)} record(s) · request {calls}")
         res = call_ai(instruction)
         if not isinstance(res, dict):
             return
@@ -246,30 +378,59 @@ def collect_evidence(pdata: Dict[str, Any], call_ai: Any) -> Dict[str, Any]:
             ask(group[:half])
             ask(group[half:])
             return
-        ids = {str(r["Record_ID"]) for r in group}
-        by_label = {_record_label(r): str(r["Record_ID"]) for r in group if _record_label(r)}
+        ids = {str(v["Record_ID"]) for v in group}
         got = []
         for e in map(normalize_evidence_entry, _as_dict_list(res.get("Evidence"))):
-            rid = str(e.get("Record_ID", "")).strip()
-            if rid not in ids and rid in by_label:
-                e["Record_ID"] = rid = by_label[rid]
-            if rid in ids:
+            pr = pair_of(e)
+            if pr is None and len(group) == 1:
+                e["Record_ID"] = group[0]["Record_ID"]
+                pr = pair_of(e)
+            if pr is not None and pr[0] in ids:
                 got.append(e)
-        if not got and len(group) == 1:
-            got = [dict(normalize_evidence_entry(e), Record_ID=group[0]["Record_ID"]) for e in _as_dict_list(res.get("Evidence"))]
-        if got:
-            new_evidence.extend(got)
-            covered.update(str(e.get("Record_ID", "")).strip() for e in got)
+                answered.add(pr)
+            elif pr is None and str(e.get("Record_ID", "")).strip() in ids:
+                got.append(e)  # Missing_Reason of a value left null
+        new_evidence.extend(got)
 
-    for start in range(0, len(db), EVIDENCE_RECORDS_PER_CALL):
-        ask(db[start:start + EVIDENCE_RECORDS_PER_CALL])
+    if pending and state.AI_EVIDENCE:
+        group: List[Dict[str, Any]] = []
+        size = 0
+        for rid, keys in pending.items():
+            rec = by_id[rid]
+            view: Dict[str, Any] = {"Record_ID": rid}
+            if _record_label(rec):
+                view["Record_Label"] = _record_label(rec)
+            for k in keys:
+                view[k] = rec.get(k)
+            if group and (size + len(keys) > EVIDENCE_VALUES_PER_CALL or len(group) >= EVIDENCE_RECORDS_PER_CALL):
+                ask(group)
+                group, size = [], 0
+            group.append(view if "Record_Label" in view else dict(view, Record_Label=""))
+            size += len(keys)
+        ask(group)
 
-    old = [e for e in _as_dict_list(pdata.get("Evidence")) if str(e.get("Record_ID", "")).strip() not in covered]
-    pdata["Evidence"] = old + new_evidence
+    # The AI's Evidence of a value also serves the other records with the same value.
+    for e in list(new_evidence):
+        pr = pair_of(e)
+        for rid in followers.pop(value_key(*pr), []) if pr else []:
+            new_evidence.append(copy_for(e, rid, pr[1]))
+            answered.add((rid, pr[1]))
+
+    # Old entries are dropped where a better one replaces them: a located value, or an AI answer
+    # for a value whose first Evidence was not confirmed.
+    replaced = {pr for pr in weak if pr in good or pr in answered}
+    kept = [e for e in old if pair_of(e) not in replaced]
+    pdata["Evidence"] = kept + local + new_evidence
     if calls:
-        msg = f"Evidence: {len(new_evidence)} entr(ies) for {len(covered)}/{len(db)} record(s) in {calls} request(s)"
-        if len(covered) < len(db):
-            _log_warn(msg, "Records without Evidence keep what the first answer gave, if anything.")
+        msg = (f"Evidence: {len(local)} value(s) located or shared by ALDET, {len(answered)}/{n_pending + n_followers} "
+               f"from the AI in {calls} request(s)")
+        if len(answered) < n_pending + n_followers:
+            _log_warn(msg, "Values the AI gave no Evidence for keep what the first answers gave, if anything.")
         else:
             _log_ok(msg)
+    elif pending and not state.AI_EVIDENCE:
+        _log_ok(f"Evidence: {len(local)} value(s) located or shared by ALDET; {n_pending + n_followers} without a confirmed excerpt "
+                "(AI Evidence requests are off for this run)")
+    else:
+        _log_ok(f"Evidence: {len(local)} value(s) located or shared by ALDET, no AI request needed")
     return pdata

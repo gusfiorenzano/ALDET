@@ -93,10 +93,10 @@ Imports go only downward in this list (no cycles).
 | `uploads.py` | Gemini Files API uploads, reused across runs |
 | `providers.py` | Requests to Gemini / Claude / OpenAI-compatible APIs, context caches, daily-quota wait; `process_batch()` |
 | `schema.py` | Schema checks of records (types, allowed values, required-if) and AI repair |
-| `evidence.py` | Evidence check against the article text (no AI) |
+| `evidence.py` | Evidence check against the article text, and locating values in it for Evidence (no AI) |
 | `workbook.py` | `ExcelManager`: sheets, styling, summary, Review_Flags, Quality_Report, CSV |
 | `progress.py` | Failed-article log, ETA, progress bar |
-| `completion.py` | Follow-up requests: missing records, record-list check, Evidence collection |
+| `completion.py` | Follow-up requests: missing records, record-list check; Evidence (AI answers kept, values located locally, the rest asked) |
 | `engine.py` | `main()`: command line, the run loop, parallel workers, pause/resume, final report |
 
 ## Where to change what

@@ -93,6 +93,8 @@ def main():
                         help="Article already in the spreadsheet: skip it, replace its rows, or keep both")
     parser.add_argument("--no-article-cache", dest="article_cache", action="store_false", default=True,
                         help="Ask the AI again even for articles this project has already read with this prompt")
+    parser.add_argument("--no-ai-evidence", dest="ai_evidence", action="store_false", default=True,
+                        help="No extra AI request for Evidence ALDET cannot locate in the article text")
     parser.add_argument("--plan-model", type=str, default="",
                         help="Model for the record list and the completeness check (default: --model)")
     parser.add_argument("--plan-rpm", type=int, default=0)
@@ -109,6 +111,7 @@ def main():
     state.WAIT_FOR_QUOTA = bool(args.wait_for_quota)
     state.TRIM_PDF_REFERENCES = bool(args.trim_references)
     state.USE_ARTICLE_CACHE = bool(args.article_cache)
+    state.AI_EVIDENCE = bool(args.ai_evidence)
 
     if args.audit_sample:
         sample_human_verification(excel_path=args.output, seed=args.audit_seed, percent=args.audit_percent)
@@ -371,7 +374,8 @@ def main():
                 if not pdata.get("Screening") and not pdata.get("Database") and len(batch) > 1:
                     papers.append((main_path, supps, None))  # retried on its own later
                     continue
-                done_pdata = complete_missing_records(pdata, main_path, _ai_for(main_path, supps), _plan_ai_for(main_path, supps))
+                done_pdata = complete_missing_records(pdata, main_path, _ai_for(main_path, supps), _plan_ai_for(main_path, supps),
+                                                      supplement_paths=supps)
                 done_pdata["_cost"] = {"requests": _TS.req_count, "tokens": _TS.tok_count}
                 papers.append((main_path, supps, done_pdata))
             return papers, "", _model_label()
@@ -484,7 +488,8 @@ def main():
                 _TS.plan_model_used = ""
                 single_ext = _plan_ai_for(main_path, supps)(PLAN_INSTRUCTION if ENUMERATE_FIRST else "")
                 if single_ext:
-                    single_ext = complete_missing_records(single_ext, main_path, _ai_for(main_path, supps), _plan_ai_for(main_path, supps))
+                    single_ext = complete_missing_records(single_ext, main_path, _ai_for(main_path, supps), _plan_ai_for(main_path, supps),
+                                                          supplement_paths=supps)
                     single_ext["_cost"] = {"requests": _TS.req_count, "tokens": _TS.tok_count}
             finally:
                 _TS.finishing = False

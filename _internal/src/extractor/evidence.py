@@ -1,6 +1,7 @@
 """
 Evidence check against the article text (no AI request): is the excerpt really in the article,
-do its numbers match the recorded value.
+do its numbers match the recorded value. ArticleTexts.locate() also finds where a value is printed,
+so ALDET writes that Evidence itself instead of asking the AI.
 """
 
 import re
@@ -288,3 +289,264 @@ class ArticleTexts:
         if absent:
             detail += "; these numbers appear nowhere in the files: " + ", ".join(dict.fromkeys(absent[:6]))
         return "NOT_FOUND", detail
+
+    # -----------------------------------------------------------------------
+    # Locating a value in the text (no AI request): the Evidence of values that
+    # are printed in the article is written by ALDET; only the rest goes to the AI.
+    # -----------------------------------------------------------------------
+
+    def _blocked(self, name: str) -> List[Tuple[int, int]]:
+        """Spans a value must not be taken from: page markers, the reference list and the Introduction."""
+        cache = self.__dict__.setdefault("_blocked_cache", {})
+        if name not in cache:
+            txt, _, _, ref_start, i0, i1 = self.docs[name]
+            spans = [(m.start(), m.end()) for m in _PAGE_MARK_RE.finditer(txt)]
+            spans.append((ref_start, len(txt) + 1))
+            if i0 >= 0:
+                spans.append((i0, i1))
+            cache[name] = spans
+        return cache[name]
+
+    def _number_index(self, name: str) -> Dict[float, List[Tuple[int, str]]]:
+        """Every number printed in a file (outside the blocked spans): |value| -> [(position, printed text)]."""
+        cache = self.__dict__.setdefault("_num_index_cache", {})
+        if name not in cache:
+            txt = self.docs[name][0]
+            blocked = self._blocked(name)
+            index: Dict[float, List[Tuple[int, str]]] = {}
+            for m in _NUM_TOKEN_RE.finditer(txt):
+                if any(a <= m.start() < b for a, b in blocked):
+                    continue
+                tok = m.group(0)
+                seen: set = set()
+                for piece in _token_pieces(tok):
+                    off = m.start() + max(0, tok.find(piece))
+                    for r in number_readings(piece)[0]:
+                        key = round(abs(r), 6)
+                        if (key, off) not in seen:
+                            seen.add((key, off))
+                            index.setdefault(key, []).append((off, piece.strip()))
+            cache[name] = index
+        return cache[name]
+
+    def _page_at(self, name: str, pos: int) -> Optional[str]:
+        page = None
+        for pm in _PAGE_MARK_RE.finditer(self.docs[name][0], 0, pos + 1):
+            page = pm.group(1)
+        return page
+
+    def _excerpt_at(self, name: str, pos: int, length: int) -> Tuple[str, bool]:
+        """(excerpt around a match, looks like a table row): its sentence in prose, its line (with the
+        lines next to it when short) elsewhere. Taken from the text as it is, so the Evidence check finds it."""
+        txt = self.docs[name][0]
+
+        def line_span(p: int) -> Tuple[int, int]:
+            s = txt.rfind("\n", 0, p) + 1
+            e = txt.find("\n", p)
+            return s, (len(txt) if e < 0 else e)
+
+        ls, le = line_span(pos)
+        line = txt[ls:le]
+        is_row = len(_NUM_TOKEN_RE.findall(line)) >= 3 and len(_plain_words(line)) <= 30
+        if le - ls > 320:
+            dot = txt.rfind(". ", ls, pos)
+            s = max(dot + 2 if dot >= 0 else ls, pos - 220)
+            dot = txt.find(". ", pos + length, le)
+            e = min(le if dot < 0 else dot + 1, pos + length + 220)
+        else:
+            s, e = ls, le
+            if e - s < 60:
+                if s > 1:
+                    ps, pe = line_span(s - 2)
+                    if txt[ps:pe].strip() and not _PAGE_MARK_RE.search(txt[ps:pe]):
+                        s = ps
+                if e + 1 < len(txt):
+                    ns, ne = line_span(e + 1)
+                    if txt[ns:ne].strip() and not _PAGE_MARK_RE.search(txt[ns:ne]):
+                        e = ne
+        while s < pos and s > 0 and txt[s - 1].isalnum():
+            s += 1
+        while e > pos + length and e < len(txt) and txt[e].isalnum():
+            e -= 1
+        return re.sub(r"\s+", " ", txt[s:e]).strip(), is_row
+
+    def _candidates(self, value: Any) -> Tuple[List[Tuple[str, int, int, str]], bool]:
+        """([(file, position, length, printed text)], distinctive) of a value in the files.
+
+        A number (or a value led by numbers: "18.9 ± 0.4", "2.37-2.46 mm") is matched by its printed
+        number(s), every number of the value within 120 characters; any other value word for word.
+        Distinctive values (three or more digits, not a round number; text of six or more characters)
+        are unlikely to be in the article by chance."""
+        sval = str(value).strip()
+        num_tokens = [m.group(0) for m in _NUM_TOKEN_RE.finditer(sval)]
+        letters = re.sub(r"[^A-Za-z]", "", _NUM_TOKEN_RE.sub("", sval)).lower()
+        target = _as_float(value)
+        out: List[Tuple[str, int, int, str]] = []
+        if target is not None or (num_tokens and (len(letters) <= 3 or letters in ("to", "and"))):
+            readings = [number_readings(t)[0] for t in num_tokens] if target is None else [[target]]
+            if not readings or not all(readings):
+                return [], False
+            first, others = readings[0][0], [r[0] for r in readings[1:]]
+            digits = re.sub(r"\D", "", re.sub(r"\.0+$", "", sval))
+            distinctive = bool(others) or (len(digits) >= 3 and not (float(first).is_integer() and first % 10 == 0))
+            for name in self.docs:
+                index = self._number_index(name)
+                for pos, printed in index.get(round(abs(first), 6), []):
+                    if all(any(abs(p - pos) <= 120 for p, _ in index.get(round(abs(o), 6), [])) for o in others):
+                        out.append((name, pos, len(printed), printed))
+            return out, distinctive
+        if len(sval) < 3 or len(sval) > 60 or sval.lower() in _GENERIC_VALUES:
+            return [], False
+        pattern = re.compile(r"(?<!\w)" + r"\s+".join(re.escape(w) for w in sval.split()) + r"(?!\w)", re.IGNORECASE)
+        for name in self.docs:
+            txt = self.docs[name][0]
+            blocked = self._blocked(name)
+            for m in pattern.finditer(txt):
+                if not any(a <= m.start() < b for a, b in blocked):
+                    out.append((name, m.start(), m.end() - m.start(), m.group(0)))
+        return out, len(sval) >= 6
+
+    def locate(self, value: Any, column: str, hint_words: set) -> Optional[Dict[str, Any]]:
+        """An Evidence entry (without Record_ID) for a value printed in the article, or None.
+
+        Each place the value is printed is scored by the record's label words (hint_words) and the
+        column name's words within 250 characters (twice for those within 40), and by the unit printed
+        after it: a unit that differs from the column's ("60 °C" for a time in s, "1 min" for a value in
+        s) rules the place out, the column's own unit counts 3. A place is taken only when it clearly
+        wins: a distinctive value printed once, or the place with the highest score (for a common value
+        such as 7 or 25, the column's words must be within 40 characters, or its unit printed after it
+        with the record's label nearby). The excerpt must then pass the same check as the AI's Evidence."""
+        if is_missing_val(value) or not self.docs:
+            return None
+        if isinstance(value, bool) or str(value).strip() in ("0", "1", "0.0", "1.0"):
+            return None  # yes/no flags: a printed 0 or 1 says nothing about them
+        cands, distinctive = self._candidates(value)
+        if not cands or len(cands) > 60:
+            return None
+        col_words = _column_words(column)
+        col_unit = _column_unit(column)
+        is_number = _as_float(value) is not None
+        scored = []
+        for name, pos, length, printed in cands:
+            txt = self.docs[name][0]
+            before = txt[max(0, pos - 14): pos]
+            if is_number and (_NUMBERING_BEFORE_RE.search(before) or re.search(r"\d\s*[:/]\s*$", before)):
+                continue  # "Table 5", "Figure 2", "Eq. (1)", "ref 12", the 1 of "4:1": not a value
+            unit_bonus = 0
+            if is_number and col_unit:
+                after = _unit_after(txt[pos + length: pos + length + 30])
+                if after and after != col_unit:
+                    continue
+                unit_bonus = 3 if after == col_unit else 0
+            words = set(_plain_words(txt[max(0, pos - 250): pos + length + 250]))
+            near = set(_plain_words(txt[max(0, pos - 40): pos + length + 40]))
+            label_hits = len(hint_words & words)
+            col_hits = sum(1 for cw in col_words if any(w.startswith(cw) for w in words))
+            col_near = sum(1 for cw in col_words if any(w.startswith(cw) for w in near))
+            scored.append((label_hits + col_hits + 2 * col_near + unit_bonus, label_hits, col_near, unit_bonus,
+                           name, pos, length, printed))
+        if not scored:
+            return None
+        scored.sort(key=lambda s: -s[0])
+        best = scored[0]
+        runner_up = scored[1][0] if len(scored) > 1 else -1
+        if distinctive:
+            ok = len(scored) == 1 or (best[0] >= 1 and best[0] > runner_up)
+        else:  # the column's words right next to it, or its unit and the record's label
+            ok = best[0] >= 3 and best[0] > runner_up and (best[2] >= 1 or (best[3] and best[1] >= 1))
+        if not ok:
+            return None
+        _, _, _, _, name, pos, length, printed = best
+        excerpt, is_row = self._excerpt_at(name, pos, length)
+        page = self._page_at(name, pos)
+        entry = {
+            "Column_Name": column, "Original_Value": printed, "Recorded_Value": value,
+            "Value_Source": ("TABLE" if is_row else "TEXT") + " (located by ALDET)",
+            "Filename": name, "PDF_Page": page if page else "NaN", "Short_Excerpt": excerpt,
+        }
+        verdict, _ = self.check(entry, value)
+        return entry if verdict in ("VERIFIED", "VERIFIED_AMBIGUOUS_FORMAT") else None
+
+
+_GENERIC_VALUES = {"yes", "no", "true", "false", "none", "other", "others", "not reported", "unknown", "nan",
+                   "n/a", "na", "both", "mixed", "high", "low", "medium"}
+
+_HINT_STOP = {"the", "and", "with", "without", "for", "from", "sample", "samples", "record", "records",
+              "condition", "conditions", "control", "after", "before", "day", "days", "series", "set", "group"}
+
+_COLUMN_STOP = {"value", "values", "mean", "avg", "average", "type", "total", "the", "and", "per", "with",
+                "from", "for", "unit", "units", "reported", "original", "final", "initial", "number", "code",
+                "label", "name", "data", "std", "dev", "sd", "se", "of", "in", "to", "at", "on", "by", "id",
+                "or", "an", "as", "no", "is", "frac", "fraction"}
+
+# Units a column name may end with (Size_nm, Time_s, Temperature_C) and the same units as printed.
+_UNIT_WORDS = {"nm": "nm", "um": "um", "mm": "mm", "s": "s", "sec": "s", "min": "min", "h": "h", "hr": "h",
+               "hrs": "h", "hours": "h", "day": "day", "days": "day", "c": "c", "degc": "c", "mv": "mv",
+               "deg": "deg", "degrees": "deg", "pct": "pct", "percent": "pct", "rpm": "rpm"}
+
+_UNIT_AFTER_RE = re.compile(
+    r"^\s*(?:(?:±|\+/-|\+/−)\s*[\d.,]+\s*)?"
+    r"(°\s*C|◦\s*C|º\s*C|wt\s*%|vol\s*%|%|nm|µm|μm|um|mm|mV|min(?:utes?)?\b|h\b|hr?s?\b|hours?\b|s\b|sec\b|"
+    r"days?\b|°|º|rpm\b|(?:k?g|mg|µg|μg|m?L|ml|k?Da|g/mol|k?W|kV|m?M|mol|wt|vol|ppm|cm|nm|Pa|kPa|MPa|mN|J)\b)")
+
+_NUMBERING_BEFORE_RE = re.compile(
+    r"(?:\b(?:tables?|fig(?:ure)?s?|eqs?|equations?|schemes?|sections?|refs?|references?|entry|entries|step|"
+    r"chapter|vol|no|page|pp?)\.?|\bS)\s*\(?\s*$", re.IGNORECASE)
+
+def _unit_after(text: str) -> str:
+    """The unit printed right after a number (after any ± part), normalized; '' if none."""
+    if re.match(r"\s*[:/]\s*\d", text):
+        return "other"  # a ratio: "4:1", "1/3"
+    m = _UNIT_AFTER_RE.match(text)
+    if not m:
+        return ""
+    u = re.sub(r"\s+", "", m.group(1)).lower().replace("µ", "u").replace("μ", "u")
+    if u in ("°c", "◦c", "ºc"):
+        return "c"
+    if u in ("°", "º"):
+        return "deg"
+    if u.endswith("%"):
+        return "pct"
+    if u.startswith("min"):
+        return "min"
+    if u.startswith("hour") or u in ("h", "hr", "hrs"):
+        return "h"
+    if u.startswith("day"):
+        return "day"
+    if u == "sec":
+        return "s"
+    return u if u in _UNIT_WORDS.values() else "other"
+
+def _column_unit(column: str) -> str:
+    """The unit a column name ends with (or holds: Conc_pct_w_per_v), normalized; '' if none."""
+    parts = [p for p in re.split(r"[_\s]+", str(column).lower()) if p]
+    for p in reversed(parts[1:]):
+        if p in _UNIT_WORDS:
+            return _UNIT_WORDS[p]
+    if any(p in ("frac", "fraction", "dimensionless", "ph") for p in parts):
+        return "none"  # a plain number: "0.5 wt %" is another quantity
+    return ""
+
+def _column_words(column: str) -> List[str]:
+    """Words of a column name to look for near a value ("Droplet_Size_D50_um" -> dropl, size), cut
+    to their first 5 letters so plurals and endings still match. Units are left to _column_unit."""
+    spaced = re.sub(r"([a-z])([A-Z])", r"\1 \2", str(column))
+    words = [w for w in _plain_words(spaced.replace("_", " "))
+             if len(w) >= 2 and w.isalpha() and w not in _COLUMN_STOP and w not in _UNIT_WORDS]
+    return list(dict.fromkeys(w[:5] for w in words))
+
+def record_hint_words(record: Dict[str, Any]) -> set:
+    """Words that identify a record in the article: its label and its short code / sample / name values."""
+    texts = [str(record.get("Record_Label") or "")]
+    for k, v in record.items():
+        nk = str(k).lower()
+        if any(t in nk for t in ("code", "sample", "label", "name", "formulation_id")) and not is_missing_val(v) and len(str(v)) <= 40:
+            texts.append(str(v))
+    out = set()
+    for t in texts:
+        for w in _plain_words(t):
+            if w in _HINT_STOP:
+                continue
+            if len(w) >= 3 or (any(c.isdigit() for c in w) and any(c.isalpha() for c in w)):
+                out.add(w)
+    return out

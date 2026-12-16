@@ -155,6 +155,17 @@ class ExtractionPage:
         trim_h.addStretch(1)
         grid.addLayout(trim_h, 4, 0, 1, 4)
 
+        self.chk_ai_evidence = QCheckBox("Ask the AI for Evidence ALDET cannot find in the text")
+        self.chk_ai_evidence.setToolTip(
+            "Every extracted value needs Evidence (file, page, excerpt). ALDET keeps the Evidence the AI gave with "
+            "the records when the article text confirms it, and finds values printed in the article by itself "
+            "(no AI cost). Checked: the values left (read from figures, calculated, reworded, or printed in many "
+            "places) are sent to the AI in a few more requests. Unchecked: no extra request; those values keep "
+            "whatever Evidence the first answers gave and show up in Review_Flags when it is missing."
+        )
+        self.chk_ai_evidence.setChecked(True)
+        grid.addWidget(self.chk_ai_evidence, 6, 0, 1, 4)
+
         self.spn_parallel = QSpinBox()
         self.spn_parallel.setRange(0, 8)
         self.spn_parallel.setSpecialValueText("Auto")
@@ -759,6 +770,8 @@ class ExtractionPage:
             args.append("--trim-references" if self.chk_trim_refs.isChecked() else "--no-trim-references")
             if not self.chk_article_cache.isChecked():
                 args.append("--no-article-cache")
+            if not self.chk_ai_evidence.isChecked():
+                args.append("--no-ai-evidence")
             args.extend(["--workers", str(self.spn_parallel.value())])
             args.extend(["--on-duplicate", str(self.cmb_ext_dup.currentData() or "skip")])
             if settings.get("plan_model") and settings["plan_model"] != settings["model"]:

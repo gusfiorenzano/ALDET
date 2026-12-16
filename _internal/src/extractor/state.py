@@ -13,6 +13,9 @@ ON_DUPLICATE = "skip"
 PAUSE_REQUESTED = False
 TRIM_PDF_REFERENCES = True
 USE_ARTICLE_CACHE = True
+# --no-ai-evidence: Evidence only from the AI's answers and from values ALDET locates in the text;
+# no extra AI request for the values left.
+AI_EVIDENCE = True
 # --wait-for-quota: when a model's daily quota runs out, wait for the provider's daily reset and go on
 # with the same model (no backup model), so a long extraction spreads over several days on its own.
 WAIT_FOR_QUOTA = False

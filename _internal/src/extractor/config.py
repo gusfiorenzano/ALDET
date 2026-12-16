@@ -80,11 +80,16 @@ OUTLIER_MIN_VALUES = 8
 # list tested formulations missing from its own Records_List (small models tend to stop counting early).
 VERIFY_RECORD_LIST = True
 
-# Evidence is requested apart from the extraction, a few records at a time: in the same answer it
-# competed with the records for the output budget and came back almost empty.
+# Evidence step after the extraction (extractor/completion.collect_evidence): Evidence the AI gave with
+# the records is kept when the article text confirms it, values printed in the article are located by
+# ALDET, and only the rest is requested from the AI (unless the run uses --no-ai-evidence), at most
+# EVIDENCE_VALUES_PER_CALL values of EVIDENCE_RECORDS_PER_CALL records per request (about what 5 whole
+# records per request used to be, the most a model answered in one go).
 EVIDENCE_PASS = True
 
-EVIDENCE_RECORDS_PER_CALL = 5
+EVIDENCE_RECORDS_PER_CALL = 25
+
+EVIDENCE_VALUES_PER_CALL = 200
 
 # Articles extracted at the same time (--workers). 0 = automatic: one article below
 # AUTO_PARALLEL_MIN_RPM, otherwise about one article per 3 requests/min of the plan, so the
