@@ -48,7 +48,7 @@ def salvage_truncated_json(text: str) -> Dict[str, Any]:
     text = _strip_json_wrappers(text)
     decoder = json.JSONDecoder()
     out: Dict[str, Any] = {}
-    for key in ("Screening", "Database", "Evidence", "Dictionary", "Missing_Records"):
+    for key in ("Screening", "Database", "Evidence", "Evidence_Hints", "Dictionary", "Missing_Records"):
         m = re.search(r'"' + key + r'"\s*:\s*\[', text)
         if not m:
             continue
@@ -77,7 +77,7 @@ def parse_model_output(text: str, truncated: bool) -> Optional[Dict[str, Any]]:
         except (json.JSONDecodeError, ValueError):
             pass
     salvaged = salvage_truncated_json(text)
-    if not any(salvaged.get(k) for k in ("Screening", "Database", "Evidence", "Missing_Records")):
+    if not any(salvaged.get(k) for k in ("Screening", "Database", "Evidence", "Evidence_Hints", "Missing_Records")):
         return None
     salvaged["_truncated"] = True
     n_db = len(salvaged.get("Database", []))

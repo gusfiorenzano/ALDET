@@ -228,7 +228,7 @@ def style_workbook(wb: openpyxl.Workbook) -> None:
                     cell.fill, cell.font = fill_green, green_font
                     cell.alignment = Alignment(horizontal="center", vertical="center")
                 elif val_up in ("PENDING", "PENDING_HUMAN", "PARTIAL", "NOT_DEFINED", "VERIFIED_NOT_VERBATIM", "TEXT_NOT_VERBATIM",
-                                "VERIFIED_AMBIGUOUS_FORMAT", "FROM_INTRODUCTION", "FIGURE_REVIEW"):
+                                "VERIFIED_AMBIGUOUS_FORMAT", "FROM_INTRODUCTION", "FIGURE_REVIEW", "TEXT_FOUND_INTERPRETED"):
                     cell.fill, cell.font = fill_amber, amber_font
                     cell.alignment = Alignment(horizontal="center", vertical="center")
                 elif val_up in ("DUPLICATE", "OUT OF SCOPE", "FAILED", "DIVERGENT", "CONFLICT", "NOT_FOUND", "VALUE_NOT_IN_EXCERPT", "FROM_REFERENCES"):

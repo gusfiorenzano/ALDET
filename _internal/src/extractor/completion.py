@@ -13,7 +13,6 @@ from extractor.util import _as_dict_list, _to_int
 from extractor.console import _log_ok, _log_step, _log_warn
 from extractor.config import (
     ARTICLE_LEVEL_COLUMN_KEYS, EVIDENCE_GUIDE, EVIDENCE_PASS, EVIDENCE_RECORDS_PER_CALL, EVIDENCE_VALUES_PER_CALL,
-    HEADERS_EVIDENCE,
     MAX_CONTINUATION_CALLS, RECORD_ID_PREFIX, RECORDS_PER_CONTINUATION, VERIFY_RECORD_LIST,
 )
 from extractor.fields import _record_label, is_missing_val, normalize_evidence_entry
@@ -202,7 +201,26 @@ def _evidence_view(rec: Dict[str, Any]) -> Dict[str, Any]:
 GOOD_AUTO_CHECKS = {
     "VERIFIED", "VERIFIED_AMBIGUOUS_FORMAT", "VERIFIED_UNIT_CONVERSION", "VERIFIED_NOT_VERBATIM",
     "TEXT_FOUND_CALCULATED", "TEXT_FOUND", "TEXT_NOT_VERBATIM", "FIGURE_REVIEW", "NOT_CHECKED",
+    "TEXT_FOUND_INTERPRETED",
 }
+
+EVIDENCE_HINT_INSTRUCTION = (
+    "Answer ONLY with a JSON object {\"Evidence_Hints\": [...]}: one object per record, with \"Record_ID\" exactly as "
+    "given and, for EVERY value shown, the same key with a short hint string instead of the value:\n"
+    "  \"<text as printed>|p<PDF page>|<table or figure>|<note>\"\n"
+    "- <text as printed>: copied WORD FOR WORD from the file, at most 12 words: the number with its unit as printed "
+    "(\"1 min\", \"3.4 ± 0.2 µm\", \"70:30 v/v\") or, for a category or a summarized value, the shortest phrase of the "
+    "article that supports it (\"used as stabilizers for emulsions\"). Never the converted or normalized value.\n"
+    "- p<PDF page>: the page of the PDF file (1 = first page of the file), always.\n"
+    "- <table or figure>: only when the value is in one (\"Table 2\", \"Fig 3b\", \"Table S1\").\n"
+    "- <note>: only when needed: calc (calculated from printed numbers), digitized (read from a graph), fig (printed "
+    "in a figure), supp (in a supplementary file) or a very short remark on a conflict or doubt.\n"
+    "For a value read from a graph with no printed text, start with an empty text: \"|p5|Fig 3b|digitized\".\n"
+    "Values you left null because of a conflict, range, inequality or censored value: add them as "
+    "\"_missing\": {\"<key>\": \"<reason>\"} in the record's object.\n"
+    "Example: {\"Evidence_Hints\": [{\"Record_ID\": \"R003\", \"Time_s\": \"1 min|p3\", \"Size_um\": \"3.4 µm|p7|Table 2\"}]}\n"
+    "No Screening, no Database, no Evidence list, no other records.\n"
+)
 
 def _norm_key(name: Any) -> str:
     return re.sub(r"[^a-z0-9]", "", str(name).lower())
@@ -225,7 +243,9 @@ def collect_evidence(pdata: Dict[str, Any], call_ai: Any, main_path: Optional[Pa
        repeated in several records of the article (same column, same value) gets one Evidence for all.
     3. Only the values left (figures, calculations, reworded text, numbers printed in many places)
        are sent to the AI, EVIDENCE_VALUES_PER_CALL values at most per request; with --no-ai-evidence
-       they keep whatever the first answers gave.
+       they keep whatever the first answers gave. The AI answers each value with a short hint (text as
+       printed, page, table or figure, note) and ALDET builds the whole entry from the article text
+       (ArticleTexts.from_hint); an answer with whole Evidence entries is still accepted.
 
     Records first get unique Record_IDs, so each Evidence entry links to its record when the
     workbook is written."""
@@ -340,8 +360,46 @@ def collect_evidence(pdata: Dict[str, Any], call_ai: Any, main_path: Optional[Pa
                           f"the text by ALDET, {n_reused} shared with another record, {n_pending + n_followers} left "
                           f"({n_pending} different)")
 
+    def hint_entries(res: Dict[str, Any], ids: set) -> List[Dict[str, Any]]:
+        """Whole Evidence entries built by ALDET from the AI's short hints."""
+        out: List[Dict[str, Any]] = []
+        for obj in _as_dict_list(res.get("Evidence_Hints")):
+            rid = str(obj.get("Record_ID", "")).strip()
+            if rid not in by_id and rid in by_label:
+                rid = by_label[rid]
+            if rid not in ids or rid not in by_id:
+                continue
+            rec = by_id[rid]
+            words = record_hint_words(rec)
+            for k, hint in obj.items():
+                if k in ("Record_ID", "Record_Label"):
+                    continue
+                if k == "_missing" and isinstance(hint, dict):
+                    for mk, reason in hint.items():
+                        out.append({"Record_ID": rid, "Column_Name": mk, "Missing_Reason": str(reason)})
+                    continue
+                key = keys_of[rid].get(_norm_key(k))
+                if not key or not isinstance(hint, (str, int, float)):
+                    continue
+                if texts is not None:
+                    try:
+                        e = texts.from_hint(rec.get(key), key, str(hint), words)
+                    except Exception:
+                        e = None
+                else:
+                    e = None
+                if e is None:
+                    parts = str(hint).split("|")
+                    e = {"Column_Name": key, "Original_Value": parts[0], "Recorded_Value": rec.get(key),
+                         "Short_Excerpt": parts[0], "Value_Source": "TEXT (from AI hint)",
+                         "PDF_Page": next((re.sub(r"\D", "", p) for p in parts[1:] if re.fullmatch(r"\s*p\.?\s*\d+\s*", p, re.I)), "NaN")}
+                e["Record_ID"] = rid
+                out.append(e)
+        return out
+
     # 3. The rest from the AI
-    guide = ("\nEvidence rules from the protocol:\n" + EVIDENCE_GUIDE + "\n") if EVIDENCE_GUIDE else ""
+    guide = ("\nEvidence rules from the protocol (what to look for; the answer format below replaces any format "
+             "they give):\n" + EVIDENCE_GUIDE + "\n") if EVIDENCE_GUIDE else ""
     new_evidence: List[Dict[str, Any]] = []
     answered: set = set()
     calls = 0
@@ -355,17 +413,10 @@ def collect_evidence(pdata: Dict[str, Any], call_ai: Any, main_path: Optional[Pa
             "EVIDENCE REQUEST FOR THIS ARTICLE (records and Screening are already done):\n"
             "These are values you extracted from this article (the others already have their Evidence):\n"
             + json.dumps(group, ensure_ascii=False)
-            + "\n\nFor EACH of these records, write one Evidence entry for every value shown (Column_Name = the key exactly "
-            "as written, Record_ID = the record's Record_ID exactly as given), and one entry with Missing_Reason for each "
-            "value of the protocol you left null in these records because of a conflict, range, inequality or censored "
-            "value. Locate every value in the files (filename, "
-            "page, section, table or figure) and copy a short excerpt. Never change the record values here: if the article "
-            "does not support a value, say so in Pending_Issue.\n"
+            + "\n\nFor EACH of these values, say where it is in the files, so ALDET can find the excerpt. Never change "
+            "the record values here: if the article does not support a value, say so in the note.\n"
             + guide
-            + "Answer ONLY with a JSON object {\"Evidence\": [...]}: no Screening, no Database, no other records. "
-            "Each Evidence entry uses EXACTLY these field names (they replace any other names given above): "
-            + ", ".join(h for h in HEADERS_EVIDENCE if h not in ("Evidence_ID", "Article_ID", "Reviewer", "Verification_Status"))
-            + ". Column_Name is always filled with the record key.\n"
+            + EVIDENCE_HINT_INSTRUCTION
         )
         calls += 1
         n_vals = sum(len(v) - 2 for v in group)
@@ -380,6 +431,14 @@ def collect_evidence(pdata: Dict[str, Any], call_ai: Any, main_path: Optional[Pa
             return
         ids = {str(v["Record_ID"]) for v in group}
         got = []
+        for e in hint_entries(res, ids):
+            pr = pair_of(e)
+            if pr is not None and pr[0] in ids:
+                got.append(e)
+                answered.add(pr)
+            elif pr is None and not is_missing_val(e.get("Missing_Reason")):
+                got.append(e)
+        # An answer in the old form (whole Evidence entries) is used as it is.
         for e in map(normalize_evidence_entry, _as_dict_list(res.get("Evidence"))):
             pr = pair_of(e)
             if pr is None and len(group) == 1:

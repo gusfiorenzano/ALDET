@@ -83,13 +83,13 @@ VERIFY_RECORD_LIST = True
 # Evidence step after the extraction (extractor/completion.collect_evidence): Evidence the AI gave with
 # the records is kept when the article text confirms it, values printed in the article are located by
 # ALDET, and only the rest is requested from the AI (unless the run uses --no-ai-evidence), at most
-# EVIDENCE_VALUES_PER_CALL values of EVIDENCE_RECORDS_PER_CALL records per request (about what 5 whole
-# records per request used to be, the most a model answered in one go).
+# EVIDENCE_VALUES_PER_CALL values of EVIDENCE_RECORDS_PER_CALL records per request. The AI answers each
+# value with a short hint ("1 min|p3|Table 2", about 15 tokens) and ALDET builds the whole Evidence entry.
 EVIDENCE_PASS = True
 
-EVIDENCE_RECORDS_PER_CALL = 25
+EVIDENCE_RECORDS_PER_CALL = 40
 
-EVIDENCE_VALUES_PER_CALL = 200
+EVIDENCE_VALUES_PER_CALL = 400
 
 # Articles extracted at the same time (--workers). 0 = automatic: one article below
 # AUTO_PARALLEL_MIN_RPM, otherwise about one article per 3 requests/min of the plan, so the

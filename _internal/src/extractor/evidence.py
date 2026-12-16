@@ -244,6 +244,8 @@ class ArticleTexts:
             return (res if verbatim else "VERIFIED_NOT_VERBATIM"), loc
         if str(ev.get("Value_Source") or "").upper().split(" ")[0] == "CALCULATED":
             return "TEXT_FOUND_CALCULATED", f"Excerpt found ({loc}); value is a calculation"
+        if _as_float(value) is None and not re.search(r"\d", str(value)):
+            return "TEXT_FOUND_INTERPRETED", f"Excerpt found ({loc}); '{value}' is a category or wording that sums it up"
         return "VALUE_NOT_IN_EXCERPT", f"Excerpt found ({loc}) but {value} is not in it"
 
     def check(self, ev: Dict[str, Any], value: Any) -> Tuple[str, str]:
@@ -406,26 +408,13 @@ class ArticleTexts:
                     out.append((name, m.start(), m.end() - m.start(), m.group(0)))
         return out, len(sval) >= 6
 
-    def locate(self, value: Any, column: str, hint_words: set) -> Optional[Dict[str, Any]]:
-        """An Evidence entry (without Record_ID) for a value printed in the article, or None.
-
-        Each place the value is printed is scored by the record's label words (hint_words) and the
-        column name's words within 250 characters (twice for those within 40), and by the unit printed
-        after it: a unit that differs from the column's ("60 °C" for a time in s, "1 min" for a value in
-        s) rules the place out, the column's own unit counts 3. A place is taken only when it clearly
-        wins: a distinctive value printed once, or the place with the highest score (for a common value
-        such as 7 or 25, the column's words must be within 40 characters, or its unit printed after it
-        with the record's label nearby). The excerpt must then pass the same check as the AI's Evidence."""
-        if is_missing_val(value) or not self.docs:
-            return None
-        if isinstance(value, bool) or str(value).strip() in ("0", "1", "0.0", "1.0"):
-            return None  # yes/no flags: a printed 0 or 1 says nothing about them
-        cands, distinctive = self._candidates(value)
-        if not cands or len(cands) > 60:
-            return None
+    def _score_places(self, cands: List[Tuple[str, int, int, str]], column: str, hint_words: set,
+                      is_number: bool, check_unit: bool) -> List[Tuple[Any, ...]]:
+        """Places a value is printed, best first: (score, label hits, column words within 40 characters,
+        unit bonus, file, position, length, printed text). Numbering (Table 5, Eq. 1) and ratios are left
+        out; with check_unit, so are places followed by a unit other than the column's."""
         col_words = _column_words(column)
-        col_unit = _column_unit(column)
-        is_number = _as_float(value) is not None
+        col_unit = _column_unit(column) if check_unit else ""
         scored = []
         for name, pos, length, printed in cands:
             txt = self.docs[name][0]
@@ -445,9 +434,147 @@ class ArticleTexts:
             col_near = sum(1 for cw in col_words if any(w.startswith(cw) for w in near))
             scored.append((label_hits + col_hits + 2 * col_near + unit_bonus, label_hits, col_near, unit_bonus,
                            name, pos, length, printed))
+        scored.sort(key=lambda s: -s[0])
+        return scored
+
+    def _page_span(self, name: str, page: str) -> Optional[Tuple[int, int]]:
+        """(start, end) of a PDF page in a file's text; None if the file has no such page."""
+        txt = self.docs[name][0]
+        marks = list(_PAGE_MARK_RE.finditer(txt))
+        for k, m in enumerate(marks):
+            if m.group(1) == page:
+                return m.end(), (marks[k + 1].start() if k + 1 < len(marks) else len(txt))
+        return None
+
+    def _phrase_places(self, name: str, phrase: str) -> List[Tuple[str, int, int, str]]:
+        """Every place a phrase is printed in a file, tolerant to spaces, line breaks, hyphenation and
+        symbols (letters and digits only are compared)."""
+        _, compact, idx, _, _, _ = self.docs[name]
+        cp = _compact_with_index(phrase)[0]
+        out: List[Tuple[str, int, int, str]] = []
+        if len(cp) < 2:
+            return out
+        k = compact.find(cp)
+        while k >= 0 and len(out) < 60:
+            a, b = idx[k], idx[k + len(cp) - 1] + 1
+            out.append((name, a, b - a, self.docs[name][0][a:b]))
+            k = compact.find(cp, k + 1)
+        return out
+
+    def from_hint(self, value: Any, column: str, hint: str, hint_words: set) -> Dict[str, Any]:
+        """A whole Evidence entry (without Record_ID) built from the AI's short hint for a value:
+        "<text as printed>|p<page>|<table or figure>|<calc, fig, digitized or a note>", every part
+        after the first optional and in any order ("supp" or a file name points to a supplement).
+
+        The printed text is looked for on the given page (anywhere in the files when it is not there),
+        and the place that best fits the column and the record is taken, with its sentence or table
+        row as the excerpt. When it is in none of the files, the entry keeps the printed text as its
+        excerpt, so the Evidence check marks it for review. Nothing the AI said is dropped: the printed
+        text goes to Original_Value, the table or figure to Table_Figure, a note to Pending_Issue."""
+        parts = [p.strip() for p in str(hint).split("|")]
+        printed = parts[0] if parts else ""
+        page = where = file_hint = section = ""
+        source = ""
+        notes: List[str] = []
+        for part in parts[1:]:
+            low = part.lower().strip(" .")
+            if not part:
+                continue
+            m = re.fullmatch(r"(?:p|pg|page)\.?\s*(\d+)", low)
+            if m:
+                page = m.group(1)
+            elif low in ("calc", "calculated", "computed", "derived"):
+                source = "CALCULATED"
+            elif low in ("fig", "figure", "figure_label", "label"):
+                source = source or "FIGURE_LABEL"
+            elif low in ("digitized", "digitised", "graph", "plot", "read from graph"):
+                source = "DIGITIZED"
+            elif low in ("supp", "supplement", "si", "supplementary", "esi"):
+                file_hint = file_hint or "supplement"
+            elif re.match(r"(?:tab(?:le)?|fig(?:ure)?|scheme|chart|graph)\.?\s*[a-z]?s?\d", low) or re.fullmatch(r"[tfs]\d+[a-z]?", low):
+                where = part
+            elif re.search(r"\.(?:pdf|docx?|xlsx?|csv|txt)$", low):
+                file_hint = part
+            elif re.fullmatch(r"(?:\d+(?:\.\d+)*\.?\s*)?(?:abstract|introduction|(?:materials?\s+and\s+)?methods?|materials|"
+                              r"experimental(?:\s+section)?|results?(?:\s+and\s+discussion)?|discussion|conclusions?|"
+                              r"supporting\s+information|appendix)", low):
+                section = part
+            else:
+                notes.append(part)
+        names = list(self.docs)
+        if file_hint == "supplement":
+            names = names[1:] + names[:1]
+        elif file_hint:
+            names = self._ordered(file_hint)
+        is_number_led = bool(printed) and bool(_NUM_TOKEN_RE.match(printed.strip()))
+        best = None
+        if printed and not is_missing_val(printed):
+            for restrict in ((True, False) if page else (False,)):
+                for name in names:
+                    span = self._page_span(name, page) if restrict else None
+                    if restrict and span is None:
+                        continue
+                    # Numbers are matched as whole printed numbers (the 0.1 of "0.01" or "10.1016" is not
+                    # 0.1 or 10); text, and numbers not found that way, letter for letter.
+                    cands = [c for c in self._candidates(printed)[0] if c[0] == name] if is_number_led else []
+                    if not cands and not is_number_led:
+                        cands = self._phrase_places(name, printed)
+                    if span:
+                        cands = [c for c in cands if span[0] <= c[1] < span[1]]
+                    blocked = self._blocked(name)
+                    cands = [c for c in cands if not any(a <= c[1] < b for a, b in blocked)] or cands
+                    if cands:
+                        scored = self._score_places(cands, column, hint_words, is_number_led, False)
+                        if scored:
+                            best = scored[0]
+                            break
+                if best:
+                    break
+        entry: Dict[str, Any] = {
+            "Column_Name": column, "Original_Value": printed if printed else "NaN", "Recorded_Value": value,
+            "Table_Figure": where or "NaN", "Section": section or "NaN",
+            "Pending_Issue": "; ".join(notes) if notes else "NaN",
+        }
+        if best:
+            _, _, _, _, name, pos, length, _ = best
+            excerpt, is_row = self._excerpt_at(name, pos, length)
+            found_page = self._page_at(name, pos)
+            if where.lower().startswith(("t", "tab")):
+                is_row = True
+            entry.update({
+                "Value_Source": (source or ("TABLE" if is_row else "TEXT")) + " (from AI hint)",
+                "Filename": name, "PDF_Page": found_page or page or "NaN", "Short_Excerpt": excerpt,
+            })
+        else:
+            if not source and where.lower().startswith("f"):
+                source = "FIGURE_LABEL"
+            entry.update({
+                "Value_Source": (source or "TEXT") + " (from AI hint)",
+                "Filename": names[0] if names else "NaN", "PDF_Page": page or "NaN",
+                "Short_Excerpt": printed if printed else "NaN",
+            })
+        return entry
+
+    def locate(self, value: Any, column: str, hint_words: set) -> Optional[Dict[str, Any]]:
+        """An Evidence entry (without Record_ID) for a value printed in the article, or None.
+
+        Each place the value is printed is scored by the record's label words (hint_words) and the
+        column name's words within 250 characters (twice for those within 40), and by the unit printed
+        after it: a unit that differs from the column's ("60 °C" for a time in s, "1 min" for a value in
+        s) rules the place out, the column's own unit counts 3. A place is taken only when it clearly
+        wins: a distinctive value printed once, or the place with the highest score (for a common value
+        such as 7 or 25, the column's words must be within 40 characters, or its unit printed after it
+        with the record's label nearby). The excerpt must then pass the same check as the AI's Evidence."""
+        if is_missing_val(value) or not self.docs:
+            return None
+        if isinstance(value, bool) or str(value).strip() in ("0", "1", "0.0", "1.0"):
+            return None  # yes/no flags: a printed 0 or 1 says nothing about them
+        cands, distinctive = self._candidates(value)
+        if not cands or len(cands) > 60:
+            return None
+        scored = self._score_places(cands, column, hint_words, _as_float(value) is not None, True)
         if not scored:
             return None
-        scored.sort(key=lambda s: -s[0])
         best = scored[0]
         runner_up = scored[1][0] if len(scored) > 1 else -1
         if distinctive:
