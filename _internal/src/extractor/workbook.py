@@ -2,6 +2,7 @@
 The Excel workbook and CSV: sheets, styling, summary, review flags and quality report.
 """
 
+import copy
 import csv
 import datetime
 import os
@@ -167,7 +168,19 @@ def update_summary_sheet(wb: openpyxl.Workbook) -> None:
     for cname, filled, missing, pct in col_stats:
         ws_sum.append([cname, filled, missing, pct])
 
-def style_workbook(wb: openpyxl.Workbook) -> None:
+_GREEN_VALUES = {"INCLUDED", "COMPLETE", "VERIFIED", "YES", "TEXT_FOUND", "VERIFIED_UNIT_CONVERSION", "TEXT_FOUND_CALCULATED"}
+_AMBER_VALUES = {"PENDING", "PENDING_HUMAN", "PARTIAL", "NOT_DEFINED", "VERIFIED_NOT_VERBATIM", "TEXT_NOT_VERBATIM",
+                 "VERIFIED_AMBIGUOUS_FORMAT", "FROM_INTRODUCTION", "FIGURE_REVIEW", "TEXT_FOUND_INTERPRETED"}
+_ROSE_VALUES = {"DUPLICATE", "OUT OF SCOPE", "FAILED", "DIVERGENT", "CONFLICT", "NOT_FOUND", "VALUE_NOT_IN_EXCERPT", "FROM_REFERENCES"}
+
+def sheet_marks(wb: openpyxl.Workbook) -> Dict[str, Tuple[Any, int, int]]:
+    """Per sheet: (sheet, first row not yet written, column count). Lets style_workbook style only new rows."""
+    return {ws.title: (ws, ws.max_row + 1, ws.max_column) for ws in wb.worksheets}
+
+def style_workbook(wb: openpyxl.Workbook, styled: Optional[Dict[str, Tuple[Any, int, int]]] = None) -> None:
+    """Styles every sheet. With `styled` (from sheet_marks before the rows were added), a sheet that is the
+    same object with the same columns keeps the styling saved with it and only its new rows are styled:
+    restyling every cell on each save made saving slower with every article."""
     thin_side = Side(style="thin", color="D9E1F2")
     hdr_bottom = Side(style="medium", color="112B44")
     cell_border = Border(left=thin_side, right=thin_side, top=thin_side, bottom=thin_side)
@@ -190,6 +203,7 @@ def style_workbook(wb: openpyxl.Workbook) -> None:
     audit_suffix_set = set(ALL_AUDIT_COLUMNS)
     wrap_keywords = ("title", "summary", "notes", "definition", "excerpt", "justification", "issues", "description", "discrepancies", "corrected")
 
+    style_cache: Dict[Tuple[str, bool], Any] = {}
     for sheet in wb.worksheets:
         tab_hex, hdr_hex = SHEET_THEMES.get(sheet.title, ("1F4E78", "1F4E78"))
         sheet.sheet_properties.tabColor = tab_hex
@@ -208,43 +222,58 @@ def style_workbook(wb: openpyxl.Workbook) -> None:
             cell.border = hdr_border
             cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
 
-        for r_idx in range(2, sheet.max_row + 1):
-            row_fill = zebra_fill if r_idx % 2 == 0 else white_fill
+        mark = (styled or {}).get(sheet.title)
+        first_row = mark[1] if mark and mark[0] is sheet and mark[2] == sheet.max_column else 2
+        center = Alignment(horizontal="center", vertical="center")
+        right = Alignment(horizontal="right", vertical="center")
+        left = {w: Alignment(horizontal="left", vertical="center", wrap_text=w) for w in (False, True)}
+        looks = {  # kind -> (fill, font, alignment); None fill = the row's zebra fill
+            "nan": (None, nan_font, center), "green": (fill_green, green_font, center),
+            "amber": (fill_amber, amber_font, center), "rose": (fill_rose, rose_font, center),
+            "id": (None, id_font, center), "num": (None, body_font, right),
+            "text": (None, body_font, left[False]), "wrap": (None, body_font, left[True]),
+        }
+        col_wrap = [any(k in h.lower() for k in wrap_keywords) for h in headers]
+        col_id = [h.lower().endswith("_id") or h.lower() == "database_row" for h in headers]
+        n_cols = sheet.max_column
+        for r_idx in range(max(first_row, 2), sheet.max_row + 1):
+            even = r_idx % 2 == 0
             sheet.row_dimensions[r_idx].height = 22
-            for c_idx in range(1, sheet.max_column + 1):
+            for c_idx in range(1, n_cols + 1):
                 cell = sheet.cell(r_idx, c_idx)
-                hdr_low = headers[c_idx - 1].lower() if c_idx - 1 < len(headers) else ""
                 val = cell.value
                 val_str = str(val).strip() if val is not None else ""
                 val_up = val_str.upper()
-                cell.border = cell_border
-                cell.fill = row_fill
-                should_wrap = any(k in hdr_low for k in wrap_keywords)
-
                 if val_str == "NaN" or val is None:
-                    cell.font = nan_font
-                    cell.alignment = Alignment(horizontal="center", vertical="center")
-                elif val_up in ("INCLUDED", "COMPLETE", "VERIFIED", "YES", "TEXT_FOUND", "VERIFIED_UNIT_CONVERSION", "TEXT_FOUND_CALCULATED"):
-                    cell.fill, cell.font = fill_green, green_font
-                    cell.alignment = Alignment(horizontal="center", vertical="center")
-                elif val_up in ("PENDING", "PENDING_HUMAN", "PARTIAL", "NOT_DEFINED", "VERIFIED_NOT_VERBATIM", "TEXT_NOT_VERBATIM",
-                                "VERIFIED_AMBIGUOUS_FORMAT", "FROM_INTRODUCTION", "FIGURE_REVIEW", "TEXT_FOUND_INTERPRETED"):
-                    cell.fill, cell.font = fill_amber, amber_font
-                    cell.alignment = Alignment(horizontal="center", vertical="center")
-                elif val_up in ("DUPLICATE", "OUT OF SCOPE", "FAILED", "DIVERGENT", "CONFLICT", "NOT_FOUND", "VALUE_NOT_IN_EXCERPT", "FROM_REFERENCES"):
-                    cell.fill, cell.font = fill_rose, rose_font
-                    cell.alignment = Alignment(horizontal="center", vertical="center")
-                elif hdr_low.endswith("_id") or hdr_low == "database_row":
-                    cell.font = id_font
-                    cell.alignment = Alignment(horizontal="center", vertical="center")
+                    kind = "nan"
+                elif val_up in _GREEN_VALUES:
+                    kind = "green"
+                elif val_up in _AMBER_VALUES:
+                    kind = "amber"
+                elif val_up in _ROSE_VALUES:
+                    kind = "rose"
+                elif c_idx <= len(headers) and col_id[c_idx - 1]:
+                    kind = "id"
                 elif isinstance(val, (int, float)):
-                    cell.font = body_font
-                    cell.alignment = Alignment(horizontal="right", vertical="center")
+                    kind = "num"
                 else:
-                    cell.font = body_font
-                    cell.alignment = Alignment(horizontal="left", vertical="center", wrap_text=should_wrap)
+                    kind = "wrap" if c_idx <= len(headers) and col_wrap[c_idx - 1] else "text"
+                # Setting font/fill/alignment one by one looks each up in the workbook's style tables, which
+                # is slow on thousands of cells: style the first cell of each look, then copy its style ids.
+                key = (kind, even)
+                look = style_cache.get(key)
+                if look is None:
+                    fill, font, align = looks[kind]
+                    cell.border = cell_border
+                    cell.fill = fill or (zebra_fill if even else white_fill)
+                    cell.font, cell.alignment = font, align
+                    style_cache[key] = copy.copy(cell._style)
+                else:
+                    num_fmt = cell._style.numFmtId if cell._style is not None else 0  # keep the cell's number format
+                    cell._style = copy.copy(look)
+                    cell._style.numFmtId = num_fmt
 
-        for col in sheet.columns:
+        for col in sheet.iter_cols(min_row=1, max_row=min(sheet.max_row, 60)):
             col_idx = col[0].column
             hdr_low = headers[col_idx - 1].lower() if col_idx - 1 < len(headers) else ""
             max_len = max((len(str(c.value or "")) for c in col[:60]), default=10)
@@ -581,6 +610,7 @@ class ExcelManager:
 
     def append_data(self, extraction_result: Dict[str, Any], main_path: Path, supplement_paths: List[Path], model_used: str = ""):
         wb = openpyxl.load_workbook(self.excel_path)
+        marks: Optional[Dict[str, Tuple[Any, int, int]]] = sheet_marks(wb)
         model_label = model_used or _TS.last_used_model or f"{DEFAULT_PROVIDER} / {DEFAULT_MODEL}"
         try:
             raw_records = extraction_result.get("Database", [])
@@ -601,6 +631,7 @@ class ExcelManager:
             version_note = ""
             if duplicate_of_id and state.ON_DUPLICATE == "replace":
                 self._remove_article(wb, duplicate_of_id)
+                marks = None  # rows were removed: the zebra stripes shift, so restyle everything
                 canonical_article_id, duplicate_of_id = duplicate_of_id, None
                 version_note = "Replaced the earlier extraction of this article"
             else:
@@ -789,7 +820,7 @@ class ExcelManager:
             except Exception as q_err:
                 _log_warn("Quality report not updated", str(q_err)[:160])
             update_summary_sheet(wb)
-            style_workbook(wb)
+            style_workbook(wb, marks)
             safe_save_workbook(wb, self.excel_path)
         finally:
             wb.close()
