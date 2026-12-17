@@ -510,6 +510,7 @@ def main():
                     rate_limiter.mark_processed(fn)
                     clear_failed_file(args.failed_file, fn)
                     processed_count += 1
+                    api_usage.record_article_saved()
                     n_rec = len(pdata.get("Database", []))
                     _log_ok(f"Saved '{sanitize_filename_for_upload(fn)}' — {_bold(f'{n_rec} record(s)')} written · {already_done + processed_count}/{target_total} articles saved  {took}")
                 batches_completed += 1
@@ -548,6 +549,7 @@ def main():
         excel_manager.append_data(single_ext, main_path, supps, model_used=_model_label())
         rate_limiter.mark_processed(fn)
         clear_failed_file(args.failed_file, fn)
+        api_usage.record_article_saved()
         n_rec = len(single_ext.get("Database", []))
         _log_ok(f"Recovered '{sanitize_filename_for_upload(fn)}' — {_bold(f'{n_rec} record(s)')} saved · {already_done + processed_count + 1}/{target_total} articles saved  {_dim(f'· took {format_duration(time.time() - t0)}')}")
         return True

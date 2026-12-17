@@ -472,6 +472,10 @@ class ExtractionPage:
             if m_eta:
                 self._ext_last_eta = m_eta.group(1).strip()
             if tot_v > 0:
+                if (done_v, tot_v) != (self._ext_saved_n, self._ext_total_n):
+                    # The engine's count is the reference: keep the "saved" line in step with the bar.
+                    self._ext_saved_n, self._ext_total_n = done_v, tot_v
+                    self._set_saved_label()
                 self.ext_progress.setRange(0, tot_v)
                 self.ext_progress.setValue(done_v)
                 pct = (done_v / tot_v) * 100.0
@@ -609,7 +613,9 @@ class ExtractionPage:
 
             state_file = launcher.get_prompt_state_file(prompt_path)
             failed_file = launcher.get_prompt_failed_file(prompt_path)
-            total_articles = len(launcher._list_input_article_files(launcher.ARTICLES_DIR))
+            # Supplements travel with their main article, so only main articles count (as in the engine).
+            total_articles = sum(1 for f in launcher._list_input_article_files(launcher.ARTICLES_DIR)
+                                 if not aldet_shared.is_supplement_name(f.name))
             done_already = 0 if self.cmb_ext_mode.currentIndex() == 1 else launcher.get_resume_count(state_file)
             self._ext_pause_state = ""
             self._ext_state_file = state_file

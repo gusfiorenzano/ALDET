@@ -21,6 +21,11 @@ import app_paths
 USAGE_FILE = app_paths.INTERNAL_DIR / "state" / "api_usage.json"
 _LOCK = threading.Lock()
 
+# Extraction requests and articles saved per local day, all models together: their ratio turns the
+# requests left into an estimate of articles left. Recent days only, so a new prompt soon counts.
+_HISTORY_KEY = "_extraction_history"
+HISTORY_DAYS = 14
+
 
 def _reset_tz(provider: str) -> Any:
     if provider == "gemini":
@@ -80,8 +85,23 @@ def _today_entry(data: Dict[str, Any], provider: str, model: str, api_key: str) 
     return e
 
 
-def record(provider: str, model: str, api_key: str, requests: int = 1, tokens: int = 0) -> None:
-    """Adds requests and tokens sent today with this model."""
+def _add_history(data: Dict[str, Any], requests: int = 0, articles: int = 0) -> None:
+    hist = data.get(_HISTORY_KEY)
+    if not isinstance(hist, dict):
+        hist = data[_HISTORY_KEY] = {}
+    day = datetime.date.today().isoformat()
+    h = hist.setdefault(day, {"requests": 0, "articles": 0})
+    h["requests"] = max(0, int(h.get("requests", 0)) + int(requests))
+    h["articles"] = max(0, int(h.get("articles", 0)) + int(articles))
+    oldest = (datetime.date.today() - datetime.timedelta(days=HISTORY_DAYS - 1)).isoformat()
+    for d in [d for d in hist if d < oldest]:
+        del hist[d]
+
+
+def record(provider: str, model: str, api_key: str, requests: int = 1, tokens: int = 0,
+           extraction: bool = False) -> None:
+    """Adds requests and tokens sent today with this model. extraction: sent while extracting
+    articles (they count in the requests-per-article estimate; Designer or coach requests do not)."""
     if not provider or not model:
         return
     with _LOCK:
@@ -90,9 +110,33 @@ def record(provider: str, model: str, api_key: str, requests: int = 1, tokens: i
             e = _today_entry(data, provider, model, api_key)
             e["requests"] = max(0, int(e.get("requests", 0)) + int(requests))
             e["tokens"] = max(0, int(e.get("tokens", 0)) + int(tokens))
+            if extraction and requests:
+                _add_history(data, requests=requests)
             _save(data)
         except Exception:
             pass  # the count is informative only: never break an extraction over it
+
+
+def record_article_saved(count: int = 1) -> None:
+    """An article extracted by the AI was saved (articles taken from the cache cost no request)."""
+    with _LOCK:
+        try:
+            data = _load()
+            _add_history(data, articles=count)
+            _save(data)
+        except Exception:
+            pass
+
+
+def requests_per_article() -> float:
+    """Average extraction requests per saved article over the last days (follow-ups, retries and
+    failed attempts included), or 0 until an article was extracted."""
+    hist = _load().get(_HISTORY_KEY)
+    if not isinstance(hist, dict):
+        return 0.0
+    req = sum(int(h.get("requests", 0)) for h in hist.values() if isinstance(h, dict))
+    art = sum(int(h.get("articles", 0)) for h in hist.values() if isinstance(h, dict))
+    return max(1.0, req / art) if art > 0 and req > 0 else 0.0
 
 
 def daily_limit_in_error(err_text: str) -> int:
@@ -144,6 +188,7 @@ def summary(provider: str, model: str, api_key: str, configured_rpd: int) -> Dic
     if int(e.get("learned_rpd", 0) or 0) > 0 and int(e.get("learned_for_rpd", -1)) == int(configured_rpd or 0):
         limit, learned = int(e["learned_rpd"]), True
     left = 0 if exhausted else max(0, limit - used)
+    per_article = requests_per_article()
     return {
         "requests_today": used,
         "tokens_today": tokens,
@@ -153,4 +198,6 @@ def summary(provider: str, model: str, api_key: str, configured_rpd: int) -> Dic
         "exhausted": exhausted,
         "pct": min(100.0, 100.0 if exhausted else used * 100.0 / limit),
         "reset_at": next_reset(provider),
+        "requests_per_article": per_article,
+        "articles_left": int(left // per_article) if per_article else None,
     }

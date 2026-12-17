@@ -430,6 +430,16 @@ class MainWindow(
         else:
             u_color = "#22D3EE"
         left_txt = "quota used up" if usage["exhausted"] else f"{left_n:,} requests left"
+        per_art, arts_left = usage["requests_per_article"], usage["articles_left"]
+        if arts_left is not None and not usage["exhausted"]:
+            left_txt += f" (≈ {arts_left:,} article{'s' if arts_left != 1 else ''})"
+        if per_art:
+            art_tip = (f"Articles: about {per_art:.1f} requests per article in your extractions of the last "
+                       f"{launcher.api_usage.HISTORY_DAYS} days (follow-ups and retries included), so the "
+                       f"{left_n:,} requests left are about {arts_left:,} articles. Long articles, many "
+                       "records or a bigger prompt need more.\n")
+        else:
+            art_tip = "Articles: the estimate of articles left appears once ALDET has extracted an article.\n"
         self.lbl_top_ai.setTextFormat(Qt.RichText)
         self.lbl_top_ai.setText(
             f"{html_escape(s.get('model', ''))} &nbsp;·&nbsp; "
@@ -441,6 +451,7 @@ class MainWindow(
             f"Active AI: {pname} — {s.get('model', '')}\n"
             f"Used today: {req_n:,} of {rpd_n:,} requests ({pct:.0f}%) · {tok_str}\n"
             f"Limit: {limit_src}.\n"
+            f"{art_tip}"
             f"The quota resets at {reset_at.strftime('%d/%m %H:%M')} (your time).\n"
             "Estimate: ALDET counts only the requests it sends with this model and key. Use of the same "
             "key elsewhere is not seen until the provider reports the quota used up."

@@ -15,6 +15,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import requests
 
 import api_usage
+from aldet_shared import redact_secrets
 
 from extractor import state
 from extractor.util import _upload_key, sanitize_filename_for_upload
@@ -95,7 +96,7 @@ _GEMINI_PROMPT_CACHE_LOCK = threading.Lock()
 
 def _get_gemini_prompt_cache_name(client: Any, model: str, system_prompt: str) -> Optional[str]:
     """Creates/reuses a Gemini explicit context cache for the fixed protocol when supported."""
-    if not system_prompt or len(system_prompt) < 4200:
+    if not system_prompt or len(system_prompt) < 4200 or model in _NO_EXPLICIT_CACHE:
         return None
     cache_key = (model, hashlib.sha256(system_prompt.encode("utf-8", errors="ignore")).hexdigest()[:16])
     with _GEMINI_PROMPT_CACHE_LOCK:
@@ -117,8 +118,12 @@ def _create_gemini_prompt_cache(client: Any, model: str, system_prompt: str, cac
         if cname:
             _log_ok(f"Gemini Context Cache active for protocol ({model})")
         return cname
-    except Exception:
+    except Exception as e:
         _GEMINI_PROMPT_CACHE[cache_key] = None
+        if _cache_error_kind(str(e)) == "unavailable":
+            # No explicit caching on this plan: the article cache does not try either.
+            with _ARTICLE_CTX_LOCK:
+                _NO_EXPLICIT_CACHE.add(model)
         return None
 
 # Explicit context cache of one article (prompt + PDF + supplements), reused by every request about
@@ -133,7 +138,32 @@ _ARTICLE_CTX: Dict[Tuple[str, str], Optional[str]] = {}
 
 _NO_EXPLICIT_CACHE: set = set()
 
+# Temporary cache failures (rate limit, busy server, network) in a row per model: after this many the
+# model stops trying for the run, so a long outage does not add a failed request to every article.
+_CACHE_TRANSIENT_FAILS: Dict[str, int] = {}
+
+CACHE_TRANSIENT_FAIL_LIMIT = 3
+
 _ARTICLE_CTX_LOCK = threading.Lock()
+
+def _cache_error_kind(err_text: str) -> str:
+    """'small' (article under the cache minimum), 'unavailable' (the plan or model has no explicit
+    caching: retrying cannot help) or 'transient' (anything else: the next article tries again)."""
+    low = err_text.lower()
+    if any(k in low for k in ("minimum", "too small", "min_total_token", "token count")):
+        return "small"
+    # Free plans answer caches.create with a 429 whose cache-storage quota is 0, not with a 403.
+    if "limit: 0" in low or "limit:0" in low or ("cachedcontent" in low and "freetier" in low):
+        return "unavailable"
+    if any(k in low for k in ("401", "403", "permission_denied", "unauthorized", "not supported",
+                               "unsupported", "not available", "invalid_argument", "404", "not_found",
+                               "not found")):
+        return "unavailable"
+    return "transient"
+
+def _short_cache_error(err_text: str) -> str:
+    text = redact_secrets(err_text).replace("\n", " ").strip()
+    return text if len(text) <= 220 else text[:217] + "..."
 
 def _article_context_cache(client: Any, model: str, system_prompt: str, main_path: Path, content_parts: List[Any]) -> Optional[str]:
     if not ARTICLE_CONTEXT_CACHE or model in _NO_EXPLICIT_CACHE:
@@ -152,17 +182,35 @@ def _article_context_cache(client: Any, model: str, system_prompt: str, main_pat
         )
         name = getattr(cached, "name", None)
         if name:
+            with _ARTICLE_CTX_LOCK:
+                _CACHE_TRANSIENT_FAILS.pop(model, None)
             _log_ok(f"Article cached on the server for its follow-up requests ({model})")
     except Exception as e:
-        msg = str(e).lower()
-        if not any(k in msg for k in ("minimum", "too small", "min_total_token", "token count")):
-            # Free plans of some models have no explicit caching: stop trying for this model.
+        err_text = str(e)
+        kind = _cache_error_kind(err_text)
+        reason = _short_cache_error(err_text)
+        if kind == "unavailable":
             with _ARTICLE_CTX_LOCK:
                 first = model not in _NO_EXPLICIT_CACHE
                 _NO_EXPLICIT_CACHE.add(model)
             if first:
                 _log_step("Context cache", f"not available for {model} on this plan · requests go as usual "
                           "(Gemini's automatic caching still applies)")
+                print(f"      {_dim('Provider said: ' + reason)}", flush=True)
+        elif kind == "transient":
+            with _ARTICLE_CTX_LOCK:
+                fails = _CACHE_TRANSIENT_FAILS.get(model, 0) + 1
+                _CACHE_TRANSIENT_FAILS[model] = fails
+                give_up = fails >= CACHE_TRANSIENT_FAIL_LIMIT and model not in _NO_EXPLICIT_CACHE
+                if give_up:
+                    _NO_EXPLICIT_CACHE.add(model)
+            if give_up:
+                _log_step("Context cache", f"failed {fails} times in a row for {model} · not tried again this run, "
+                          "requests go as usual")
+            else:
+                _log_step("Context cache", f"not created for this article ({model}) · requests go as usual, "
+                          "the next article tries again")
+            print(f"      {_dim('Provider said: ' + reason)}", flush=True)
     with _ARTICLE_CTX_LOCK:
         _ARTICLE_CTX[key] = name
     return name
@@ -216,7 +264,10 @@ def retry_after_api_error(err: Any, attempt: int, max_retries: int, err_text: st
         return False
     if attempt < max_retries - 1:
         # An overloaded server needs longer to recover than a brief hiccup: waits of ~15/30/60s.
-        base = SERVER_BUSY_BACKOFF_BASE_SEC if "(5xx)" in cat else 4.0
+        # A 504 (server deadline hit) also gets the longer waits: an immediate resend usually times out again.
+        raw_low = f"{err_text} {err}".lower()
+        server_side = "(5xx)" in cat or any(k in raw_low for k in ("504", "deadline_exceeded", "gateway timeout", "gatewaytimeout"))
+        base = SERVER_BUSY_BACKOFF_BASE_SEC if server_side else 4.0
         wait_s = compute_backoff_seconds(err_text or str(err), attempt, retry_after_header=retry_after, base_delay=base)
         _log_warn(f"{cat} (Attempt {attempt + 1}/{max_retries})", f"{detail} Exponential backoff: {wait_s:.1f}s...")
         if not sleep_unless_paused(wait_s):

@@ -128,7 +128,7 @@ class RateLimiter:
             return not self.quota_exhausted and self.state["requests_today"] < self.daily_limit
 
     def record_request(self, estimated_tokens: int = 0, model: str = ""):
-        api_usage.record(self.provider, model, self.api_key, 1, max(0, int(estimated_tokens or 0)))
+        api_usage.record(self.provider, model, self.api_key, 1, max(0, int(estimated_tokens or 0)), extraction=True)
         with self._lock:
             self.state["requests_today"] = int(self.state.get("requests_today", 0)) + 1
             if estimated_tokens > 0:
@@ -158,7 +158,7 @@ class RateLimiter:
         """The provider said this model's daily quota is used up (and maybe named its real limit).
         The refused request did no work: it gives back its RPM slot and its count for the day,
         so the backup model starts at once and the badge keeps the real number of requests."""
-        api_usage.record(self.provider, model, self.api_key, -1, -max(0, int(estimated_tokens or 0)))
+        api_usage.record(self.provider, model, self.api_key, -1, -max(0, int(estimated_tokens or 0)), extraction=True)
         api_usage.mark_exhausted(self.provider, model, self.api_key, err_text, self.daily_limit)
         with self._lock:
             self.state["requests_today"] = max(0, int(self.state.get("requests_today", 0)) - 1)
