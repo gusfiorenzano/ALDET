@@ -13,6 +13,26 @@ from typing import Any, List, Optional, Tuple
 from aldet_shared import redact_secrets
 from extractor import state
 from extractor.console import _log_err, _log_warn, _TS, print
+from extractor.config import MODEL_STRENGTH_ORDER
+
+
+def model_id(label: Any) -> str:
+    """Bare model id from a model name or an Extraction_Model label
+    ('gemini / gemini-4-neon (cache)' or 'google/gemini-4-neon' -> 'gemini-4-neon')."""
+    s = str(label or "").split(" (", 1)[0].strip()
+    s = s.split(" / ", 1)[-1].strip()
+    return s.rsplit("/", 1)[-1].strip().lower()
+
+
+def is_weaker_model(model: Any, than: Any, unknown_is_weaker: bool = False) -> bool:
+    """True when `model` is weaker than `than` in MODEL_STRENGTH_ORDER. Two different models that are not
+    both in the list give `unknown_is_weaker`; the same model, or an empty name, gives False."""
+    a, b = model_id(model), model_id(than)
+    if not a or not b or a == b:
+        return False
+    if a in MODEL_STRENGTH_ORDER and b in MODEL_STRENGTH_ORDER:
+        return MODEL_STRENGTH_ORDER.index(a) > MODEL_STRENGTH_ORDER.index(b)
+    return unknown_is_weaker
 
 
 EXHAUSTED_MODELS: set = set()

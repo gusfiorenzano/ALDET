@@ -108,7 +108,7 @@ GLOBAL_STATE_DIR.mkdir(parents=True, exist_ok=True)
 # Update APP_VERSION_NUMBER and APP_RELEASE_STAGE as ALDET evolves.
 # Standard stages: "Alpha" | "Beta" | "RC" | "Stable"
 # ==============================================================================
-APP_VERSION_NUMBER = "2.11.1"
+APP_VERSION_NUMBER = "2.11.2"
 APP_RELEASE_STAGE = "Beta"
 APP_VERSION = f"v{APP_VERSION_NUMBER}"
 APP_RELEASE_LABEL = f"v{APP_VERSION_NUMBER} · {APP_RELEASE_STAGE}"
@@ -133,13 +133,15 @@ PROVIDERS: Dict[str, Dict[str, Any]] = {
             ("gemini-4-hydrogen",     "Gemini 4 Hydrogen - fast multimodal workhorse, separate daily quota"),
             ("gemini-4-carbon",       "Gemini 4 Carbon - deepest scientific reasoning for complex studies (1M context)"),
         ],
+        # Strongest first (as extractor.config.MODEL_STRENGTH_ORDER): when the main model's daily quota
+        # runs out, the next articles go to the best model that still has quota, not the weakest.
         "free_fallback_chain": [
-            "gemini-3.5-flash-lite",
-            "gemini-3.1-flash-lite",
+            "gemini-4-neon",
+            "gemini-4-hydrogen",
             "gemini-3.8-flash",
             "gemini-3.6-flash",
-            "gemini-4-hydrogen",
-            "gemini-4-neon",
+            "gemini-3.5-flash-lite",
+            "gemini-3.1-flash-lite",
         ],
         "plans": {
             "free": {

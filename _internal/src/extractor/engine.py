@@ -40,7 +40,7 @@ from extractor.config import (
     STATE_FILE, SUPPORTED_PROVIDERS,
 )
 from extractor.control import (
-    _handle_pause_signal, _stop_new_work, _watch_pause_file, ACTIVE_FALLBACK_MODELS, describe_api_error,
+    _handle_pause_signal, _stop_new_work, _watch_pause_file, ACTIVE_FALLBACK_MODELS, describe_api_error, is_weaker_model,
     is_retryable_failure, parse_schedule_time, wait_until_start_time,
 )
 from extractor.ratelimit import RateLimiter
@@ -115,6 +115,7 @@ def main():
     state.USE_ARTICLE_CACHE = bool(args.article_cache)
     state.AI_EVIDENCE = bool(args.ai_evidence)
     state.SKIP_SCREENING = bool(args.skip_screening)
+    state.MAIN_MODEL = args.model
 
     if args.audit_sample:
         sample_human_verification(excel_path=args.output, seed=args.audit_seed, percent=args.audit_percent)
@@ -253,12 +254,18 @@ def main():
 
     # Articles this project already read with this same prompt (in any earlier run, for any
     # spreadsheet) come from the article cache: no AI request, no tokens.
+    # A reading by a weaker model (or another model of unknown strength) is not reused: the article is
+    # extracted again with this run's model.
     cached_hits: List[Tuple[Path, List[Path], Dict[str, Any], str]] = []
+    cache_weaker: List[str] = []
     if state.USE_ARTICLE_CACHE:
         still_pending = []
         for mp in pending_papers:
             supps_mp = list(main_to_supps.get(mp.name, []))
             hit = load_cached_article(mp, supps_mp, system_prompt)
+            if hit and is_weaker_model(hit[1], args.model, unknown_is_weaker=True):
+                cache_weaker.append(hit[1])
+                hit = None
             if hit:
                 cached_hits.append((mp, supps_mp, hit[0], hit[1]))
             else:
@@ -313,6 +320,9 @@ def main():
             clear_failed_file(args.failed_file, mp.name)
             already_done += 1
         _log_ok(f"{len(cached_hits)} article(s) written from the cache · {already_done}/{target_total} articles saved")
+    if cache_weaker:
+        _log_step("Article cache", f"{len(cache_weaker)} article(s) in the cache were read by another model "
+                                   f"({', '.join(sorted(set(cache_weaker)))}): extracting them again with {args.model}")
         print(_divider())
 
     def _overall_progress_line(done_batches: int) -> str:

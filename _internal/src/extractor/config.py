@@ -59,6 +59,25 @@ MAX_OUTPUT_TOKENS = 65536
 
 FALLBACK_OUTPUT_TOKENS = 32768
 
+# Gemini models from strongest to weakest. A reading kept in the article cache is reused only when the
+# model that made it is the run's model or a stronger one in this list (a weaker or unlisted model's
+# reading is extracted again), and articles extracted by a backup model weaker than the run's model are
+# flagged WEAKER_MODEL in Review_Flags.
+MODEL_STRENGTH_ORDER = [
+    "gemini-4-carbon",
+    "gemini-4-neon",
+    "gemini-4-hydrogen",
+    "gemini-3.8-flash",
+    "gemini-3.6-flash",
+    "gemini-3.5-flash-lite",
+    "gemini-3.1-flash-lite",
+]
+
+# Thinking level asked of Gemini models (minimal, low, medium, high; "" = the model's default).
+# "medium" reasons better over tables and articles with many records; it costs time and output
+# tokens, not requests. A model that rejects it is asked again with its default.
+GEMINI_THINKING_LEVEL = "medium"
+
 # Completeness: when an article has more records identified than returned (output limit hit),
 # ALDET asks only for the missing records, RECORDS_PER_CONTINUATION at a time.
 RECORDS_PER_CONTINUATION = 8

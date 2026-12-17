@@ -18,10 +18,10 @@ from extractor import state
 from extractor.util import _upload_key, sanitize_filename_for_upload
 from extractor.console import _accent, _dim, _log_err, _log_ok, _log_step, _log_warn, _TS, print
 from extractor.config import (
-    CUSTOM_VALIDATION_RULES, FALLBACK_OUTPUT_TOKENS, JSON_SCHEMA_INSTRUCTION, MAX_OUTPUT_TOKENS,
+    CUSTOM_VALIDATION_RULES, FALLBACK_OUTPUT_TOKENS, GEMINI_THINKING_LEVEL, JSON_SCHEMA_INSTRUCTION, MAX_OUTPUT_TOKENS,
     PROVIDER_DEFAULT_URLS, SERVER_BUSY_BACKOFF_BASE_SEC, SUPPORTED_EXTENSIONS,
 )
-from extractor.control import _daily_quota_note, _stop_new_work, describe_api_error, EXHAUSTED_MODELS
+from extractor.control import _daily_quota_note, _stop_new_work, describe_api_error, EXHAUSTED_MODELS, is_weaker_model
 from extractor.ratelimit import _ALL_LIMITERS, compute_backoff_seconds, estimate_batch_tokens, RateLimiter
 from extractor.ai_json import parse_model_output
 from extractor.documents import (
@@ -81,6 +81,10 @@ MANDATORY RULES FOR COMPLETE READING WITHOUT SKIPPING ANY DOCUMENT OR RECORD:
 """
 
 _GEMINI_PROMPT_CACHE: Dict[Tuple[str, str], Optional[str]] = {}
+
+# Gemini models that rejected GEMINI_THINKING_LEVEL in this run: asked with their default thinking
+# from then on, so the rejection costs one request per model, not one per article.
+_THINKING_REJECTED: set = set()
 
 _GEMINI_PROMPT_CACHE_LOCK = threading.Lock()
 
@@ -250,6 +254,7 @@ def process_batch_with_gemini(client: Any, model: str, batch: List[Tuple[Path, L
         batch_instruction = build_batch_instruction(batch, system_prompt, include_system_prompt=False) + extra_instruction
         call_contents = content_parts + [batch_instruction]
         out_tokens = MAX_OUTPUT_TOKENS
+        thinking_level = "" if model in _THINKING_REJECTED else (GEMINI_THINKING_LEVEL or "").strip()
         est_tokens = estimate_batch_tokens(batch, system_prompt + "\n" + batch_instruction)
         article_cache = None
         if len(batch) == 1 and not uploaded_files:
@@ -277,11 +282,17 @@ def process_batch_with_gemini(client: Any, model: str, batch: List[Tuple[Path, L
                 last_usage = None
                 finish_reason = ""
 
+                # No temperature: Gemini 3+ models are tuned for their default (1.0); lower values can make
+                # them repeat themselves or reason worse.
                 gen_cfg_kwargs: Dict[str, Any] = {
                     "response_mime_type": "application/json",
-                    "temperature": 0.0,
                     "max_output_tokens": out_tokens,
                 }
+                if thinking_level:
+                    try:
+                        gen_cfg_kwargs["thinking_config"] = state.types.ThinkingConfig(thinking_level=thinking_level.upper())
+                    except Exception:  # SDK without thinking levels: the model's default
+                        thinking_level = ""
                 if cache_name:
                     gen_cfg_kwargs["cached_content"] = cache_name
                 else:
@@ -341,6 +352,11 @@ def process_batch_with_gemini(client: Any, model: str, batch: List[Tuple[Path, L
                         (model, hashlib.sha256(system_prompt.encode("utf-8", errors="ignore")).hexdigest()[:16]),
                         None,
                     )
+                    continue
+                if thinking_level and "thinking" in err_msg.lower():
+                    _THINKING_REJECTED.add(model)
+                    _log_warn(f"'{model}' rejected thinking level '{thinking_level}'", "Retrying with the model's default thinking.")
+                    thinking_level = ""
                     continue
                 if out_tokens > FALLBACK_OUTPUT_TOKENS and any(k in err_msg.lower() for k in ("max_output_tokens", "maxoutputtokens", "max output tokens")):
                     out_tokens = FALLBACK_OUTPUT_TOKENS
@@ -606,7 +622,9 @@ def process_batch(provider: str, api_key: str, gemini_client: Any, model: str, b
                 if _stop_new_work():
                     return None
                 if idx > 0 or current_model != model:
-                    _log_warn(f"Using Backup Model '{current_model}'", "Rolling over to a backup model with separate quota/capacity.")
+                    _log_warn(f"Using Backup Model '{current_model}'", "Rolling over to a backup model with separate quota/capacity."
+                              + (f" It is weaker than '{model}': its articles are flagged WEAKER_MODEL in Review_Flags."
+                                 if is_weaker_model(current_model, model) else ""))
                 if provider == "gemini":
                     result = process_batch_with_gemini(gemini_client, current_model, batch, system_prompt, rate_limiter, extra_instruction=extra_instruction)
                 elif provider == "claude":

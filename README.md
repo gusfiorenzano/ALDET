@@ -1,6 +1,6 @@
 # ALDET — Academic Literature Data Extractor
 
-![Version](https://img.shields.io/badge/Version-v2.11.1-0891B2?style=flat-square)
+![Version](https://img.shields.io/badge/Version-v2.11.2-0891B2?style=flat-square)
 ![Release Stage](https://img.shields.io/badge/Release_Stage-Beta-38BDF8?style=flat-square)
 ![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?style=flat-square)
 ![GUI](https://img.shields.io/badge/GUI-PySide6--Essentials-41CD52?style=flat-square)
@@ -12,6 +12,12 @@
 > **Development Note:** This project was **vibe-coded** — designed iteratively through human-in-the-loop research workflows, testing, and prompt/code refinement.
 
 ---
+
+## What's New in v2.11.2 (Beta)
+
+- **Stronger backup models first** — **Fill Free Fallback Chain** (AI & API Key) now lists Gemini models from strongest to weakest, so when the main model's daily quota runs out the next articles go to the best model that still has quota (before, the weakest Flash-Lite came first). Articles extracted by a model weaker than the run's model are flagged `WEAKER_MODEL` in Review_Flags and the log says so.
+- **Changing model extracts again what a weaker model read** — the article cache is reused only when its reading came from the same model or a stronger one; readings by a weaker (or another) model are extracted again with the run's model, and the log counts them.
+- **Gemini reasons more** — extraction requests ask Gemini for a medium thinking level and keep the model's default temperature (Gemini 3+ models are tuned for it; 0 could make them repeat themselves or reason worse). Thinking takes more time and output tokens but no extra requests; a model that rejects the thinking level is asked again with its default once per run.
 
 ## What's New in v2.11.1 (Beta)
 
@@ -68,7 +74,7 @@
 - **Record list first** — for each article the AI first returns only the screening and the list of every record (one label each), then a completeness check asks it to re-read the article for records it missed, and the records come a few at a time (8 per request). The Evidence of the extracted records is requested afterwards, 5 records per request, with the prompt's Evidence rules (a Markdown prompt's `PASS 2` section) and whatever field names the AI uses. Works with any prompt; articles cached before this change are extracted again once.
 - **Model and cost before each run** — Start Extraction shows how many articles go to the AI, the requests and input tokens it will take (from this project's average records per article), and for every model of your provider the daily quota, the days needed and the minimum time. Pick another model for this run only.
 - **Articles already in the spreadsheet** — *Already in spreadsheet* on the Run Extraction page: **Skip** (default, no AI request), **Replace** the rows written before, or **Keep both** (written as a new article noted as a new version). When you resume a spreadsheet that already has some of the articles to extract, ALDET asks first.
-- **Review_Flags sheet** — the values to look at, one row each: numeric values without Evidence (`NO_EVIDENCE`), values 100x away from the column median (`POSSIBLE_UNIT`), values removed for being outside the allowed vocabulary or type (`SCHEMA_REMOVED`), Evidence that reports a conflict (`EVIDENCE_ISSUE`), Evidence not confirmed in the article text (`UNVERIFIED`), values read from figures (`FIGURE_REVIEW`, with figure, page and file) and incomplete articles (`INCOMPLETE`). `Reviewer_Decision` is kept when the sheet is rebuilt. The Summary counts them.
+- **Review_Flags sheet** — the values to look at, one row each: numeric values without Evidence (`NO_EVIDENCE`), values 100x away from the column median (`POSSIBLE_UNIT`), values removed for being outside the allowed vocabulary or type (`SCHEMA_REMOVED`), Evidence that reports a conflict (`EVIDENCE_ISSUE`), Evidence not confirmed in the article text (`UNVERIFIED`), values read from figures (`FIGURE_REVIEW`, with figure, page and file) incomplete articles (`INCOMPLETE`) and articles extracted by a weaker backup model (`WEAKER_MODEL`). `Reviewer_Decision` is kept when the sheet is rebuilt. The Summary counts them.
 - **Evidence checked in the article text** — with no AI request, every Evidence excerpt is searched in the article and its supplements (tolerant to spaces, line breaks and hyphenation) and the value is looked for in the excerpt: `2 000`, `2,000`, `2.000` and `2,5` are read in every convention (ambiguous formats are marked), and simple unit conversions (×10³, ×10⁴, ×100, min↔s↔h) count. The result goes to `Auto_Check` / `Auto_Check_Detail` in Evidence; excerpts found in the reference list or the Introduction are marked as probably another study's. An excerpt that is not word for word (a table header joined to a cell, a slightly reworded sentence) still counts when its words and every one of its numbers are on one page (`VERIFIED_NOT_VERBATIM`); the detail gives the page where it was found when the Evidence names another, and, for an excerpt not found, the numbers that appear nowhere in the files. Numbers side by side in a table row are read one by one.
 - **Quality_Report sheet** — one row per article: status, records identified and extracted with the labels of the missing ones, filled cells (%), columns empty in every record, numeric values with Evidence, values verified in the text / not verified / from figures, review flags, AI requests and tokens, and the model.
 - **Stronger model only for the record list** — in the model and cost window, *Record list and completeness check with* lets a stronger model list each article's records and check that none is missing (2 requests per article, from its own daily quota) while the model picked below fills the values and the Evidence. The table shows the days needed with both quotas.
@@ -123,14 +129,14 @@ Download the program for your operating system (a single `.exe` on Windows, a `.
 ### Windows
 Works on Windows 10 (version 1809 or newer) and Windows 11. ALDET stays on Qt 6.12, the last Qt release that supports Windows 10.
 
-1. Download **`ALDET_v2.11.1_Beta_Windows.exe`** (you can rename it to `ALDET.exe`) and put it anywhere, e.g. your Desktop.
+1. Download **`ALDET_v2.11.2_Beta_Windows.exe`** (you can rename it to `ALDET.exe`) and put it anywhere, e.g. your Desktop.
 2. Double-click it. The first start of each session takes a few seconds while the program unpacks itself.
    - Windows SmartScreen may warn about an unrecognized app the first time: click **"More info" → "Run anyway"**.
    - Opening it again while it is running brings the existing window forward.
 3. Tip: right-click the file → **"Pin to Start"** or **"Send to → Desktop (create shortcut)"**.
 
 ### Linux (x86_64)
-1. Download **`ALDET_v2.11.1_Beta_Linux_x86_64.tar.gz`** and extract it (right-click → **"Extract Here"**, or `tar -xzf ALDET_v*_Linux_x86_64.tar.gz`). You get an **`ALDET`** folder with the program inside.
+1. Download **`ALDET_v2.11.2_Beta_Linux_x86_64.tar.gz`** and extract it (right-click → **"Extract Here"**, or `tar -xzf ALDET_v*_Linux_x86_64.tar.gz`). You get an **`ALDET`** folder with the program inside.
 2. Open the folder and double-click **`ALDET`** (or run `./ALDET/ALDET` from a terminal). On first start ALDET adds itself, with its icon, to your applications menu.
    - To update, extract the newer download in the same place: the program is replaced and your projects stay.
    - Built on Ubuntu 22.04: works on Ubuntu 22.04+, Debian 12+, Fedora 36+, Mint 21+ and similar. If the window does not open, install the Qt display library: `sudo apt install libxcb-cursor0`.
