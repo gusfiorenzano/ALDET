@@ -14,6 +14,8 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import requests
 
+import api_usage
+
 from extractor import state
 from extractor.util import _upload_key, sanitize_filename_for_upload
 from extractor.console import _accent, _dim, _log_err, _log_ok, _log_step, _log_warn, _TS, print
@@ -21,7 +23,7 @@ from extractor.config import (
     CUSTOM_VALIDATION_RULES, FALLBACK_OUTPUT_TOKENS, GEMINI_THINKING_LEVEL, JSON_SCHEMA_INSTRUCTION, MAX_OUTPUT_TOKENS,
     PROVIDER_DEFAULT_URLS, SERVER_BUSY_BACKOFF_BASE_SEC, SUPPORTED_EXTENSIONS,
 )
-from extractor.control import _daily_quota_note, _stop_new_work, describe_api_error, EXHAUSTED_MODELS, is_weaker_model
+from extractor.control import _daily_quota_note, _stop_new_work, describe_api_error, EXHAUSTED_MODELS, is_daily_quota_error, is_weaker_model
 from extractor.ratelimit import _ALL_LIMITERS, compute_backoff_seconds, estimate_batch_tokens, RateLimiter
 from extractor.ai_json import parse_model_output
 from extractor.documents import (
@@ -280,7 +282,7 @@ def process_batch_with_gemini(client: Any, model: str, batch: List[Tuple[Path, L
                 f"{_accent(model)} analyzing {sum(1 + len(sp) for _m, sp in batch)} file(s) {_dim(f'(Attempt {attempt + 1}/{max_retries})')}"
             )
             try:
-                rate_limiter.record_request(estimated_tokens=est_tokens)
+                rate_limiter.record_request(estimated_tokens=est_tokens, model=model)
                 start_gen_t = time.monotonic()
                 chunks_text: List[str] = []
                 chars_received = 0
@@ -331,7 +333,7 @@ def process_batch_with_gemini(client: Any, model: str, batch: List[Tuple[Path, L
                 if last_usage:
                     actual_total = getattr(last_usage, "total_token_count", 0) or 0
                     if actual_total > 0:
-                        rate_limiter.update_actual_tokens(actual_total, est_tokens)
+                        rate_limiter.update_actual_tokens(actual_total, est_tokens, model)
                 truncated = "MAX_TOKENS" in finish_reason.upper()
                 parsed = parse_model_output("".join(chunks_text), truncated)
                 if parsed is None:
@@ -368,8 +370,9 @@ def process_batch_with_gemini(client: Any, model: str, batch: List[Tuple[Path, L
                     out_tokens = FALLBACK_OUTPUT_TOKENS
                     _log_warn(f"'{model}' rejected {MAX_OUTPUT_TOKENS:,} output tokens", f"Retrying with {out_tokens:,}.")
                     continue
-                if any(k in err_msg for k in ["Generate Content API requests per day", "PerDay", "requests_per_day"]):
+                if is_daily_quota_error(err_msg):
                     EXHAUSTED_MODELS.add(model)
+                    rate_limiter.note_quota_exhausted(model, err_msg)
                     _log_warn(f"Daily Quota Reached for '{model}'", _daily_quota_note(model, err_msg))
                     return None
                 if not retry_after_api_error(err_msg, attempt, max_retries):
@@ -459,7 +462,7 @@ def process_batch_with_claude(api_key: str, model: str, batch: List[Tuple[Path, 
             payload["system"] = system_prompt
         try:
             start_gen_t = time.monotonic()
-            rate_limiter.record_request(estimated_tokens=est_tokens)
+            rate_limiter.record_request(estimated_tokens=est_tokens, model=model)
             resp = requests.post("https://api.anthropic.com/v1/messages", headers=headers, json=payload, timeout=timeout_sec)
             rate_limiter.record_request_duration(time.monotonic() - start_gen_t)
             if resp.status_code == 400 and use_prompt_cache and "cache_control" in resp.text.lower():
@@ -480,7 +483,7 @@ def process_batch_with_claude(api_key: str, model: str, batch: List[Tuple[Path, 
                 + cache_read
             )
             if actual_tok > 0:
-                rate_limiter.update_actual_tokens(actual_tok, est_tokens)
+                rate_limiter.update_actual_tokens(actual_tok, est_tokens, model)
             text_out = "".join(b.get("text", "") for b in body.get("content", []) if b.get("type") == "text")
             parsed = parse_model_output(text_out, body.get("stop_reason") == "max_tokens")
             if parsed is None:
@@ -534,7 +537,7 @@ def process_batch_with_openai(api_key: str, model: str, batch: List[Tuple[Path, 
             payload["response_format"] = {"type": "json_object"}
         try:
             start_gen_t = time.monotonic()
-            rate_limiter.record_request(estimated_tokens=est_tokens)
+            rate_limiter.record_request(estimated_tokens=est_tokens, model=model)
             resp = requests.post(endpoint, headers=headers, json=payload, timeout=timeout_sec)
             rate_limiter.record_request_duration(time.monotonic() - start_gen_t)
             if resp.status_code in (400, 422):
@@ -547,10 +550,11 @@ def process_batch_with_openai(api_key: str, model: str, batch: List[Tuple[Path, 
                     _log_warn("JSON Mode Flag Not Supported by Model", "Retrying with standard prompt-enforced JSON output...")
                     continue
             if resp.status_code in (429, 500, 502, 503):
-                if resp.status_code == 429 and any(k in resp.text.lower() for k in ("per day", "daily", "rpd")):
-                    cat, detail = describe_api_error(f"HTTP {resp.status_code}")
+                if resp.status_code == 429 and is_daily_quota_error(resp.text):
+                    cat, detail = describe_api_error(f"HTTP {resp.status_code} {resp.text}")
                     _TS.last_api_error = f"{cat}: {detail}"
                     EXHAUSTED_MODELS.add(model)
+                    rate_limiter.note_quota_exhausted(model, resp.text)
                     _log_warn(f"Daily Quota Reached for '{model}'", _daily_quota_note(model, resp.text))
                     return None
                 if retry_after_api_error(f"HTTP {resp.status_code}", attempt, max_retries, resp.text, resp.headers.get("retry-after")):
@@ -560,7 +564,7 @@ def process_batch_with_openai(api_key: str, model: str, batch: List[Tuple[Path, 
             body = resp.json()
             actual_tok = body.get("usage", {}).get("total_tokens", 0) or 0
             if actual_tok > 0:
-                rate_limiter.update_actual_tokens(actual_tok, est_tokens)
+                rate_limiter.update_actual_tokens(actual_tok, est_tokens, model)
             raw_txt = body["choices"][0]["message"]["content"]
             parsed = parse_model_output(raw_txt, body["choices"][0].get("finish_reason") == "length")
             if parsed is None:
@@ -578,21 +582,8 @@ _QUOTA_WAIT_LOCK = threading.Lock()
 _LAST_QUOTA_RESET = [0.0]
 
 def next_quota_reset(provider: str) -> datetime.datetime:
-    """Local time of the next daily quota reset: midnight Pacific Time for Gemini, midnight UTC for
-    OpenRouter, local midnight otherwise (a few minutes later, to be safe)."""
-    now = datetime.datetime.now().astimezone()
-    tz: Any = None
-    if provider == "gemini":
-        try:
-            from zoneinfo import ZoneInfo
-            tz = ZoneInfo("America/Los_Angeles")
-        except Exception:
-            tz = datetime.timezone(datetime.timedelta(hours=-8))
-    elif provider == "openrouter":
-        tz = datetime.timezone.utc
-    base = now.astimezone(tz) if tz is not None else now
-    nxt = (base + datetime.timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
-    return (nxt + datetime.timedelta(minutes=3)).astimezone(now.tzinfo).replace(tzinfo=None)
+    """Local time of the next daily quota reset (see api_usage), a few minutes later to be safe."""
+    return api_usage.next_reset(provider) + datetime.timedelta(minutes=3)
 
 def wait_for_quota_reset(rate_limiter: "RateLimiter", provider: str) -> bool:
     """Sleeps until the next daily reset, then clears the daily counters. False if the run was paused

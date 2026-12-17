@@ -17,6 +17,7 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+import api_usage
 import app_paths
 import projects
 from aldet_shared import ALL_AUDIT_COLUMNS, add_audit_sheet, read_docx_xml_safely, redact_secrets
@@ -37,7 +38,7 @@ BASE_DIR = app_paths.BASE_DIR          # ALDET data folder: Projects/, .env
 # App-wide files (shared by every project)
 GLOBAL_STATE_DIR = INTERNAL_DIR / "state"
 GLOBAL_SETTINGS_FILE = GLOBAL_STATE_DIR / "extractor_settings.json"  # defaults for new projects
-DEFAULT_STATE_FILE = GLOBAL_STATE_DIR / "extraction_state.json"      # auxiliary API usage counter
+DEFAULT_STATE_FILE = GLOBAL_STATE_DIR / "extraction_state.json"      # resume count when no prompt is given
 ENV_FILE = BASE_DIR / ".env"
 
 # Active-project folders. They are only placeholders until set_active_project() /
@@ -108,7 +109,7 @@ GLOBAL_STATE_DIR.mkdir(parents=True, exist_ok=True)
 # Update APP_VERSION_NUMBER and APP_RELEASE_STAGE as ALDET evolves.
 # Standard stages: "Alpha" | "Beta" | "RC" | "Stable"
 # ==============================================================================
-APP_VERSION_NUMBER = "2.12.1"
+APP_VERSION_NUMBER = "2.13.0"
 APP_RELEASE_STAGE = "Beta"
 APP_VERSION = f"v{APP_VERSION_NUMBER}"
 APP_RELEASE_LABEL = f"v{APP_VERSION_NUMBER} · {APP_RELEASE_STAGE}"
@@ -424,101 +425,6 @@ def count_cached_article_extractions() -> int:
     return sum(1 for f in d.glob("*.json") if f.is_file()) if d.is_dir() else 0
 
 
-# Requests the extractor makes per article (see extractor/engine.py): record list, completeness
-# check, records RECORDS_PER_CALL at a time, Evidence EVIDENCE_PER_CALL records at a time, and
-# about one schema correction every few articles.
-EST_RECORDS_PER_CALL = 8
-EST_EVIDENCE_PER_CALL = 5
-EST_DEFAULT_RECORDS = 10
-EST_TOKENS_PER_ARTICLE = 25000  # article + supplements + prompt sent with each request (typical)
-
-
-def plan_rates(provider: str, plan: str, model: str) -> Dict[str, int]:
-    """RPM/TPM/RPD of a model on a plan (the plan's default when the model has no own entry)."""
-    plans = PROVIDERS.get(provider, {}).get("plans", {})
-    rates = plans.get(plan, {}).get("rates") or {}
-    r = rates.get(model) or rates.get("_default") or {"rpm": 6, "tpm": 180000, "rpd": 450}
-    return {"rpm": int(r["rpm"]), "tpm": int(r["tpm"]), "rpd": int(r["rpd"])}
-
-
-def average_records_per_article() -> Tuple[float, int]:
-    """(average records per included article, articles counted) from this project's spreadsheets in
-    Results/, or (EST_DEFAULT_RECORDS, 0) when nothing was extracted yet."""
-    total, n = 0, 0
-    try:
-        import openpyxl
-        for x in sorted(RESULTS_DIR.glob("*.xlsx"))[-5:]:
-            try:
-                wb = openpyxl.load_workbook(x, read_only=True)
-            except Exception:
-                continue
-            try:
-                if "Screening" not in wb.sheetnames:
-                    continue
-                rows = wb["Screening"].iter_rows(values_only=True)
-                hdr = list(next(rows, []) or [])
-                if "Records_Extracted" not in hdr:
-                    continue
-                ri = hdr.index("Records_Extracted")
-                ti = hdr.index("Document_Type") if "Document_Type" in hdr else None
-                ci = hdr.index("Screening_Category") if "Screening_Category" in hdr else None
-                for r in rows:
-                    if ti is not None and "supplementary" in str(r[ti] or "").lower():
-                        continue
-                    if ci is not None and str(r[ci] or "").strip().lower() != "included":
-                        continue
-                    try:
-                        total += int(float(r[ri]))
-                        n += 1
-                    except (TypeError, ValueError):
-                        continue
-            finally:
-                wb.close()
-    except ImportError:
-        pass
-    return ((total / n) if n else float(EST_DEFAULT_RECORDS)), n
-
-
-EST_PLAN_REQUESTS = 2  # record list + completeness check (the requests a --plan-model answers)
-
-
-def _days_for(requests: int, rpd: int, left_today: int) -> int:
-    import math
-    if requests <= 0:
-        return 0
-    return 1 if requests <= left_today else 1 + math.ceil((requests - left_today) / max(1, rpd))
-
-
-def estimate_extraction_cost(provider: str, plan: str, models: List[str], articles: int,
-                             avg_records: float, used_today: int = 0, plan_model: str = "") -> List[Dict[str, Any]]:
-    """Requests, tokens and time an extraction needs with each model (estimates, shown before a run).
-    With plan_model, that model answers the record list and completeness check of every article
-    (its own daily quota) and each listed model the rest; days are those of the slower of the two."""
-    import math
-    r = max(1.0, float(avg_records))
-    per_article = 2 + math.ceil(r / EST_RECORDS_PER_CALL) + math.ceil(r / EST_EVIDENCE_PER_CALL) + 0.3
-    n = max(0, articles)
-    requests = int(math.ceil(per_article * n))
-    tokens = requests * EST_TOKENS_PER_ARTICLE
-    out = []
-    for m in models:
-        rt = plan_rates(provider, plan, m)
-        left_today = max(0, rt["rpd"] - int(used_today))
-        split = bool(plan_model) and plan_model != m
-        plan_req = EST_PLAN_REQUESTS * n if split else 0
-        main_req = requests - plan_req
-        days = _days_for(main_req, rt["rpd"], left_today)
-        minutes = max(main_req / max(1, rt["rpm"]), main_req * EST_TOKENS_PER_ARTICLE / max(1, rt["tpm"]))
-        if split:
-            pr = plan_rates(provider, plan, plan_model)
-            days = max(days, _days_for(plan_req, pr["rpd"], pr["rpd"]))
-            minutes = max(minutes, plan_req / max(1, pr["rpm"]))
-        out.append({"model": m, "requests": requests, "tokens": tokens, "per_article": round(per_article, 1),
-                    "rpd": rt["rpd"], "rpm": rt["rpm"], "days": max(1, days), "minutes": int(math.ceil(minutes)),
-                    "rates": rt, "plan_requests": plan_req, "main_requests": main_req})
-    return out
-
-
 def articles_in_output(xlsx_path: Path) -> Dict[str, str]:
     """{main article filename: Article_ID} already written to a spreadsheet (duplicates excluded)."""
     out: Dict[str, str] = {}
@@ -652,51 +558,13 @@ def get_failed_count(failed_path: Path) -> int:
         return 0
 
 
-def record_auxiliary_api_usage(tokens_est: int = 4) -> None:
-    """Tracks lightweight auxiliary API calls (such as connection pings) in today's usage counter."""
-    today_str = datetime.date.today().isoformat()
-    GLOBAL_STATE_DIR.mkdir(parents=True, exist_ok=True)
-    data: Dict[str, Any] = {"date": today_str, "requests_today": 0, "tokens_today": 0, "processed_files": {}}
-    if DEFAULT_STATE_FILE.exists():
-        try:
-            loaded = json.loads(DEFAULT_STATE_FILE.read_text(encoding="utf-8"))
-            if loaded.get("date") == today_str:
-                data.update(loaded)
-        except Exception:
-            pass
-    data["requests_today"] = int(data.get("requests_today", 0)) + 1
-    data["tokens_today"] = int(data.get("tokens_today", 0)) + max(0, int(tokens_est))
-    projects._write_json(DEFAULT_STATE_FILE, data)
-
-
 def get_today_api_usage_summary(settings: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-    """Aggregates today's API requests and tokens across ALDET state files of ALL projects
-    (provider quotas belong to the API key, not to a project)."""
+    """Today's API use of the current provider, model and key, and what is left until the provider's
+    daily reset (api_usage: ALDET's own count, with the limit the provider names once the quota runs out)."""
     cfg = settings or load_settings()
-    rpd_limit = max(1, int(cfg.get("rpd", 450) or 450))
-    today_str = datetime.date.today().isoformat()
-    req_today = 0
-    tok_today = 0
-    state_files: List[Path] = [DEFAULT_STATE_FILE] if DEFAULT_STATE_FILE.exists() else []
-    for st_dir in [GLOBAL_STATE_DIR, *projects.all_state_dirs()]:
-        if st_dir.exists():
-            state_files.extend(st_dir.glob("state_*.json"))
-    if state_files:
-        for st_file in state_files:
-            try:
-                data = json.loads(st_file.read_text(encoding="utf-8"))
-                if data.get("date") == today_str:
-                    req_today += int(data.get("requests_today", 0) or 0)
-                    tok_today += int(data.get("tokens_today", 0) or 0)
-            except Exception:
-                continue
-    pct = min(100.0, (req_today / float(rpd_limit)) * 100.0)
-    return {
-        "requests_today": req_today,
-        "rpd_limit": rpd_limit,
-        "tokens_today": tok_today,
-        "pct": pct,
-    }
+    provider = str(cfg.get("provider") or "gemini")
+    return api_usage.summary(provider, str(cfg.get("model") or ""), _api_key_for({**cfg, "provider": provider}),
+                             int(cfg.get("rpd", 450) or 450))
 
 
 def _api_key_for(settings: Dict[str, Any]) -> str:
@@ -759,7 +627,7 @@ def ask_ai(settings: Dict[str, Any], prompt: str, max_tokens: Optional[int] = No
         r.raise_for_status()
         choices = r.json().get("choices") or [{}]
         text = (choices[0].get("message") or {}).get("content") or ""
-    record_auxiliary_api_usage(tokens_est=max(4, len(prompt) // 4 + len(text) // 4))
+    api_usage.record(provider, model, api_key, 1, max(4, len(prompt) // 4 + len(text) // 4))
     if not text.strip():
         raise RuntimeError(f"{PROVIDERS[provider]['name']} ({model}) returned an empty answer.")
     return text

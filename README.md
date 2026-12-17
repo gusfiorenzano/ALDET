@@ -1,6 +1,6 @@
 # ALDET — Academic Literature Data Extractor
 
-![Version](https://img.shields.io/badge/Version-v2.12.1-0891B2?style=flat-square)
+![Version](https://img.shields.io/badge/Version-v2.13.0-0891B2?style=flat-square)
 ![Release Stage](https://img.shields.io/badge/Release_Stage-Beta-38BDF8?style=flat-square)
 ![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?style=flat-square)
 ![GUI](https://img.shields.io/badge/GUI-PySide6--Essentials-41CD52?style=flat-square)
@@ -12,6 +12,11 @@
 > **Development Note:** This project was **vibe-coded** — designed iteratively through human-in-the-loop research workflows, testing, and prompt/code refinement.
 
 ---
+
+## What's New in v2.13.0 (Beta)
+
+- **Requests left today, not requests used** — the top-right badge shows how many requests the current model has left before the provider's daily reset and when that is (midnight Pacific Time for Gemini, midnight UTC for OpenRouter, local midnight otherwise). Each provider, model and API key has its own count, so switching model or provider shows that model's own use. When the provider answers that the daily quota is used up, the badge says so until the reset, and the daily limit the provider names (Gemini) replaces the RPD set in AI & API Key while that RPD stays the same. It is an estimate: use of the same key outside ALDET is not seen until the provider reports the quota used up.
+- **No model and cost window** — Start Extraction starts right away with the model chosen in AI & API Key.
 
 ## What's New in v2.12.1 (Beta)
 
@@ -141,14 +146,14 @@ Download the program for your operating system (a single `.exe` on Windows, a `.
 ### Windows
 Works on Windows 10 (version 1809 or newer) and Windows 11. ALDET stays on Qt 6.12, the last Qt release that supports Windows 10.
 
-1. Download **`ALDET_v2.12.1_Beta_Windows.exe`** (you can rename it to `ALDET.exe`) and put it anywhere, e.g. your Desktop.
+1. Download **`ALDET_v2.13.0_Beta_Windows.exe`** (you can rename it to `ALDET.exe`) and put it anywhere, e.g. your Desktop.
 2. Double-click it. The first start of each session takes a few seconds while the program unpacks itself.
    - Windows SmartScreen may warn about an unrecognized app the first time: click **"More info" → "Run anyway"**.
    - Opening it again while it is running brings the existing window forward.
 3. Tip: right-click the file → **"Pin to Start"** or **"Send to → Desktop (create shortcut)"**.
 
 ### Linux (x86_64)
-1. Download **`ALDET_v2.12.1_Beta_Linux_x86_64.tar.gz`** and extract it (right-click → **"Extract Here"**, or `tar -xzf ALDET_v*_Linux_x86_64.tar.gz`). You get an **`ALDET`** folder with the program inside.
+1. Download **`ALDET_v2.13.0_Beta_Linux_x86_64.tar.gz`** and extract it (right-click → **"Extract Here"**, or `tar -xzf ALDET_v*_Linux_x86_64.tar.gz`). You get an **`ALDET`** folder with the program inside.
 2. Open the folder and double-click **`ALDET`** (or run `./ALDET/ALDET` from a terminal). On first start ALDET adds itself, with its icon, to your applications menu.
    - To update, extract the newer download in the same place: the program is replaced and your projects stay.
    - Built on Ubuntu 22.04: works on Ubuntu 22.04+, Debian 12+, Fedora 36+, Mint 21+ and similar. If the window does not open, install the Qt display library: `sudo apt install libxcb-cursor0`.

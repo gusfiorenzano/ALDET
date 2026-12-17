@@ -417,10 +417,11 @@ class MainWindow(
         s = launcher.load_settings()
         pname = launcher.PROVIDERS.get(s.get("provider", "gemini"), {}).get("name", s.get("provider", ""))
         usage = launcher.get_today_api_usage_summary(s)
-        req_n = usage["requests_today"]
-        rpd_n = usage["rpd_limit"]
+        req_n, rpd_n, left_n = usage["requests_today"], usage["rpd_limit"], usage["left"]
         tok_n = usage["tokens_today"]
         pct = usage["pct"]
+        reset_at = usage["reset_at"]
+        reset_str = reset_at.strftime("%H:%M")  # always within the next 24 hours
         tok_str = f"{tok_n / 1000.0:.1f}k tokens" if tok_n >= 1000 else f"{tok_n} tokens"
         if pct >= 95:
             u_color = "#F87171"
@@ -428,14 +429,21 @@ class MainWindow(
             u_color = "#FBBF24"
         else:
             u_color = "#22D3EE"
+        left_txt = "quota used up" if usage["exhausted"] else f"{left_n:,} requests left"
         self.lbl_top_ai.setTextFormat(Qt.RichText)
         self.lbl_top_ai.setText(
             f"{html_escape(s.get('model', ''))} &nbsp;·&nbsp; "
-            f"<span style='color:{u_color};font-weight:700;'>{req_n:,}/{rpd_n:,} requests today</span>"
+            f"<span style='color:{u_color};font-weight:700;'>{left_txt}</span> &nbsp;·&nbsp; resets {reset_str}"
         )
+        limit_src = ("the limit the provider reported when the quota last ran out" if usage["limit_from_provider"]
+                     else "the requests per day (RPD) set in AI & API Key")
         self.lbl_top_ai.setToolTip(
             f"Active AI: {pname} — {s.get('model', '')}\n"
-            f"API used today: {req_n:,} of {rpd_n:,} requests ({pct:.0f}%) · {tok_str}"
+            f"Used today: {req_n:,} of {rpd_n:,} requests ({pct:.0f}%) · {tok_str}\n"
+            f"Limit: {limit_src}.\n"
+            f"The quota resets at {reset_at.strftime('%d/%m %H:%M')} (your time).\n"
+            "Estimate: ALDET counts only the requests it sends with this model and key. Use of the same "
+            "key elsewhere is not seen until the provider reports the quota used up."
         )
 
     def _can_leave_current_page(self, target: int) -> bool:

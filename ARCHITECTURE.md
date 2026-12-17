@@ -61,11 +61,12 @@ Dialogs/windows opened from those pages: `location_dialog.py` (data folder), `ar
 |---|---|
 | `app_paths.py` | Folder layout (source vs packaged), data folder |
 | `projects.py` | One folder per study: `Projects/<name>/` layout, create/copy/archive |
-| `launcher.py` | Settings, API keys, providers/models list, prompt discovery, usage counters, script generation call, `ask_ai()` |
+| `launcher.py` | Settings, API keys, providers/models list, prompt discovery, usage summary, script generation call, `ask_ai()` |
 | `diagnostics.py` | Error log (`_internal/logs/aldet_error.log`), requirement checks, diagnostic report |
 | `prompt_builder.py` | Builds the prompt (.md, or legacy .docx + .txt) from the Designer answers; prompt quality checks |
 | `generate_extractor.py` | Prompt parsing → the generated job script |
 | `prompt_improver.py` | Proposes better column rules from audit results |
+| `api_usage.py` | Daily API use per provider, model and key (`_internal/state/api_usage.json`), daily limit learned from quota errors, reset times (top-right badge) |
 | `aldet_shared.py` | Rules shared by the interface and the engine (audit sheet, supplement names, secret redaction, URL checks) |
 | `audit_session.py` | Data behind the Review Audit screen (the workbook stays the source of truth) |
 | `article_finder.py`, `list_import.py` | Online search (query translated per database, limits, abstracts, PRISMA-S strategy report) and importing article lists |

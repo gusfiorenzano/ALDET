@@ -39,11 +39,28 @@ EXHAUSTED_MODELS: set = set()
 
 ACTIVE_FALLBACK_MODELS: List[str] = []
 
+_QUOTA_ID_RE = re.compile(r"quota_?id['\"]?\s*[:=]\s*['\"]?([A-Za-z0-9_\-]+)", re.I)
+_QUOTA_VALUE_RE = re.compile(r"quota_?value['\"]?\s*[:=]\s*['\"]?(\d+)", re.I)
+_DAILY_WORDS_RE = re.compile(r"per_?day|per[ -]day|daily|\brpd\b", re.I)
+
+def is_daily_quota_error(err_text: str) -> bool:
+    """True only when the provider says a per-day quota is used up.
+
+    A 429 can list several quota violations (Gemini names each by quotaId). When it names any,
+    only a per-day one counts: a per-minute one (e.g. ...PerMinute-FreeTier) clears within a
+    minute, so the model is retried after a wait instead of being dropped for the day."""
+    ids = _QUOTA_ID_RE.findall(err_text or "")
+    if ids:
+        return any(_DAILY_WORDS_RE.search(i) for i in ids)
+    return bool(_DAILY_WORDS_RE.search(err_text or ""))
+
 def _daily_quota_note(model: str, err_text: str = "") -> str:
-    """What happens after a daily quota error, plus the quota the provider names."""
-    m = re.search(r"quota_?id['\"]?\s*[:=]\s*['\"]?([A-Za-z0-9_\-]+)", err_text or "", re.I)
-    v = re.search(r"quota_?value['\"]?\s*[:=]\s*['\"]?(\d+)", err_text or "", re.I)
-    quota = f"Provider quota: {m.group(1)}" + (f" (limit {v.group(1)})" if v else "") + ". " if m else ""
+    """What happens after a daily quota error, plus the (per-day) quota the provider names."""
+    ids = _QUOTA_ID_RE.findall(err_text or "")
+    values = _QUOTA_VALUE_RE.findall(err_text or "")
+    idx = next((i for i, q in enumerate(ids) if _DAILY_WORDS_RE.search(q)), 0)
+    value = values[idx] if ids and len(values) == len(ids) else ""
+    quota = f"Provider quota: {ids[idx]}" + (f" (limit {value})" if value else "") + ". " if ids else ""
     nxt = [f for f in ACTIVE_FALLBACK_MODELS if f != model and f not in EXHAUSTED_MODELS]
     if nxt:
         return quota + f"Trying the backup model '{nxt[0]}'."
@@ -54,7 +71,7 @@ def describe_api_error(raw_err: Any) -> Tuple[str, str]:
     """Classifies raw API/network/parse errors into a clear title and plain-English explanation."""
     clean = redact_secrets(str(raw_err or "")).replace("\n", " ").strip()
     low = clean.lower()
-    if any(k in low for k in ("perday", "requests_per_day", "requests per day", "daily limit", "quota exceeded for metric")):
+    if any(k in low for k in ("429", "resource_exhausted", "quota", "rate_limit", "too many requests")) and is_daily_quota_error(clean):
         return (
             "Daily API Quota Reached",
             "Your provider's daily request cap was reached. Progress is saved — resume tomorrow or switch model/plan in AI & API Key.",

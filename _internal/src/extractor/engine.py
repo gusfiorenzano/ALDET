@@ -173,7 +173,8 @@ def main():
             sys.exit(1)
         gemini_client = state.genai.Client(api_key=api_key, http_options=state.types.HttpOptions(timeout=max(60, args.timeout_sec) * 1000))
 
-    rate_limiter = RateLimiter(rpm=args.rpm, tpm=args.tpm, daily_limit=args.daily_limit, state_file=args.state_file)
+    rate_limiter = RateLimiter(rpm=args.rpm, tpm=args.tpm, daily_limit=args.daily_limit, state_file=args.state_file,
+                               provider=args.provider, api_key=api_key)
     excel_manager = ExcelManager(args.output)
     system_prompt = EMBEDDED_OPERATIONAL_PROMPT + (NO_SCREENING_INSTRUCTION if state.SKIP_SCREENING else "")
     fallback_list = [m.strip() for m in (args.fallback_models or "").split(",") if m.strip()]
@@ -186,7 +187,8 @@ def main():
         # Separate daily quota per model: the record-list model gets its own counters.
         plan_limiter = RateLimiter(rpm=args.plan_rpm or args.rpm, tpm=args.plan_tpm or args.tpm,
                                    daily_limit=args.plan_daily_limit or args.daily_limit,
-                                   state_file=str(Path(args.state_file).with_suffix("")) + ".plan_model.json")
+                                   state_file=str(Path(args.state_file).with_suffix("")) + ".plan_model.json",
+                                   provider=args.provider, api_key=api_key)
     else:
         plan_model = ""
 

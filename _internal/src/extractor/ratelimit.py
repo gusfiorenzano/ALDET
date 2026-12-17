@@ -12,6 +12,7 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+import api_usage
 from extractor.console import _dim, _TS, print
 from extractor.config import FREE_TIER_DAILY_LIMIT, FREE_TIER_RPM, FREE_TIER_TPM, STATE_FILE
 
@@ -57,7 +58,11 @@ _ALL_LIMITERS: List[Any] = []
 
 class RateLimiter:
     """Integrated RPM, 60s sliding-window TPM, and RPD rate controller."""
-    def __init__(self, rpm: int = FREE_TIER_RPM, tpm: int = FREE_TIER_TPM, daily_limit: int = FREE_TIER_DAILY_LIMIT, state_file: str = STATE_FILE):
+    def __init__(self, rpm: int = FREE_TIER_RPM, tpm: int = FREE_TIER_TPM, daily_limit: int = FREE_TIER_DAILY_LIMIT, state_file: str = STATE_FILE,
+                 provider: str = "", api_key: str = ""):
+        # provider/api_key: today's use per model also goes to api_usage (the interface's quota badge).
+        self.provider = provider
+        self.api_key = api_key
         self.rpm = max(1, int(rpm))
         self.interval = 60.0 / float(self.rpm)
         self.tpm_limit = tpm
@@ -122,7 +127,8 @@ class RateLimiter:
                 self.save_state()
             return not self.quota_exhausted and self.state["requests_today"] < self.daily_limit
 
-    def record_request(self, estimated_tokens: int = 0):
+    def record_request(self, estimated_tokens: int = 0, model: str = ""):
+        api_usage.record(self.provider, model, self.api_key, 1, max(0, int(estimated_tokens or 0)))
         with self._lock:
             self.state["requests_today"] = int(self.state.get("requests_today", 0)) + 1
             if estimated_tokens > 0:
@@ -131,8 +137,10 @@ class RateLimiter:
             self.last_call_tokens = estimated_tokens
             self.save_state()
 
-    def update_actual_tokens(self, actual_tokens: int, estimated_tokens: int):
+    def update_actual_tokens(self, actual_tokens: int, estimated_tokens: int, model: str = ""):
         _TS.tok_count += max(0, int(actual_tokens or 0))
+        if actual_tokens and actual_tokens > 0:
+            api_usage.record(self.provider, model, self.api_key, 0, int(actual_tokens) - int(estimated_tokens))
         with self._lock:
             effective_tok = max(actual_tokens, estimated_tokens)
             self.last_call_tokens = effective_tok
@@ -145,6 +153,10 @@ class RateLimiter:
                 return
             last_ts, _ = self.token_history[-1]
             self.token_history[-1] = (last_ts, effective_tok)
+
+    def note_quota_exhausted(self, model: str, err_text: str = "") -> None:
+        """The provider said this model's daily quota is used up (and maybe named its real limit)."""
+        api_usage.mark_exhausted(self.provider, model, self.api_key, err_text, self.daily_limit)
 
     def _prune_token_window(self, now: float):
         self.token_history = [(ts, tok) for ts, tok in self.token_history if now - ts < 62.0]

@@ -10,9 +10,9 @@ from typing import Any, Dict, List, Optional
 from PySide6.QtCore import QDateTime, QProcess, QProcessEnvironment, Qt, QTimer
 from PySide6.QtGui import QFont, QTextCursor
 from PySide6.QtWidgets import (
-    QAbstractItemView, QApplication, QCheckBox, QComboBox, QDateTimeEdit, QDialog, QDoubleSpinBox,
-    QGridLayout, QHBoxLayout, QHeaderView, QLabel, QMessageBox, QPlainTextEdit, QProgressBar,
-    QPushButton, QSizePolicy, QSpinBox, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
+    QApplication, QCheckBox, QDateTimeEdit, QDoubleSpinBox,
+    QGridLayout, QHBoxLayout, QLabel, QMessageBox, QPlainTextEdit, QProgressBar,
+    QPushButton, QSizePolicy, QSpinBox, QVBoxLayout, QWidget,
 )
 
 import aldet_shared
@@ -488,152 +488,6 @@ class ExtractionPage:
             f"{'▾ Hide' if self.ext_log.isVisible() else '▸ Show'} Detailed Log ({n_lines} lines)"
         )
 
-    def _pending_article_count(self, state_file: Path, done_already: int) -> int:
-        """Main articles this run will send to the AI (before the article cache, which costs nothing)."""
-        mains = [f for f in launcher._list_input_article_files(launcher.ARTICLES_DIR)
-                 if not aldet_shared.is_supplement_name(f.name)]
-        scope_idx = self.cmb_ext_scope.currentIndex()
-        if scope_idx == 2:
-            return launcher.get_failed_count(launcher.get_prompt_failed_file(Path(self.cmb_ext_prompt.currentData())))
-        if scope_idx == 3:
-            return len(self._weak_articles(Path(self.cmb_ext_prompt.currentData())))
-        n = max(0, len(mains) - done_already)
-        return min(n, self.spn_pilot_n.value()) if scope_idx == 1 else n
-
-    def _confirm_model_and_cost(self, settings: Dict[str, Any], articles: int) -> Optional[Dict[str, Any]]:
-        """Shows requests, tokens and days each model of the provider needs for this run, and lets the
-        user pick the model. Returns the settings for the run (model and rates updated), or None."""
-        if articles <= 0:
-            return settings
-        provider, plan = settings["provider"], settings.get("plan", "free")
-        models = [m for m, _d in launcher.PROVIDERS.get(provider, {}).get("models", [])]
-        if settings["model"] not in models:
-            models.insert(0, settings["model"])
-        avg, n_seen = launcher.average_records_per_article()
-        usage = launcher.get_today_api_usage_summary(settings)
-        rows = launcher.estimate_extraction_cost(provider, plan, models, articles, avg, usage.get("requests_today", 0))
-        custom_plan = plan not in launcher.PROVIDERS.get(provider, {}).get("plans", {})
-
-        dlg = QDialog(self)
-        dlg.setWindowTitle("Before Starting: Model and Cost")
-        v = QVBoxLayout(dlg)
-        basis = (f"{avg:.0f} records per article on average in this project's earlier extractions ({n_seen} articles)"
-                 if n_seen else f"about {launcher.EST_DEFAULT_RECORDS} records per article (no earlier extraction yet)")
-        info = QLabel(
-            f"<b>{articles} article(s)</b> will be sent to the AI. With {basis}, each article takes about "
-            f"<b>{rows[0]['per_article']} requests</b>: the record list, a completeness check, the records in "
-            f"groups of {launcher.EST_RECORDS_PER_CALL} and the Evidence in groups of {launcher.EST_EVIDENCE_PER_CALL}. "
-            f"That is about <b>{rows[0]['requests']:,} requests</b> and <b>{rows[0]['tokens'] / 1e6:.1f} million input "
-            f"tokens</b> (estimate). Articles already read with this prompt come from the cache and cost nothing.<br>"
-            f"Already used today: {usage.get('requests_today', 0)} request(s). Paid plans charge per token: check "
-            f"your provider's price list."
-            + ("<br><i>Custom plan: the times use your own rate limits for the current model.</i>" if custom_plan else "")
-        )
-        info.setWordWrap(True)
-        info.setTextFormat(Qt.RichText)
-        v.addWidget(info)
-        plan_h = QHBoxLayout()
-        plan_lbl = QLabel("Record list and completeness check with:")
-        cmb_plan = QComboBox()
-        cmb_plan.addItem("The same model (one model for everything)", "")
-        for m in models:
-            cmb_plan.addItem(m, m)
-        cmb_plan.setToolTip(
-            "A stronger model can list the article's records (and check that none is missing) while the model "
-            "picked below fills the values and the Evidence. Each model has its own daily quota, so on a free plan "
-            "the stronger model is used only for these 2 requests per article.")
-        plan_h.addWidget(plan_lbl)
-        plan_h.addWidget(cmb_plan, 1)
-        v.addLayout(plan_h)
-        tbl = QTableWidget(len(rows), 4)
-        tbl.setHorizontalHeaderLabels(["Model for values and Evidence", "Daily quota (requests)", "Days needed",
-                                       "Minimum time at your RPM/TPM"])
-        tbl.setSelectionBehavior(QAbstractItemView.SelectRows)
-        tbl.setSelectionMode(QAbstractItemView.SingleSelection)
-        tbl.setEditTriggers(QAbstractItemView.NoEditTriggers)
-        tbl.verticalHeader().setVisible(False)
-        days_note = QLabel("")
-        days_note.setWordWrap(True)
-        days_note.setObjectName("Muted")
-        days_note.setMinimumHeight(36)
-
-        row_days: List[int] = []
-
-        def update_note() -> None:
-            sel_rows = tbl.selectionModel().selectedRows()
-            i = sel_rows[0].row() if sel_rows else 0
-            plan_m = cmb_plan.currentData() or ""
-            split = rows[i]["plan_requests"] if rows and plan_m else 0
-            days_note.setText(
-                (f"{plan_m} answers {split:,} of the requests (2 per article) from its own daily quota; the days "
-                 f"needed are those of the slower of the two models. " if split else "")
-                + (("More than one day: ALDET waits for each quota reset and goes on by itself (When: continue day "
-                    "after day)." if self.cmb_ext_sched.currentIndex() == 6 else
-                    "More than one day: choose \"continue day after day\" under When, and ALDET waits for each "
-                    "quota reset and goes on by itself.") if row_days and row_days[i] > 1 else ""))
-
-        def fill_table() -> None:
-            nonlocal rows
-            plan_m = cmb_plan.currentData() or ""
-            rows = launcher.estimate_extraction_cost(provider, plan, models, articles, avg,
-                                                     usage.get("requests_today", 0), plan_model=plan_m)
-            sel_rows = tbl.selectionModel().selectedRows() if tbl.selectionModel() else []
-            keep = sel_rows[0].row() if sel_rows else next(
-                (i for i, r in enumerate(rows) if r["model"] == settings["model"]), 0)
-            row_days.clear()
-            for i, r in enumerate(rows):
-                rpd = settings.get("rpd") if (custom_plan and r["model"] == settings["model"]) else r["rpd"]
-                days = r["days"] if not custom_plan else max(1, -(-r["main_requests"] // max(1, int(rpd or 1))))
-                row_days.append(days)
-                mins = r["minutes"]
-                label = r["model"] + ("  (current)" if r["model"] == settings["model"] else "")
-                for j, val in enumerate([label, f"{rpd:,}", str(days) + (" (today)" if days == 1 else ""),
-                                         f"{mins // 60} h {mins % 60:02d} min" if mins >= 60 else f"{mins} min"]):
-                    tbl.setItem(i, j, QTableWidgetItem(val))
-            tbl.selectRow(keep)
-            update_note()
-
-        fill_table()
-        tbl.itemSelectionChanged.connect(update_note)
-        cmb_plan.currentIndexChanged.connect(lambda _i: fill_table())
-        tbl.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
-        tbl.horizontalHeader().setStretchLastSection(True)
-        v.addWidget(tbl)
-        v.addWidget(days_note)
-        note = QLabel("Stronger models extract more records and values but usually have smaller free quotas. "
-                      "The model you pick is used for this run only; the AI & API Key step keeps your default.")
-        note.setWordWrap(True)
-        note.setObjectName("Muted")
-        v.addWidget(note)
-        btns = QHBoxLayout()
-        btns.addStretch(1)
-        b_cancel = QPushButton("Cancel")
-        b_ok = QPushButton("Start with Selected Model")
-        b_ok.setObjectName("PrimaryBtn")
-        b_cancel.clicked.connect(dlg.reject)
-        b_ok.clicked.connect(dlg.accept)
-        btns.addWidget(b_cancel)
-        btns.addWidget(b_ok)
-        v.addLayout(btns)
-        dlg.resize(800, 540)
-        if dlg.exec() != QDialog.Accepted:
-            return None
-        sel = tbl.selectionModel().selectedRows()
-        chosen = rows[sel[0].row()] if sel else rows[0]
-        run_settings = dict(settings)
-        if chosen["model"] != settings["model"]:
-            run_settings["model"] = chosen["model"]
-            run_settings["fallback_models"] = [m for m in settings.get("fallback_models", []) if m != chosen["model"]]
-            if not custom_plan:
-                run_settings.update(chosen["rates"])
-        plan_m = cmb_plan.currentData() or ""
-        if plan_m and plan_m != run_settings["model"]:
-            run_settings["plan_model"] = plan_m
-            run_settings["plan_rates"] = launcher.plan_rates(provider, plan, plan_m) if not custom_plan else {
-                "rpm": int(settings.get("rpm") or 5), "tpm": int(settings.get("tpm") or 180000),
-                "rpd": int(settings.get("rpd") or 250)}
-        return run_settings
-
     def _weak_articles(self, prompt_path: Path) -> Dict[str, str]:
         """Articles of the prompt's current spreadsheet that the Quality_Report marks for re-extraction."""
         xlsx_n = launcher.get_current_output_filenames(prompt_path)[0]
@@ -731,10 +585,6 @@ class ExtractionPage:
             if (not redo_weak and self.cmb_ext_mode.currentIndex() == 0 and done0 > 0
                     and not self._ask_about_duplicates(prompt_path, state_file0)):
                 return
-            run_settings = self._confirm_model_and_cost(settings, self._pending_article_count(state_file0, done0))
-            if run_settings is None:
-                return
-            settings = run_settings
 
             self.ext_log.clear()
             diagnostics.ensure_logs_dir()
