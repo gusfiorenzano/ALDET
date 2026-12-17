@@ -21,6 +21,7 @@ class _ThreadState(threading.local):
         self.last_used_model = ""
         self.tag = ""  # e.g. "[#3]": marks the lines a parallel worker prints
         self.finishing = False  # this thread's article was started before a pause: finish it
+        self.dropped = False  # a pause came while this article was failing: not retried, redone next run
         self.req_count = 0  # AI answers received for the current article (Quality_Report)
         self.tok_count = 0  # tokens reported by the provider for the current article
         self.plan_model_used = ""  # --plan-model, when it answered for the current article

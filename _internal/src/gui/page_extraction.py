@@ -772,7 +772,7 @@ class ExtractionPage:
                 self.proc.terminate()
                 return
             self._ext_pause_state = "pausing"
-            self._append_log_line("! Pause requested — no new article will start; articles in progress are finished and saved.")
+            self._append_log_line("! Pause requested — no new article will start; articles in progress are finished and saved (one that hits an error is redone next time).")
             self.lbl_ext_action.setText(self._pausing_message())
             self.ext_progress.setFormat(self.ext_progress.format().replace("Total Progress: ", "Pausing — "))
             # Second click: stop at once (articles in progress are redone on resume).

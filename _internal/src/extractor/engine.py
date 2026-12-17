@@ -391,6 +391,7 @@ def main():
         _TS.last_api_error = ""
         _TS.last_used_model = ""
         _TS.finishing = not state.PAUSE_REQUESTED
+        _TS.dropped = False
         _TS.req_count, _TS.tok_count = 0, 0
         _TS.plan_model_used = ""
         try:
@@ -409,8 +410,12 @@ def main():
                     continue
                 done_pdata = complete_missing_records(pdata, main_path, _ai_for(main_path, supps), _plan_ai_for(main_path, supps),
                                                       supplement_paths=supps)
+                if _TS.dropped:
+                    break  # dropped by a pause: this and the next articles are redone next run
                 done_pdata["_cost"] = {"requests": _TS.req_count, "tokens": _TS.tok_count}
                 papers.append((main_path, supps, done_pdata))
+            if not papers and _TS.dropped:
+                return None, "Paused", ""
             return papers, "", _model_label()
         finally:
             release_uploads(gemini_client, [fp for m, sp in batch for fp in [m] + list(sp)])
@@ -519,6 +524,7 @@ def main():
         t0 = time.time()
         _TS.last_api_error = ""
         _TS.finishing = True
+        _TS.dropped = False
         try:
             try:
                 _TS.req_count, _TS.tok_count = 0, 0
@@ -535,7 +541,7 @@ def main():
             cat, detail = describe_api_error(e)
             _TS.last_api_error = f"{cat}: {detail}"
             single_ext = None
-        if not single_ext:
+        if not single_ext or _TS.dropped:
             return False
         _log_step("Step 3/3 · Saving", f"Writing '{sanitize_filename_for_upload(fn)}' to Excel & CSV...")
         save_cached_article(main_path, supps, system_prompt, json.loads(json.dumps(single_ext, default=str)), _model_label())
@@ -601,6 +607,10 @@ def main():
             if _extract_one_again(main_path, supps):
                 processed_count += 1
                 continue
+            if _TS.dropped or state.PAUSE_REQUESTED:
+                stop_reason = "paused"
+                still_failing.extend(retry_queue[idx:])
+                break
             reason = _TS.last_api_error or "The AI returned no data"
             record_failed_file(args.failed_file, fn, reason)
             if is_retryable_failure(reason):

@@ -23,7 +23,10 @@ from extractor.config import (
     CUSTOM_VALIDATION_RULES, FALLBACK_OUTPUT_TOKENS, GEMINI_THINKING_LEVEL, JSON_SCHEMA_INSTRUCTION, MAX_OUTPUT_TOKENS,
     PROVIDER_DEFAULT_URLS, SERVER_BUSY_BACKOFF_BASE_SEC, SUPPORTED_EXTENSIONS,
 )
-from extractor.control import _daily_quota_note, _stop_new_work, describe_api_error, EXHAUSTED_MODELS, is_daily_quota_error, is_weaker_model
+from extractor.control import (
+    _daily_quota_note, _stop_new_work, describe_api_error, drop_article_for_pause, EXHAUSTED_MODELS, is_daily_quota_error, is_weaker_model,
+    sleep_unless_paused,
+)
 from extractor.ratelimit import _ALL_LIMITERS, compute_backoff_seconds, estimate_batch_tokens, RateLimiter
 from extractor.ai_json import parse_model_output
 from extractor.documents import (
@@ -209,12 +212,15 @@ def retry_after_api_error(err: Any, attempt: int, max_retries: int, err_text: st
     """Records an API error; waits with exponential backoff and returns True if another attempt is left."""
     cat, detail = describe_api_error(err)
     _TS.last_api_error = f"{cat}: {detail}"
+    if drop_article_for_pause():
+        return False
     if attempt < max_retries - 1:
         # An overloaded server needs longer to recover than a brief hiccup: waits of ~15/30/60s.
         base = SERVER_BUSY_BACKOFF_BASE_SEC if "(5xx)" in cat else 4.0
         wait_s = compute_backoff_seconds(err_text or str(err), attempt, retry_after_header=retry_after, base_delay=base)
         _log_warn(f"{cat} (Attempt {attempt + 1}/{max_retries})", f"{detail} Exponential backoff: {wait_s:.1f}s...")
-        time.sleep(wait_s)
+        if not sleep_unless_paused(wait_s):
+            return not drop_article_for_pause()
         return True
     _log_err(f"{cat} — failed after {max_retries} attempts", detail)
     return False

@@ -142,6 +142,29 @@ def _stop_new_work() -> bool:
     finished (retries and record completion included) and saved before the run stops."""
     return state.PAUSE_REQUESTED and not _TS.finishing
 
+def drop_article_for_pause() -> bool:
+    """True once a pause is requested: an article in progress that hits an error is then dropped
+    (redone next run) instead of waiting out backoffs and retries."""
+    if not state.PAUSE_REQUESTED:
+        return False
+    if not _TS.dropped:
+        _TS.dropped = True
+        _TS.finishing = False
+        _log_warn("Pause requested · this article is not retried",
+                  "It hit an error after the pause, so the extraction stops now; it is extracted again when you resume.")
+    return True
+
+def sleep_unless_paused(seconds: float) -> bool:
+    """Sleeps up to `seconds`; False as soon as a pause is requested."""
+    end_t = time.monotonic() + seconds
+    while True:
+        if state.PAUSE_REQUESTED:
+            return False
+        left = end_t - time.monotonic()
+        if left <= 0:
+            return True
+        time.sleep(min(0.5, left))
+
 def _handle_pause_signal(_signum=None, _frame=None):
 
     if not state.PAUSE_REQUESTED:
@@ -149,8 +172,8 @@ def _handle_pause_signal(_signum=None, _frame=None):
         print()
         _log_warn(
             "PAUSE REQUESTED — no new article will start",
-            "Articles already in progress are finished and saved to Excel, then the extraction stops. "
-            "Everything saved so far is safe. Pause again to stop at once (articles in progress are then redone next time).",
+            "Articles already in progress are finished and saved to Excel, then the extraction stops; one that hits an "
+            "error is not retried but redone next time. Everything saved so far is safe. Pause again to stop at once (articles in progress are then redone next time).",
         )
     else:
         print()
