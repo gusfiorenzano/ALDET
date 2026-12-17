@@ -375,6 +375,10 @@ class DesignerPage:
             "no outside knowledge)."
         )
         self.inp_confusable = self._lines_box("Measurement A vs. measurement B (e.g. baseline value vs. follow-up value)")
+        self.inp_locations = self._lines_box(
+            "One line per group of columns, e.g. Results: droplet size tables, microscopy figures and vial photos. "
+            "Sample: Methods, section 'Materials'."
+        )
         self.inp_domain_rules = self._lines_box(
             "e.g. Treatment failure = relapse or death within 12 months; loss to follow-up is not failure."
         )
@@ -407,6 +411,7 @@ class DesignerPage:
         for label, box in (
             ("Never assume (e.g. 'room temperature' does not mean 25 °C):", self.inp_assumptions),
             ("Measurements that must never be mixed up:", self.inp_confusable),
+            ("Where the article usually reports each group of columns:", self.inp_locations),
             ("Definitions of your field (e.g. what counts as a failure):", self.inp_domain_rules),
             ("Other common mistakes to avoid:", self.inp_pitfalls),
         ):
@@ -417,7 +422,8 @@ class DesignerPage:
         ml.addWidget(self.tbl_derived)
         ml.addWidget(QLabel("A worked example (a tricky sentence and the values you expect):"))
         ml.addWidget(self.inp_fewshot)
-        for box in (self.inp_assumptions, self.inp_confusable, self.inp_domain_rules, self.inp_pitfalls, self.inp_fewshot):
+        for box in (self.inp_assumptions, self.inp_confusable, self.inp_locations, self.inp_domain_rules,
+                    self.inp_pitfalls, self.inp_fewshot):
             box.setMinimumHeight(74)
             box.setMaximumHeight(120)
         self.tbl_derived.setMinimumHeight(110)
@@ -876,6 +882,7 @@ class DesignerPage:
         self._sync_col_checks()
 
         self.inp_confusable.setPlainText(self._as_lines(cfg.get("confusable_measurements", [])))
+        self.inp_locations.setPlainText(self._as_lines(cfg.get("value_locations", [])))
         self.inp_domain_rules.setPlainText(self._as_lines(cfg.get("domain_rules", [])))
 
         self.tbl_derived.setRowCount(0)
@@ -926,6 +933,7 @@ class DesignerPage:
         cfg["custom_columns"] = cols
 
         cfg["confusable_measurements"] = self._from_lines(self.inp_confusable)
+        cfg["value_locations"] = self._from_lines(self.inp_locations)
         cfg["domain_rules"] = self._from_lines(self.inp_domain_rules)
         # Answers without a widget any more (closed schema) keep a loaded prompt's values.
         for k in ("excluded_columns", "data_focus", "classify_variable_roles"):

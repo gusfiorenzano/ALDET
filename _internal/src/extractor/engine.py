@@ -95,6 +95,8 @@ def main():
                         help="Ask the AI again even for articles this project has already read with this prompt")
     parser.add_argument("--no-ai-evidence", dest="ai_evidence", action="store_false", default=True,
                         help="No extra AI request for Evidence ALDET cannot locate in the article text")
+    parser.add_argument("--tables-as-text", dest="tables_as_text", action="store_true",
+                        help="Also send the table pages of each PDF as aligned text (more tokens, same number of requests)")
     parser.add_argument("--no-screening", dest="skip_screening", action="store_true",
                         help="Extract every article without judging its eligibility (all written as Included)")
     parser.add_argument("--plan-model", type=str, default="",
@@ -116,6 +118,7 @@ def main():
     state.AI_EVIDENCE = bool(args.ai_evidence)
     state.SKIP_SCREENING = bool(args.skip_screening)
     state.MAIN_MODEL = args.model
+    state.TABLES_AS_TEXT = bool(args.tables_as_text)
 
     if args.audit_sample:
         sample_human_verification(excel_path=args.output, seed=args.audit_seed, percent=args.audit_percent)
@@ -283,6 +286,8 @@ def main():
     print(f"    {_dim('AI Engine   ')} {_bold(args.provider.upper())} {_dim('→')} {_brand(args.model)}   {_dim('(Fallback: ' + (', '.join(fallback_list) if fallback_list else 'Disabled') + ')')}")
     if plan_model:
         print(f"    {_dim('Record list ')} {_brand(plan_model)}  {_dim('(record list and completeness check; ' + args.model + ' fills the values and Evidence)')}")
+    if state.TABLES_AS_TEXT:
+        print(f"    {_dim('Tables      ')} {_bold('table pages also sent as text')}  {_dim('(more tokens per article, same requests)')}")
     if state.SKIP_SCREENING:
         print(f"    {_dim('Screening   ')} {_bold('skipped')}  {_dim('(every article is extracted and written as Included)')}")
     if state.WAIT_FOR_QUOTA:

@@ -22,6 +22,8 @@ WAIT_FOR_QUOTA = False
 # --no-screening: every article is extracted; the AI does not judge eligibility (Out of scope, Review,
 # Pending) and every main article is written as Included.
 SKIP_SCREENING = False
+# --tables-as-text: the table pages of each PDF are also sent as aligned text (more tokens, same requests).
+TABLES_AS_TEXT = False
 # The run's own model (--model); Review_Flags marks articles extracted by a weaker backup model.
 MAIN_MODEL = ""
 RUN_STOP_AT: Optional[datetime.datetime] = None

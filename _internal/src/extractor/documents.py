@@ -218,6 +218,81 @@ def extract_text_from_pdf(file_path: Path, max_chars: int = 160000, trim_referen
         return f"[Could not extract text from PDF '{file_path.name}': {e}]"
 
 # ---------------------------------------------------------------------------
+# Table pages as text (--tables-as-text): the pages of a PDF that carry a table caption, laid out by
+# pypdf so that columns stay apart, are sent next to the PDF itself. Models misread PDF tables more
+# than any other part of an article; the aligned text gives them a second, easier view of the same
+# table. More tokens per request, no extra request.
+# ---------------------------------------------------------------------------
+
+_TABLE_CAPTION_RE = re.compile(r"(?im)^\s*table\s+(?:[A-Z]?S?\d+|[IVXL]+\b)")
+
+TABLES_TEXT_MAX_CHARS = 40000
+
+TABLES_TEXT_CACHE_VERSION = "v1"
+
+def _layout_page_text(page: Any) -> str:
+    """One page laid out by pypdf, with column gaps (3+ spaces) written as ' | ' to save tokens."""
+    try:
+        raw = page.extract_text(extraction_mode="layout") or ""
+    except Exception:
+        return ""
+    lines = [re.sub(r" {3,}", " | ", ln.strip()) for ln in raw.splitlines()]
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip()
+
+def pdf_tables_as_text(file_path: Path) -> str:
+    """The table pages of a PDF as aligned text, with a short note for the AI; "" when it has none.
+    With "Skip reference and acknowledgment pages" on, pages after the reference list are skipped
+    unless they still carry a caption (as in pdf_for_upload)."""
+    if file_path.suffix.lower() != ".pdf":
+        return ""
+    do_trim = state.TRIM_PDF_REFERENCES
+    cache_file: Optional[Path] = None
+    try:
+        cache_file = PDF_CACHE_DIR / f"{_file_hash(file_path)}_tables{TABLES_TEXT_CACHE_VERSION}_trim{1 if do_trim else 0}.txt"
+        if cache_file.exists():
+            return cache_file.read_text(encoding="utf-8", errors="replace")
+    except Exception:
+        cache_file = None
+    try:
+        reader = PdfReader(str(file_path))
+        plain = [(p.extract_text() or "") for p in reader.pages]
+        last = pages_before_trailing_sections(plain) if do_trim else len(plain)
+        chunks: List[str] = []
+        used = 0
+        for i in range(min(last, len(plain))):
+            if not _TABLE_CAPTION_RE.search(plain[i]):
+                continue
+            body = _layout_page_text(reader.pages[i])
+            if not body:
+                continue
+            chunk = f"--- Page {i + 1} ---\n{body}"
+            if used + len(chunk) > TABLES_TEXT_MAX_CHARS:
+                chunks.append(f"[Further table pages omitted: over {TABLES_TEXT_MAX_CHARS:,} characters]")
+                break
+            chunks.append(chunk)
+            used += len(chunk)
+        result = ""
+        if chunks:
+            result = (f"[Table pages of '{file_path.name}' as text, laid out by ALDET from the PDF: ' | ' marks a gap "
+                      f"between columns. Use it to read the tables; when it and the PDF disagree, the PDF is right, "
+                      f"and page numbers are those of the PDF.]\n\n" + "\n\n".join(chunks))
+    except Exception:
+        return ""
+    if cache_file is not None:
+        try:
+            PDF_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+            tmp_c = cache_file.with_suffix(".txt.tmp")
+            tmp_c.write_text(result, encoding="utf-8")
+            os.replace(tmp_c, cache_file)
+        except OSError:
+            pass
+    return result
+
+def tables_text_part(file_path: Path) -> str:
+    """pdf_tables_as_text() when the run sends table pages as text, else ""."""
+    return pdf_tables_as_text(file_path) if state.TABLES_AS_TEXT else ""
+
+# ---------------------------------------------------------------------------
 # Non-PDF documents (Word, Excel, text). Supplementary materials often come as
 # .doc/.docx/.xls/.xlsx: they are converted to structured text (tables kept as
 # "cell | cell" rows) and sent to every provider as text.

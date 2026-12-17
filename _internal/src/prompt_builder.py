@@ -97,6 +97,7 @@ def get_default_config() -> Dict[str, Any]:
         "conflict_resolution": "flag_never_guess",
         "vocabulary_normalization": "controlled_synonyms",
         "few_shot_example": "",
+        "value_locations": [],  # "Group or columns: where the article usually reports them", one per line
         "domain_rules": [],
         "custom_pitfalls": [
             "Never confuse cited third-party results from the Introduction or Discussion with the article's own original findings.",
@@ -782,6 +783,61 @@ def _allowed_from_rule(rule: str) -> List[str]:
     return [v for v in vals if v and v.lower() not in ("nan", "null", "none of the above", "etc")]
 
 
+# Conversions spelled out in the prompt for every target unit its headers use, so the AI does not
+# have to work them out (weaker models get unit conversions wrong more than anything else).
+_UNIT_CONVERSIONS: Tuple[Tuple[Tuple[str, ...], str], ...] = (
+    (("µm", "um", "μm"), "µm: 1 µm = 1000 nm = 0.001 mm (850 nm → 0.85)"),
+    (("nm",), "nm: 1 µm = 1000 nm (0.25 µm → 250)"),
+    (("mm",), "mm: 1 cm = 10 mm; 1 mm = 1000 µm"),
+    (("s", "sec"), "s: 1 min = 60 s; 1 h = 3600 s (2 min → 120)"),
+    (("min",), "min: 1 h = 60 min; 30 s = 0.5 min"),
+    (("h", "hours", "hour"), "h: 1 day = 24 h; 30 min = 0.5 h"),
+    (("days", "day", "d"), "days: 48 h = 2; 1 week = 7; months or years only when the article states the days"),
+    (("weeks", "week"), "weeks: 14 days = 2"),
+    (("months", "month"), "months: 1 year = 12; days or weeks only when the article states the months"),
+    (("years", "year"), "years: 18 months = 1.5"),
+    (("°c", "ºc", "c"), "°C: K − 273.15; (°F − 32) × 5/9; 'room temperature' or 'ambient' is not a number (null)"),
+    (("k",), "K: °C + 273.15"),
+    (("mg/ml",), "mg/mL: 1 g/L = 1 mg/mL; 1 % w/v = 10 mg/mL"),
+    (("g/l",), "g/L: 1 mg/mL = 1 g/L"),
+    (("mmol/l",), "mM: 1 M = 1000 mM; 1000 µM = 1 mM"),
+    (("g/mol",), "g/mol: 1 kDa = 1000 g/mol (12 kDa → 12000)"),
+    (("kda",), "kDa: 1000 g/mol = 1 kDa"),
+    (("mpa·s", "mpa.s", "mpa s", "cp"), "mPa·s: 1 cP = 1 mPa·s; 1 Pa·s = 1000 mPa·s"),
+    (("mn/m",), "mN/m: 1 dyn/cm = 1 mN/m"),
+    (("khz",), "kHz: 1000 Hz = 1 kHz"),
+    (("rpm",), "rpm: never convert a centrifugal force (× g) into rpm"),
+    (("kg",), "kg: 1000 g = 1 kg"),
+    (("g",), "g: 1 kg = 1000 g; 1000 mg = 1 g"),
+    (("mg",), "mg: 1 g = 1000 mg"),
+    (("ml", "mL"), "mL: 1 L = 1000 mL"),
+    (("0-1", "fraction", "frac"), "0-1 fraction: 30% → 0.3; a 1:1 ratio of two parts → 0.5; oil:water 3:7 → 0.3 for the oil"),
+)
+
+
+def unit_conversion_lines(headers: List[str]) -> List[str]:
+    """Conversion hints for the target units found in the headers ('Size (µm)' -> the µm line)."""
+    out: List[str] = []
+    percent = False
+    for h in headers:
+        m = re.search(r"\(([^()]*)\)\s*$", str(h or ""))
+        if not m or not _is_unit(m.group(1)):
+            continue
+        unit = m.group(1).strip()
+        if unit.startswith("%"):
+            percent = True
+            continue
+        low = "mmol/l" if unit == "mM" else unit.lower()  # mM (millimolar) is not mm
+        for names, line in _UNIT_CONVERSIONS:
+            if low in names and line not in out:
+                out.append(line)
+                break
+    if percent:
+        out.append("%: a fraction becomes percent × 100 (0.3 → 30); w/w, w/v and v/v are different bases: never "
+                   "convert between them (that needs a density), fill only the key of the article's basis")
+    return out
+
+
 def _is_unit(paren: str) -> bool:
     """'(°C)', '(g/mol)', '(%)', '(0-1)' are units; '(declared basis)', '(as reported)' are not."""
     low = paren.strip().lower()
@@ -1120,7 +1176,27 @@ def build_markdown_prompt(cfg: Dict[str, Any], cfg_name: str = "") -> str:
         add("- One record per article, unless distinct populations or interventions require separate records.")
     for s in _clean_lines(cfg.get("special_cases", [])):
         add(f"- {s}")
+    add("- A value stated once for a whole series (\"all emulsions were stirred for 2 min\") belongs to every record of that series.")
     add("")
+
+    locations = _clean_lines(cfg.get("value_locations", []))
+    if locations:
+        add("## Where to find each value")
+        add("")
+        add("Read the whole article, but look first where each group of keys is usually reported:")
+        add("")
+        for loc in locations:
+            add(f"- {loc}")
+        add("")
+    conversions = unit_conversion_lines([r["header"] for r in rows]) if cfg.get("auto_convert_units", True) else []
+    if conversions:
+        add("## Units and conversions")
+        add("")
+        add("The unit in each Excel_header is the target unit: convert, write only the number, and say in Notes what was converted.")
+        add("")
+        for c in conversions:
+            add(f"- {c}")
+        add("")
 
     confusable = _clean_lines(cfg.get("confusable_measurements", []))
     if confusable:
@@ -1170,6 +1246,9 @@ def build_markdown_prompt(cfg: Dict[str, Any], cfg_name: str = "") -> str:
     add("- Every value was taken from this article's own data, from the step and time point its key names.")
     if confusable:
         add("- No value was copied between measurements that must never be mixed.")
+    if conversions:
+        add("- Every number is in the unit of its Excel_header.")
+    add("- A value stated once for a series is repeated in every record of that series.")
     add("")
 
     add("## COLUMNS")
@@ -1415,18 +1494,34 @@ _NON_NUMERIC_HINTS = (
 )
 
 
+_MD_SEPARATOR_ROW_RE = re.compile(r"^\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)*\|?\s*$")
+
+
 def _parse_column_tables(txt: str) -> List[Tuple[str, str]]:
-    """(column name, rule) for every row of every pipe table whose first header mentions 'column'."""
+    """(column name, rule) for every row of every pipe table whose first header mentions 'column', and of
+    every Markdown schema table (| Key | Excel_header | Type | Allowed | Rule |), where the name is the
+    Excel_header and a column with Allowed values counts them as part of its rule."""
     out: List[Tuple[str, str]] = []
     for blk in re.split(r"\n\s*\n", txt):
-        lines = [ln.strip() for ln in blk.splitlines() if ln.strip()]
+        lines = [ln.strip() for ln in blk.splitlines() if ln.strip() and not _MD_SEPARATOR_ROW_RE.match(ln.strip())]
         if len(lines) < 2 or not all("|" in ln for ln in lines):
             continue
-        header = [c.strip().lower() for c in lines[0].split("|")]
+        header = [c.strip().lower() for c in lines[0].strip("|").split("|")]
+        if "key" in header and "excel_header" in header:
+            hi, ri = header.index("excel_header"), header.index("rule") if "rule" in header else None
+            ai = header.index("allowed") if "allowed" in header else None
+            for ln in lines[1:]:
+                cells = [c.strip() for c in ln.strip("|").split("|")]
+                if hi >= len(cells) or not cells[hi]:
+                    continue
+                rule = cells[ri] if ri is not None and ri < len(cells) else ""
+                allowed = cells[ai] if ai is not None and ai < len(cells) else ""
+                out.append((cells[hi], f"{rule} Allowed: {allowed}" if allowed else rule))
+            continue
         if not header or "column" not in header[0]:
             continue
         for ln in lines[1:]:
-            cells = [c.strip() for c in ln.split("|")]
+            cells = [c.strip() for c in ln.strip("|").split("|")]
             rule = cells[1] if len(cells) > 1 else ""
             for name in _split_columns(cells[0]):
                 out.append((name, rule))
@@ -1446,15 +1541,18 @@ def analyze_prompt_quality(raw_text: str) -> Tuple[int, List[Dict[str, Any]]]:
     2 = important, 1 = polish), title, why, fix, example, detail. Failed checks come first,
     most important first.
     """
-    txt = raw_text or ""
+    txt = re.sub(r"<!--.*?-->", "", raw_text or "", flags=re.DOTALL)  # notes for humans, never sent to the AI
     low = txt.lower()
     cols = _parse_column_tables(txt)
     names = [n for n, _ in cols]
     checks: List[Dict[str, Any]] = []
+    # A Markdown schema prompt (| Key | Excel_header | ... |) is read whole by ALDET (comments dropped,
+    # any "PASS 2" section kept for the Evidence requests) and says "null" for missing values.
+    md_schema = bool(re.search(r"(?im)^\|\s*key\s*\|\s*excel_header\s*\|", txt))
 
     # ---------------- critical ----------------
     checks.append(_check(
-        "start of operational prompt" in low and "end of operational prompt" in low, 3,
+        md_schema or ("start of operational prompt" in low and "end of operational prompt" in low), 3,
         "Start and end markers",
         "ALDET sends the AI only what lies between the two markers; without them it may send the cover page or nothing useful.",
         "Keep the lines 'Start of operational prompt' and 'End of operational prompt' on their own lines.",
@@ -1467,14 +1565,16 @@ def analyze_prompt_quality(raw_text: str) -> Tuple[int, List[Dict[str, Any]]]:
         "Mean_Age (years); Female (%) | Age and sex of this group only; NaN if reported only for the whole sample.",
     ))
     checks.append(_check(
-        any(k in low for k in ("one row", "each row", "each database row", "row per", "separate row")), 3,
+        any(k in low for k in ("one row", "each row", "each database row", "row per", "separate row",
+                               "one record per", "one record =", "new record")), 3,
         "What one row is",
         "If 'one row' is not defined, the AI collapses multi-group studies into one row or splits replicates into many.",
         "State what a row is AND what does not create a new row.",
         "Each row is one tested formulation. Do NOT create a new row for repeated measurements over time or replicates.",
     ))
     checks.append(_check(
-        "nan" in low and any(k in low for k in ("never write 0", "never 0", "not 0", "placeholder", "blank")), 3,
+        ("nan" in low or "null" in low)
+        and any(k in low for k in ("never write 0", "never 0", "never use 0", "not 0", "placeholder", "blank")), 3,
         "Missing-value rule (NaN, never 0 or blank)",
         "Without it, models fill gaps with 0, empty cells, or 'typical' values, which silently corrupts statistics.",
         "Require the exact string NaN for anything unreported, and forbid 0 and blank cells as placeholders.",
@@ -1553,12 +1653,13 @@ def analyze_prompt_quality(raw_text: str) -> Tuple[int, List[Dict[str, Any]]]:
         "Tell the AI to keep all alternatives in Evidence, mark CONFLICT, and flag it instead of choosing.",
     ))
     checks.append(_check(
-        any(k in low for k in ("self-check", "self check", "before returning", "before saving", "verify every", "pre-export")), 2,
+        any(k in low for k in ("self-check", "self check", "before returning", "before saving", "before answering",
+                               "verify every", "pre-export")), 2,
         "Final self-check",
         "A short checklist at the end makes the model re-read its output against the critical rules (recency effect).",
         "End with 4-8 checks: rows match enumerated records, no blanks, allowed values only, evidence for every value.",
     ))
-    thin = [n for n, r in cols if len(r.split()) < 6]
+    thin = [n for n, r in cols if len(r.split()) < 6 and " Allowed: " not in f" {r}" and not r.startswith("Same rule as")]
     checks.append(_check(
         bool(cols) and not thin, 2,
         "Specific rule for every column",
@@ -1578,16 +1679,37 @@ def analyze_prompt_quality(raw_text: str) -> Tuple[int, List[Dict[str, Any]]]:
         detail=", ".join(dups[:8]),
     ))
 
+    unit_cols = [n for n in names if re.search(r"\(([^()]*)\)\s*$", n) and _is_unit(re.search(r"\(([^()]*)\)\s*$", n).group(1))]
+    checks.append(_check(
+        not unit_cols or (bool(re.search(r"\bconvert", low)) and txt.count("→") + txt.count("->") >= 3), 2,
+        "Unit conversions spelled out",
+        "Models often copy a value in the article's unit (nm, h, mg/mL) into a column in another unit (µm, days, "
+        "% w/v). Writing the conversions out, with one example each, removes most of these errors.",
+        "Add a 'Units and conversions' section: for each target unit of your columns, the conversion and one "
+        "example. The Prompt Designer writes it for you from the units in the column names.",
+        "Droplet sizes in µm: 1 µm = 1000 nm (850 nm → 0.85). Times in days: 48 h → 2; 1 week → 7.",
+    ))
+
     # ---------------- polish ----------------
     checks.append(_check(
-        any(k in low for k in ("calibration example", "expected extraction", "expected row", "for example:")), 1,
+        any(k in low for k in ("where to find", "look first", "usually reported", "usually found")), 1,
+        "Where to find each value",
+        "Saying where each group of columns is usually reported (Methods, a results table, figure captions, "
+        "supplements) helps the AI find values hidden in long articles and supplements.",
+        "Add one line per group of columns: the section, table or figure where articles of your field report it.",
+        "Particle size and zeta potential: Results, characterization table, or supplements (Table S1).",
+    ))
+    checks.append(_check(
+        any(k in low for k in ("calibration example", "expected extraction", "expected row", "for example:",
+                               "worked example", "expected values")), 1,
         "Worked example (few-shot)",
         "One concrete example of a tricky source sentence and the expected row is the single biggest accuracy boost for edge cases.",
         "Add one example: the source text, then the exact cell values you expect.",
         "Table 2: 'Group B (n = 42): 12.3 ± 2.1 mg/L at 6 weeks' -> Sample_Size = 42; Outcome_Value = 12.3; Result_Dispersion = 2.1; Dispersion_Type = NaN (± not defined).",
     ))
     checks.append(_check(
-        any(k in low for k in ("never mix", "must never be mixed", "do not confuse", "never confuse", "strict separation")), 1,
+        any(k in low for k in ("never mix", "must never be mixed", "do not confuse", "never confuse", "strict separation",
+                               "look-alike")), 1,
         "Look-alike measurements kept apart",
         "The most common extraction error is putting a value in the right-sounding but wrong column (e.g., baseline vs. follow-up value, whole sample vs. subgroup).",
         "List the pairs of measurements that must never be mixed and the column each belongs to.",

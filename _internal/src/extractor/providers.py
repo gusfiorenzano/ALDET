@@ -26,7 +26,7 @@ from extractor.ratelimit import _ALL_LIMITERS, compute_backoff_seconds, estimate
 from extractor.ai_json import parse_model_output
 from extractor.documents import (
     _TRIM_LOCK, _TRIMMED_PDFS, document_as_text_part, document_parts_with_figures, figure_label,
-    MAX_IMAGES_PER_REQUEST, NATIVE_UPLOAD_EXTENSIONS, pdf_for_upload,
+    MAX_IMAGES_PER_REQUEST, NATIVE_UPLOAD_EXTENSIONS, pdf_for_upload, tables_text_part,
 )
 from extractor.uploads import _UPLOAD_CACHE, _UPLOAD_LOCK, is_uploaded, upload_cached, upload_file_safely
 
@@ -229,6 +229,9 @@ def process_batch_with_gemini(client: Any, model: str, batch: List[Tuple[Path, L
                 try:
                     up = upload_cached(client, main_path)
                     content_parts.append(up)
+                    tables_txt = tables_text_part(main_path)
+                    if tables_txt:
+                        content_parts.append(tables_txt)
                 except Exception as e:
                     cat, detail = describe_api_error(e)
                     _TS.last_api_error = f"Upload failed ({cat}): {detail}"
@@ -247,6 +250,9 @@ def process_batch_with_gemini(client: Any, model: str, batch: List[Tuple[Path, L
                 try:
                     up = upload_cached(client, s_path)
                     content_parts.append(up)
+                    tables_txt = tables_text_part(s_path)
+                    if tables_txt:
+                        content_parts.append(tables_txt)
                 except Exception as e:
                     cat, detail = describe_api_error(e)
                     _log_warn(f"Skipped supplement '{clean_supp}' ({cat})", f"{detail} Continuing with main article...")
@@ -397,6 +403,10 @@ def iter_document_parts(batch: List[Tuple[Path, List[Path]]], text_only: bool = 
                 yield ("text", document_as_text_part(fpath))
             elif ext == ".pdf":
                 yield ("pdf", f"[Attached PDF: {fpath.name}]", fpath.name, base64.b64encode(pdf_for_upload(fpath).read_bytes()).decode("ascii"))
+            if ext == ".pdf":
+                tables_txt = tables_text_part(fpath)
+                if tables_txt:
+                    yield ("text", tables_txt)
             elif ext in (".png", ".jpg", ".jpeg"):
                 yield ("image", f"[Attached Image: {fpath.name}]", SUPPORTED_EXTENSIONS[ext], base64.b64encode(fpath.read_bytes()).decode("ascii"))
             else:

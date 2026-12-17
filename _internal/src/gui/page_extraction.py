@@ -175,6 +175,16 @@ class ExtractionPage:
         )
         grid.addWidget(self.chk_skip_screening, 7, 0, 1, 4)
 
+        self.chk_tables_text = QCheckBox("Also send the table pages of each PDF as text (helps weaker models read tables)")
+        self.chk_tables_text.setToolTip(
+            "Models misread PDF tables more than any other part of an article. Checked: the pages of each PDF that "
+            "carry a table caption are also sent as text with the columns kept apart, next to the PDF itself. "
+            "Each request gets bigger (more tokens, slower on free plans with a tokens-per-minute limit), but the "
+            "number of requests does not change. Tables that are pictures (scanned) get no text. Articles already "
+            "read without it are read again, not taken from the article cache."
+        )
+        grid.addWidget(self.chk_tables_text, 8, 0, 1, 4)
+
         self.spn_parallel = QSpinBox()
         self.spn_parallel.setRange(0, 8)
         self.spn_parallel.setSpecialValueText("Auto")
@@ -787,6 +797,8 @@ class ExtractionPage:
                 args.append("--no-ai-evidence")
             if self.chk_skip_screening.isChecked():
                 args.append("--no-screening")
+            if self.chk_tables_text.isChecked():
+                args.append("--tables-as-text")
             args.extend(["--workers", str(self.spn_parallel.value())])
             args.extend(["--on-duplicate", str(self.cmb_ext_dup.currentData() or "skip")])
             if settings.get("plan_model") and settings["plan_model"] != settings["model"]:

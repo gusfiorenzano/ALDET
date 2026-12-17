@@ -1,6 +1,6 @@
 # ALDET — Academic Literature Data Extractor
 
-![Version](https://img.shields.io/badge/Version-v2.11.2-0891B2?style=flat-square)
+![Version](https://img.shields.io/badge/Version-v2.12.0-0891B2?style=flat-square)
 ![Release Stage](https://img.shields.io/badge/Release_Stage-Beta-38BDF8?style=flat-square)
 ![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?style=flat-square)
 ![GUI](https://img.shields.io/badge/GUI-PySide6--Essentials-41CD52?style=flat-square)
@@ -12,6 +12,12 @@
 > **Development Note:** This project was **vibe-coded** — designed iteratively through human-in-the-loop research workflows, testing, and prompt/code refinement.
 
 ---
+
+## What's New in v2.12.0 (Beta)
+
+- **Tables sent as text too (optional)** — *Also send the table pages of each PDF as text* (Run Extraction): the pages of each PDF that carry a table caption are also sent as text with the columns kept apart (` | `), next to the PDF itself, for every provider. Models misread PDF tables more than any other part of an article; this gives them an easier second view. Requests get bigger (more tokens, slower on plans with a tokens-per-minute limit) but their number does not change. Tables that are pictures get no text. Articles read without it are read again instead of coming from the article cache.
+- **Prompts that do more of the work for the AI** — prompts made by the Prompt Designer now carry a *Units and conversions* section written from the units in the column names (e.g. µm: 1 µm = 1000 nm, 850 nm → 0.85), a rule that a value stated once for a series belongs to every record of it, and an optional *Where to find each value* section (new box in step 5: one line per group of columns).
+- **Quality coach reads Markdown prompts** — the prompt checks now understand the `| Key | Excel_header | Type | Allowed | Rule |` tables, `null` for missing values and Markdown prompts without start/end markers (they were reported as failing before), ignore `<!-- -->` notes, and add two checks: unit conversions spelled out, and where to find each value.
 
 ## What's New in v2.11.2 (Beta)
 
@@ -129,14 +135,14 @@ Download the program for your operating system (a single `.exe` on Windows, a `.
 ### Windows
 Works on Windows 10 (version 1809 or newer) and Windows 11. ALDET stays on Qt 6.12, the last Qt release that supports Windows 10.
 
-1. Download **`ALDET_v2.11.2_Beta_Windows.exe`** (you can rename it to `ALDET.exe`) and put it anywhere, e.g. your Desktop.
+1. Download **`ALDET_v2.12.0_Beta_Windows.exe`** (you can rename it to `ALDET.exe`) and put it anywhere, e.g. your Desktop.
 2. Double-click it. The first start of each session takes a few seconds while the program unpacks itself.
    - Windows SmartScreen may warn about an unrecognized app the first time: click **"More info" → "Run anyway"**.
    - Opening it again while it is running brings the existing window forward.
 3. Tip: right-click the file → **"Pin to Start"** or **"Send to → Desktop (create shortcut)"**.
 
 ### Linux (x86_64)
-1. Download **`ALDET_v2.11.2_Beta_Linux_x86_64.tar.gz`** and extract it (right-click → **"Extract Here"**, or `tar -xzf ALDET_v*_Linux_x86_64.tar.gz`). You get an **`ALDET`** folder with the program inside.
+1. Download **`ALDET_v2.12.0_Beta_Linux_x86_64.tar.gz`** and extract it (right-click → **"Extract Here"**, or `tar -xzf ALDET_v*_Linux_x86_64.tar.gz`). You get an **`ALDET`** folder with the program inside.
 2. Open the folder and double-click **`ALDET`** (or run `./ALDET/ALDET` from a terminal). On first start ALDET adds itself, with its icon, to your applications menu.
    - To update, extract the newer download in the same place: the program is replaced and your projects stay.
    - Built on Ubuntu 22.04: works on Ubuntu 22.04+, Debian 12+, Fedora 36+, Mint 21+ and similar. If the window does not open, install the Qt display library: `sudo apt install libxcb-cursor0`.

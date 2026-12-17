@@ -88,7 +88,7 @@ Imports go only downward in this list (no cycles).
 | `ratelimit.py` | Token estimates, back-off, RPM/TPM/RPD `RateLimiter` |
 | `inputs.py` | Article inventory (main files vs supplements) and batching |
 | `ai_json.py` | Parsing/repairing the AI's JSON; splitting a batch answer per article |
-| `documents.py` | PDF text (cleaned, references trimmed), Word/Excel/legacy files, figures, LibreOffice; cached in `_internal/state/.pdf_cache` |
+| `documents.py` | PDF text (cleaned, references trimmed), table pages as aligned text, Word/Excel/legacy files, figures, LibreOffice; cached in `_internal/state/.pdf_cache` |
 | `article_cache.py` | Complete AI extractions cached per article + prompt |
 | `uploads.py` | Gemini Files API uploads, reused across runs |
 | `providers.py` | Requests to Gemini / Claude / OpenAI-compatible APIs, context caches, daily-quota wait; `process_batch()` |
