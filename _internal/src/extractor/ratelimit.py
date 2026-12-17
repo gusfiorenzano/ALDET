@@ -154,9 +154,23 @@ class RateLimiter:
             last_ts, _ = self.token_history[-1]
             self.token_history[-1] = (last_ts, effective_tok)
 
-    def note_quota_exhausted(self, model: str, err_text: str = "") -> None:
-        """The provider said this model's daily quota is used up (and maybe named its real limit)."""
+    def note_quota_exhausted(self, model: str, err_text: str = "", estimated_tokens: int = 0) -> None:
+        """The provider said this model's daily quota is used up (and maybe named its real limit).
+        The refused request did no work: it gives back its RPM slot and its count for the day,
+        so the backup model starts at once and the badge keeps the real number of requests."""
+        api_usage.record(self.provider, model, self.api_key, -1, -max(0, int(estimated_tokens or 0)))
         api_usage.mark_exhausted(self.provider, model, self.api_key, err_text, self.daily_limit)
+        with self._lock:
+            self.state["requests_today"] = max(0, int(self.state.get("requests_today", 0)) - 1)
+            if estimated_tokens > 0:
+                self.state["tokens_today"] = max(0, int(self.state.get("tokens_today", 0)) - int(estimated_tokens))
+                if self.token_history:
+                    self.token_history.pop()
+            if self.request_timestamps:
+                self.request_timestamps.pop()
+            self.last_call_start = self.request_timestamps[-1] if self.request_timestamps else 0.0
+            self.last_call_tokens = 0
+            self.save_state()
 
     def _prune_token_window(self, now: float):
         self.token_history = [(ts, tok) for ts, tok in self.token_history if now - ts < 62.0]

@@ -26,6 +26,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import openpyxl
 
+import api_usage
 from aldet_shared import validate_http_url, weak_articles_in_report
 from extractor import state
 from extractor.util import sanitize_filename_for_upload
@@ -40,7 +41,7 @@ from extractor.config import (
     STATE_FILE, SUPPORTED_PROVIDERS,
 )
 from extractor.control import (
-    _handle_pause_signal, _stop_new_work, _watch_pause_file, ACTIVE_FALLBACK_MODELS, describe_api_error, is_weaker_model,
+    _handle_pause_signal, _stop_new_work, _watch_pause_file, ACTIVE_FALLBACK_MODELS, describe_api_error, EXHAUSTED_MODELS, is_weaker_model,
     is_retryable_failure, parse_schedule_time, wait_until_start_time,
 )
 from extractor.ratelimit import RateLimiter
@@ -181,6 +182,11 @@ def main():
     if state.WAIT_FOR_QUOTA:
         fallback_list = []  # same model every day: no backup model
     ACTIVE_FALLBACK_MODELS[:] = fallback_list
+    # Models whose daily quota the provider already refused today: skip them instead of
+    # spending a request (and an RPM slot) to hear it again.
+    used_up_today = [m for m in [args.model] + fallback_list
+                     if api_usage.exhausted_today(args.provider, m, api_key)]
+    EXHAUSTED_MODELS.update(used_up_today)
     plan_model = (args.plan_model or "").strip()
     plan_limiter: Optional[RateLimiter] = None
     if plan_model and plan_model != args.model:
@@ -286,6 +292,9 @@ def main():
     )
     print()
     print(f"    {_dim('AI Engine   ')} {_bold(args.provider.upper())} {_dim('→')} {_brand(args.model)}   {_dim('(Fallback: ' + (', '.join(fallback_list) if fallback_list else 'Disabled') + ')')}")
+    if used_up_today:
+        print(f"    {_dim('Quota       ')} {_bold('used up today: ' + ', '.join(used_up_today))}  "
+              f"{_dim('(skipped until the reset at ' + api_usage.next_reset(args.provider).strftime('%H:%M') + ')')}")
     if plan_model:
         print(f"    {_dim('Record list ')} {_brand(plan_model)}  {_dim('(record list and completeness check; ' + args.model + ' fills the values and Evidence)')}")
     if state.TABLES_AS_TEXT:

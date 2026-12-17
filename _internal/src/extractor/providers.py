@@ -372,7 +372,7 @@ def process_batch_with_gemini(client: Any, model: str, batch: List[Tuple[Path, L
                     continue
                 if is_daily_quota_error(err_msg):
                     EXHAUSTED_MODELS.add(model)
-                    rate_limiter.note_quota_exhausted(model, err_msg)
+                    rate_limiter.note_quota_exhausted(model, err_msg, est_tokens)
                     _log_warn(f"Daily Quota Reached for '{model}'", _daily_quota_note(model, err_msg))
                     return None
                 if not retry_after_api_error(err_msg, attempt, max_retries):
@@ -554,7 +554,7 @@ def process_batch_with_openai(api_key: str, model: str, batch: List[Tuple[Path, 
                     cat, detail = describe_api_error(f"HTTP {resp.status_code} {resp.text}")
                     _TS.last_api_error = f"{cat}: {detail}"
                     EXHAUSTED_MODELS.add(model)
-                    rate_limiter.note_quota_exhausted(model, resp.text)
+                    rate_limiter.note_quota_exhausted(model, resp.text, est_tokens)
                     _log_warn(f"Daily Quota Reached for '{model}'", _daily_quota_note(model, resp.text))
                     return None
                 if retry_after_api_error(f"HTTP {resp.status_code}", attempt, max_retries, resp.text, resp.headers.get("retry-after")):

@@ -125,6 +125,12 @@ def mark_exhausted(provider: str, model: str, api_key: str, err_text: str = "", 
             pass
 
 
+def exhausted_today(provider: str, model: str, api_key: str) -> bool:
+    """True if the provider already said today that this model's daily quota is used up."""
+    e = _load().get(_entry_key(provider, model, api_key), {})
+    return e.get("day") == quota_day(provider) and bool(e.get("exhausted"))
+
+
 def summary(provider: str, model: str, api_key: str, configured_rpd: int) -> Dict[str, Any]:
     """Today's use of this model and what is left before the provider's next reset."""
     e = _load().get(_entry_key(provider, model, api_key), {})
