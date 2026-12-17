@@ -53,6 +53,19 @@ def clear_failed_file(failed_path: str, filename: str) -> None:
         del data[filename]
         save_failed_log(failed_path, data)
 
+def format_duration(seconds: float) -> str:
+    """'1h 02m 03s', '4m 05s' or '12s'."""
+    secs = max(0, int(round(seconds)))
+    hrs, rem = divmod(secs, 3600)
+    mins, s = divmod(rem, 60)
+    if hrs:
+        return f"{hrs}h {mins:02d}m {s:02d}s"
+    return f"{mins}m {s:02d}s" if mins else f"{s}s"
+
+def clock(ts: float = 0.0) -> str:
+    """Time of day (HH:MM:SS) of a time.time() value, or of now."""
+    return datetime.datetime.fromtimestamp(ts).strftime("%H:%M:%S") if ts else datetime.datetime.now().strftime("%H:%M:%S")
+
 def format_eta(seconds: float) -> str:
     secs = max(0, int(seconds))
     hrs, rem = divmod(secs, 3600)

@@ -76,10 +76,16 @@ def describe_api_error(raw_err: Any) -> Tuple[str, str]:
         )
     return ("API / Extraction Error", clean[:240] if clean else "Unknown error occurred.")
 
+# Control characters Excel cannot store (openpyxl raises IllegalCharacterError on them). PDF text
+# extraction often yields them in place of glyphs such as the minus sign in "(-60)".
+_ILLEGAL_XLSX_CHARS = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
+
 def sanitize_spreadsheet_cell(val: Any) -> Any:
-    """Prevents Excel/CSV formula injection on untrusted string values."""
+    """Makes an untrusted string safe for a worksheet: replaces characters Excel cannot store
+    with U+FFFD (so the lost glyph stays visible to reviewers) and prevents formula injection."""
     if not isinstance(val, str) or not val:
         return val
+    val = _ILLEGAL_XLSX_CHARS.sub("\ufffd", val)
     if val[0] in ("=", "@", "\t", "\r"):
         return "'" + val
     if val[0] in ("+", "-"):

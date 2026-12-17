@@ -68,7 +68,7 @@ Dialogs/windows opened from those pages: `location_dialog.py` (data folder), `ar
 | `prompt_improver.py` | Proposes better column rules from audit results |
 | `aldet_shared.py` | Rules shared by the interface and the engine (audit sheet, supplement names, secret redaction, URL checks) |
 | `audit_session.py` | Data behind the Review Audit screen (the workbook stays the source of truth) |
-| `article_finder.py`, `list_import.py` | Online search (Europe PMC, PubMed, OpenAlex) and importing article lists |
+| `article_finder.py`, `list_import.py` | Online search (query translated per database, limits, abstracts, PRISMA-S strategy report) and importing article lists |
 | `prisma_records.py` | PRISMA counts from the project's search logs |
 | `filenames.py` | Safe file names for the Articles folder |
 

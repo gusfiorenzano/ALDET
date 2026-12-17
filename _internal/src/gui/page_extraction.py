@@ -166,6 +166,15 @@ class ExtractionPage:
         self.chk_ai_evidence.setChecked(True)
         grid.addWidget(self.chk_ai_evidence, 6, 0, 1, 4)
 
+        self.chk_skip_screening = QCheckBox("Skip screening: extract data from every article")
+        self.chk_skip_screening.setToolTip(
+            "Unchecked (default): the AI first screens each article with the prompt's inclusion rules; Out of scope, "
+            "Review and Duplicate articles get no rows in the Database. Checked: no eligibility check — you already "
+            "chose the articles, so every one is extracted and written as Included (the AI's own opinion, when it "
+            "differed, is kept in the Screening sheet's Justification)."
+        )
+        grid.addWidget(self.chk_skip_screening, 7, 0, 1, 4)
+
         self.spn_parallel = QSpinBox()
         self.spn_parallel.setRange(0, 8)
         self.spn_parallel.setSpecialValueText("Auto")
@@ -373,7 +382,9 @@ class ExtractionPage:
         """Appends lines (ANSI codes and secrets removed) to the run's log file in one write."""
         if not self._ext_log_file_path or not lines:
             return
-        text = "".join(launcher.redact_secrets(_ANSI_RE.sub("", ln).rstrip("\r\n")) + "\n" for ln in lines)
+        stamp = datetime.datetime.now().strftime("[%H:%M:%S] ")
+        clean = (launcher.redact_secrets(_ANSI_RE.sub("", ln).rstrip("\r\n")) for ln in lines)
+        text = "".join((stamp + c if c.strip() else c) + "\n" for c in clean)
         try:
             fd = os.open(str(self._ext_log_file_path), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
             with os.fdopen(fd, "a", encoding="utf-8") as lf:
@@ -460,7 +471,7 @@ class ExtractionPage:
                 )
                 self.lbl_ext_eta.setText(f"ETA: {self._ext_last_eta}")
 
-        self.ext_log.appendPlainText(launcher.redact_secrets(clean))
+        self.ext_log.appendPlainText(datetime.datetime.now().strftime("[%H:%M:%S] ") + launcher.redact_secrets(clean))
         self.ext_log.moveCursor(QTextCursor.End)
         n_lines = self.ext_log.document().blockCount()
         self.btn_toggle_ext_log.setText(
@@ -729,6 +740,8 @@ class ExtractionPage:
             self.lbl_ext_eta.setText("ETA: calculating...")
 
             script_path = launcher.GENERATED_SCRIPTS_DIR / f"extract_{prompt_path.stem}.py"
+            self._write_full_extract_log_lines(
+                [f"ALDET extraction log · started {datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')} · prompt '{prompt_path.name}'"])
             self._append_log_line(f"▸ Building extraction script from '{prompt_path.name}' ({settings['provider']} / {settings['model']})...")
             QApplication.processEvents()
             if not launcher.generate_script_from_prompt(prompt_path, script_path, settings):
@@ -772,6 +785,8 @@ class ExtractionPage:
                 args.append("--no-article-cache")
             if not self.chk_ai_evidence.isChecked():
                 args.append("--no-ai-evidence")
+            if self.chk_skip_screening.isChecked():
+                args.append("--no-screening")
             args.extend(["--workers", str(self.spn_parallel.value())])
             args.extend(["--on-duplicate", str(self.cmb_ext_dup.currentData() or "skip")])
             if settings.get("plan_model") and settings["plan_model"] != settings["model"]:
@@ -981,6 +996,8 @@ class ExtractionPage:
         self._ext_out_partial = ""
         if tail.strip():
             self._append_log_lines([tail])
+        self._write_full_extract_log_lines(
+            [f"Extraction process ended {datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')} (exit code {exit_code})"])
         self._ext_pause_file = None
         self.btn_start_ext.setVisible(True)
         self.btn_pause_ext.setVisible(False)

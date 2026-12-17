@@ -1,22 +1,26 @@
 """
-ALDET · "Find Articles Online" (Step 04 · Articles): search Europe PMC, PubMed and OpenAlex,
-download the open-access PDFs and supplementary files, and fetch the paywalled ones through
+ALDET · "Find Articles Online" (Step 04 · Articles): search Europe PMC, PubMed and OpenAlex
+(one query translated for each database, with limits, logged as PRISMA-S asks), read each
+result's abstract, download the open-access PDFs and supplementary files, and fetch the paywalled ones through
 CAPES / the institution: ALDET opens each article in the browser and moves the file the
 researcher downloads from the Downloads folder into the project, with the right name.
 """
 
+import datetime
+import html
 import json
+import re
 import time
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from PySide6.QtCore import QStandardPaths, Qt, QThread, QTimer, QUrl, Signal
-from PySide6.QtGui import QDesktopServices, QGuiApplication
+from PySide6.QtGui import QColor, QDesktopServices, QGuiApplication
 from PySide6.QtWidgets import (
-    QAbstractItemView, QCheckBox, QDialog, QFileDialog, QFormLayout, QFrame, QHBoxLayout, QHeaderView,
-    QLabel, QLineEdit, QMessageBox, QPushButton, QSpinBox, QTableWidget, QTableWidgetItem, QVBoxLayout,
-    QWidget,
+    QAbstractItemView, QCheckBox, QComboBox, QDialog, QFileDialog, QFormLayout, QFrame, QHBoxLayout,
+    QHeaderView, QLabel, QLineEdit, QMessageBox, QPushButton, QSpinBox, QSplitter, QTableWidget,
+    QTableWidgetItem, QTextBrowser, QVBoxLayout, QWidget,
 )
 
 import article_finder as af
@@ -36,6 +40,8 @@ STATUS_LABELS = {
     "skipped": ST_SKIPPED,
 }
 COL_USE, COL_TITLE, COL_AUTHORS, COL_YEAR, COL_JOURNAL, COL_FOUND, COL_ACCESS, COL_STATUS = range(8)
+YEAR_ANY = 1900  # the year boxes' lowest value, shown as "any"
+RETRACTED_COLOR = "#F87171"
 
 
 def _settings_path() -> Path:
@@ -59,16 +65,31 @@ class _SearchThread(QThread):
     progress = Signal(str)
     done = Signal(object, object, object)  # articles, summary, error
 
-    def __init__(self, query: str, dbs: List[str], limit: int, openalex_key: str) -> None:
+    def __init__(self, queries: Dict[str, str], limit: int, openalex_key: str) -> None:
         super().__init__()
-        self.query, self.dbs, self.limit, self.key = query, dbs, limit, openalex_key
+        self.queries, self.limit, self.key = queries, limit, openalex_key
 
     def run(self) -> None:
         try:
-            arts, summ = af.search(self.query, self.dbs, self.limit, self.key, progress=self.progress.emit)
+            arts, summ = af.search(self.queries, self.limit, self.key, progress=self.progress.emit)
             self.done.emit(arts, summ, None)
         except Exception as e:
             self.done.emit(None, None, e)
+
+
+class _AbstractThread(QThread):
+    done = Signal(str, str)  # article key, abstract ('' when none was found)
+
+    def __init__(self, article: af.Article) -> None:
+        super().__init__()
+        self.article = article
+
+    def run(self) -> None:
+        try:
+            text = af.fetch_abstract(self.article)
+        except Exception:
+            text = ""
+        self.done.emit(self.article.key(), text)
 
 
 class _ImportThread(QThread):
@@ -128,6 +149,9 @@ class ArticleSearchDialog(QDialog):
         self._import_add = False
         self._import_only_included = False
         self._dl_thread: Optional[_DownloadThread] = None
+        self._abstract_threads: List[_AbstractThread] = []
+        self._abstract_tried: set = set()
+        self._summary_html = ""
         self.changed_files = False
         # CAPES mode
         self.capes_queue: List[af.Article] = []
@@ -154,7 +178,8 @@ class ArticleSearchDialog(QDialog):
             "publisher open-access links, Unpaywall). The paywalled ones go to <b>Get the Rest via CAPES</b>: "
             "ALDET opens each article in your browser; you download it with your CAFe login and ALDET moves "
             "the file into the project with the right name. Each search is logged in the project's "
-            "<i>Search</i> folder (for the PRISMA flow diagram)."
+            "<i>Search</i> folder as PRISMA-S asks: the exact query run in each database, its limits, the date "
+            "and the records found (for the methods section and the PRISMA flow diagram)."
         )
         intro.setWordWrap(True)
         intro.setTextFormat(Qt.RichText)
@@ -166,19 +191,6 @@ class ArticleSearchDialog(QDialog):
         self.ed_query.setPlaceholderText('e.g.  creatine AND (sarcopenia OR "muscle mass") AND elderly')
         self.ed_query.returnPressed.connect(self.action_search)
         row.addWidget(self.ed_query, 1)
-        self.chk_db: Dict[str, QCheckBox] = {}
-        chosen = self.settings.get("databases") or list(af.DATABASES)
-        for db in af.DATABASES:
-            c = QCheckBox(db)
-            c.setChecked(db in chosen)
-            self.chk_db[db] = c
-            row.addWidget(c)
-        row.addWidget(QLabel("Max per database:"))
-        self.sp_limit = QSpinBox()
-        self.sp_limit.setRange(10, 5000)
-        self.sp_limit.setSingleStep(50)
-        self.sp_limit.setValue(int(self.settings.get("limit", 200)))
-        row.addWidget(self.sp_limit)
         self.btn_search = QPushButton("Search")
         self.btn_search.setObjectName("PrimaryBtn")
         self.btn_search.clicked.connect(self.action_search)
@@ -196,14 +208,117 @@ class ArticleSearchDialog(QDialog):
         row.addWidget(self.btn_opts)
         lay.addLayout(row)
 
+        # --- where to search
+        row2 = QHBoxLayout()
+        self.chk_db: Dict[str, QCheckBox] = {}
+        chosen = self.settings.get("databases") or list(af.DATABASES)
+        for db in af.DATABASES:
+            c = QCheckBox(db)
+            c.setChecked(db in chosen)
+            c.toggled.connect(self._refresh_queries)
+            self.chk_db[db] = c
+            row2.addWidget(c)
+        row2.addSpacing(12)
+        row2.addWidget(QLabel("Search in:"))
+        self.cb_scope = QComboBox()
+        for key, label in af.SEARCH_SCOPES.items():
+            self.cb_scope.addItem(label, key)
+        self.cb_scope.setCurrentIndex(max(0, self.cb_scope.findData(self.settings.get("scope", af.SCOPE_TIAB))))
+        self.cb_scope.setToolTip(
+            "Title, abstract and keywords: precise and the same fields in every database (recommended).\n"
+            "All fields: PubMed adds MeSH terms by itself (automatic term mapping), but Europe PMC and OpenAlex "
+            "also search the full texts, which brings many articles that only mention the words.\n"
+            "To add MeSH terms in PubMed while searching titles and abstracts, write them with [mh], "
+            "e.g. (sarcopenia[mh] OR sarcopenia).")
+        self.cb_scope.currentIndexChanged.connect(self._refresh_queries)
+        row2.addWidget(self.cb_scope)
+        row2.addSpacing(12)
+        row2.addWidget(QLabel("Max per database:"))
+        self.sp_limit = QSpinBox()
+        self.sp_limit.setRange(10, 9999)
+        self.sp_limit.setSingleStep(50)
+        self.sp_limit.setValue(int(self.settings.get("limit", 200)))
+        self.sp_limit.setToolTip("Records retrieved from each database, the most relevant first. A systematic "
+                                 "review should retrieve every record found: narrow the query or raise this number.")
+        row2.addWidget(self.sp_limit)
+        row2.addStretch(1)
+        self.btn_queries = QPushButton("Query per Database ▾")
+        self.btn_queries.setCheckable(True)
+        self.btn_queries.setToolTip("See (and adjust) the exact query sent to each database.")
+        self.btn_queries.toggled.connect(lambda on: self.queries_box.setVisible(on))
+        row2.addWidget(self.btn_queries)
+        lay.addLayout(row2)
+
+        # --- limits
+        row3 = QHBoxLayout()
+        row3.addWidget(QLabel("Years:"))
+        this_year = datetime.date.today().year
+        self.sp_year_from, self.sp_year_to = QSpinBox(), QSpinBox()
+        for sp, key in ((self.sp_year_from, "year_from"), (self.sp_year_to, "year_to")):
+            sp.setRange(YEAR_ANY, this_year + 1)
+            sp.setSpecialValueText("any")
+            sp.setValue(int(self.settings.get(key) or YEAR_ANY))
+            sp.valueChanged.connect(self._refresh_queries)
+        row3.addWidget(self.sp_year_from)
+        row3.addWidget(QLabel("to"))
+        row3.addWidget(self.sp_year_to)
+        row3.addSpacing(12)
+        row3.addWidget(QLabel("Languages:"))
+        self.ed_langs = QLineEdit(self.settings.get("languages", ""))
+        self.ed_langs.setPlaceholderText("any (recommended)")
+        self.ed_langs.setMaximumWidth(150)
+        self.ed_langs.setToolTip(
+            "Leave empty to search every language: the Cochrane Handbook advises against language limits, "
+            "which can bias a review.\nTo limit anyway, write codes or names: " +
+            ", ".join(f"{c} ({v[2]})" for c, v in af.LANGUAGES.items()) + ".")
+        self.ed_langs.textChanged.connect(self._refresh_queries)
+        row3.addWidget(self.ed_langs)
+        row3.addSpacing(12)
+        row3.addWidget(QLabel("Exclude:"))
+        self.chk_ex: Dict[str, QCheckBox] = {}
+        excluded = self.settings.get("exclude") or []
+        for key, label in af.EXCLUDE_TYPES.items():
+            c = QCheckBox(label)
+            c.setChecked(key in excluded)
+            c.toggled.connect(self._refresh_queries)
+            self.chk_ex[key] = c
+            row3.addWidget(c)
+        self.chk_ex["reviews"].setToolTip("For reviews of primary studies. Systematic reviews on the topic are still "
+                                          "worth checking for their reference lists.")
+        self.chk_ex["preprints"].setToolTip("Preprints are not peer reviewed; including them or not is a decision "
+                                            "to report in the methods.")
+        row3.addStretch(1)
+        lay.addLayout(row3)
+
         tip = QLabel(
-            "Each database understands AND, OR, NOT, quotes and parentheses. PubMed also accepts field tags "
-            "such as <i>[tiab]</i> or <i>[MeSH]</i>; use the same words in all of them."
+            "Write the query once with AND, OR, NOT, \"quoted phrases\", parentheses and truncation (child*): ALDET "
+            "translates it for each database. Retracted articles are flagged in red. Each limit you use must be "
+            "reported, with its reason, in the methods."
         )
         tip.setObjectName("Muted")
         tip.setTextFormat(Qt.RichText)
         tip.setWordWrap(True)
         lay.addWidget(tip)
+
+        # --- per-database queries (as run; editable)
+        self.queries_box = QFrame()
+        self.queries_box.setFrameShape(QFrame.StyledPanel)
+        qform = QFormLayout(self.queries_box)
+        self.ed_db_query: Dict[str, QLineEdit] = {}
+        for db in af.DATABASES:
+            e = QLineEdit()
+            e.setToolTip("Sent to the database exactly as written here and logged for PRISMA-S. Changing the query "
+                         "or the limits above writes it again." + (
+                             "\nOpenAlex: the value of the API's filter parameter." if db == "OpenAlex" else ""))
+            self.ed_db_query[db] = e
+            qform.addRow(f"{db}:", e)
+        self.lbl_query_warn = QLabel("")
+        self.lbl_query_warn.setObjectName("Muted")
+        self.lbl_query_warn.setWordWrap(True)
+        qform.addRow(self.lbl_query_warn)
+        self.queries_box.setVisible(False)
+        lay.addWidget(self.queries_box)
+        self.ed_query.textChanged.connect(self._refresh_queries)
 
         # --- access settings
         self.opts = QFrame()
@@ -259,7 +374,18 @@ class ArticleSearchDialog(QDialog):
         self.tbl.setColumnWidth(COL_JOURNAL, 170)
         self.tbl.cellDoubleClicked.connect(self._open_row_link)
         self.tbl.itemChanged.connect(lambda _i: self._update_buttons())
-        lay.addWidget(self.tbl, 1)
+        self.tbl.currentCellChanged.connect(lambda r, _c, _pr, _pc: self._show_details(r))
+
+        self.details = QTextBrowser()
+        self.details.setOpenExternalLinks(True)
+        self.details.setPlaceholderText("Select an article to read its abstract.")
+        split = QSplitter(Qt.Vertical)
+        split.addWidget(self.tbl)
+        split.addWidget(self.details)
+        split.setStretchFactor(0, 3)
+        split.setStretchFactor(1, 2)
+        split.setChildrenCollapsible(False)
+        lay.addWidget(split, 1)
 
         sel = QHBoxLayout()
         for text, fn in (("Tick All", lambda: self._tick(lambda a: True)),
@@ -268,10 +394,16 @@ class ArticleSearchDialog(QDialog):
             b = QPushButton(text)
             b.clicked.connect(fn)
             sel.addWidget(b)
+        self.ed_filter = QLineEdit()
+        self.ed_filter.setPlaceholderText("Filter the list (title, abstract, authors, journal)...")
+        self.ed_filter.setClearButtonEnabled(True)
+        self.ed_filter.setToolTip("Only hides rows: the search and its PRISMA records are not changed. "
+                                  "Tick All ticks the rows shown.")
+        self.ed_filter.textChanged.connect(self._apply_filter)
+        sel.addWidget(self.ed_filter, 1)
         hint = QLabel("Double-click a row to open the article's page.")
         hint.setObjectName("Muted")
         sel.addWidget(hint)
-        sel.addStretch(1)
         self.btn_prisma = QPushButton("PRISMA Records...")
         self.btn_prisma.setToolTip("Every search and imported list, with the numbers of records per source and of "
                                    "full texts retrieved, for the PRISMA flow diagram.")
@@ -351,6 +483,7 @@ class ArticleSearchDialog(QDialog):
         bottom.addWidget(self.btn_close)
         lay.addLayout(bottom)
 
+        self._refresh_queries()
         self._load_last_search()
         self._update_buttons()
 
@@ -377,10 +510,42 @@ class ArticleSearchDialog(QDialog):
             last_query=self.ed_query.text().strip(),
             databases=[db for db, c in self.chk_db.items() if c.isChecked()],
             limit=self.sp_limit.value(),
+            scope=self.cb_scope.currentData(),
+            year_from=self._year(self.sp_year_from),
+            year_to=self._year(self.sp_year_to),
+            languages=self.ed_langs.text().strip(),
+            exclude=[k for k, c in self.chk_ex.items() if c.isChecked()],
             capes_auto_next=self.chk_auto_next.isChecked(),
             capes_auto_wait=self.sp_auto_wait.value(),
         )
         save_finder_settings(self.settings)
+
+    @staticmethod
+    def _year(sp: QSpinBox) -> int:
+        return 0 if sp.value() <= YEAR_ANY else sp.value()
+
+    def _filters(self) -> af.SearchFilters:
+        return af.SearchFilters(
+            scope=self.cb_scope.currentData() or af.SCOPE_TIAB,
+            year_from=self._year(self.sp_year_from), year_to=self._year(self.sp_year_to),
+            languages=af.parse_languages(self.ed_langs.text()),
+            exclude=[k for k, c in self.chk_ex.items() if c.isChecked()])
+
+    def _refresh_queries(self, *_args) -> None:
+        """Writes each database's query from the main query and the limits."""
+        queries = af.build_queries(self.ed_query.text(), self._filters())
+        for db, e in self.ed_db_query.items():
+            e.setText(queries.get(db, ""))
+            e.setEnabled(self.chk_db[db].isChecked())
+        warn = af.openalex_warnings(self.ed_query.text()) if self.chk_db["OpenAlex"].isChecked() else []
+        langs_typed = [w for w in re.split(r"[,;\s]+", self.ed_langs.text().strip()) if w]
+        if len(langs_typed) > len(self._filters().languages):
+            warn.append("Some languages were not recognised: use " + ", ".join(af.LANGUAGES) + ".")
+        self.lbl_query_warn.setText(" ".join(warn))
+        if warn and not self.btn_queries.isChecked():
+            self.btn_queries.setText("Query per Database ▾ (!)")
+        else:
+            self.btn_queries.setText("Query per Database ▾")
 
     def _choose_downloads(self) -> None:
         d = QFileDialog.getExistingDirectory(self, "Browser's Downloads folder", self.ed_dl.text())
@@ -398,14 +563,20 @@ class ArticleSearchDialog(QDialog):
         self.articles = [af.article_from_dict(x) for x in d.get("articles") or []]
         if d.get("query"):
             self.ed_query.setText(d["query"])
-        self.lbl_summary.setText(d.get("summary_html", ""))
+        self._summary_html = d.get("summary_html", "")
+        self.lbl_summary.setText(self._summary_html)
         self._fill_table()
 
-    def _store_last_search(self, summary_html: str) -> None:
-        launcher.STATE_DIR.mkdir(parents=True, exist_ok=True)
-        self._last_search_path().write_text(json.dumps({
-            "query": self.ed_query.text().strip(), "summary_html": summary_html,
-            "articles": [asdict(a) for a in self.articles]}, ensure_ascii=False), encoding="utf-8")
+    def _store_last_search(self, summary_html: Optional[str] = None) -> None:
+        if summary_html is not None:
+            self._summary_html = summary_html
+        try:
+            launcher.STATE_DIR.mkdir(parents=True, exist_ok=True)
+            self._last_search_path().write_text(json.dumps({
+                "query": self.ed_query.text().strip(), "summary_html": self._summary_html,
+                "articles": [asdict(a) for a in self.articles]}, ensure_ascii=False), encoding="utf-8")
+        except OSError:
+            pass
 
     def _status_of(self, a: af.Article) -> str:
         e = self.registry.get(a.key())
@@ -430,15 +601,20 @@ class ArticleSearchDialog(QDialog):
             self.tbl.setItem(r, COL_USE, use)
             authors = a.authors[0] + (" et al." if len(a.authors) > 1 else "") if a.authors else ""
             access = "Open" if (a.is_oa or a.pmcid or a.oa_pdf_url) else "Paywalled?"
-            vals = {COL_TITLE: a.title, COL_AUTHORS: authors, COL_YEAR: a.year, COL_JOURNAL: a.journal,
+            title = ("⚠ RETRACTED · " if a.retracted else "") + a.title
+            vals = {COL_TITLE: title, COL_AUTHORS: authors, COL_YEAR: a.year, COL_JOURNAL: a.journal,
                     COL_FOUND: ", ".join(a.sources), COL_ACCESS: access, COL_STATUS: self._status_of(a)}
             for c, v in vals.items():
                 it = QTableWidgetItem(v)
                 if c == COL_TITLE:
-                    it.setToolTip(f"{a.title}\n{', '.join(a.authors[:8])}\n{a.journal} {a.year}\nDOI: {a.doi or '—'}")
+                    it.setToolTip(f"{a.title}\n{', '.join(a.authors[:8])}\n{a.journal} {a.year}\nDOI: {a.doi or '—'}"
+                                  + ("\nRetracted publication: check the retraction notice." if a.retracted else ""))
+                    if a.retracted:
+                        it.setForeground(QColor(RETRACTED_COLOR))
                 self.tbl.setItem(r, c, it)
         self.tbl.setSortingEnabled(True)
         self.tbl.blockSignals(False)
+        self._apply_filter()
         self._update_buttons()
 
     def _article_by_key(self) -> Dict[str, af.Article]:
@@ -466,12 +642,16 @@ class ArticleSearchDialog(QDialog):
         return out
 
     def _tick(self, pred) -> None:
+        """Ticks the rows shown whose article matches pred (never retracted ones: tick those by hand)."""
         by_key = self._article_by_key()
         self.tbl.blockSignals(True)
         for r in range(self.tbl.rowCount()):
+            if self.tbl.isRowHidden(r):
+                continue
             it = self.tbl.item(r, COL_USE)
             a = by_key.get(it.data(Qt.UserRole))
-            it.setCheckState(Qt.Checked if a and pred(a) and not self._in_project(a) else Qt.Unchecked)
+            ok = a and pred(a) and not self._in_project(a) and not a.retracted
+            it.setCheckState(Qt.Checked if ok else Qt.Unchecked)
         self.tbl.blockSignals(False)
         self._update_buttons()
 
@@ -495,6 +675,88 @@ class ArticleSearchDialog(QDialog):
             self.btn_download.setText("Stop Download")
             self.btn_download.setEnabled(True)
 
+    def _apply_filter(self, *_args) -> None:
+        words = self.ed_filter.text().lower().split() if hasattr(self, "ed_filter") else []
+        by_key = self._article_by_key()
+        for r in range(self.tbl.rowCount()):
+            it = self.tbl.item(r, COL_USE)
+            a = by_key.get(it.data(Qt.UserRole)) if it else None
+            if not words or a is None:
+                self.tbl.setRowHidden(r, False)
+                continue
+            hay = " ".join([a.title, a.abstract, " ".join(a.authors), a.journal, a.year]).lower()
+            self.tbl.setRowHidden(r, not all(w in hay for w in words))
+
+    def _highlight(self, text: str) -> str:
+        """HTML-escaped text with the query's words marked."""
+        out = html.escape(text)
+        pats = []
+        for term in af.query_terms(self.ed_query.text()):
+            stem = term.rstrip("*")
+            if len(stem) < 3:
+                continue
+            p = re.escape(html.escape(stem)).replace(r"\ ", r"\s+")
+            pats.append(r"\b" + p + (r"\w*" if term.endswith("*") else r"\b"))
+        if pats:
+            out = re.sub("(" + "|".join(pats) + ")",
+                         r"<span style='background:#FBBF24;color:#111;'>\1</span>", out, flags=re.IGNORECASE)
+        return out
+
+    def _show_details(self, row: int) -> None:
+        it = self.tbl.item(row, COL_USE) if row >= 0 else None
+        a = self._article_by_key().get(it.data(Qt.UserRole)) if it else None
+        if a is None:
+            self.details.clear()
+            return
+        links = []
+        if a.doi:
+            links.append(f"<a href='{html.escape(a.doi_url())}'>DOI {html.escape(a.doi)}</a>")
+        if a.pmid:
+            links.append(f"<a href='https://pubmed.ncbi.nlm.nih.gov/{html.escape(a.pmid)}/'>PubMed {html.escape(a.pmid)}</a>")
+        if a.pmcid:
+            links.append(f"<a href='https://pmc.ncbi.nlm.nih.gov/articles/{html.escape(a.pmcid)}/'>{html.escape(a.pmcid)}</a>")
+        authors = ", ".join(a.authors[:12]) + (" et al." if len(a.authors) > 12 else "")
+        meta = " · ".join(x for x in (a.journal, a.year, a.language) if x)
+        parts = []
+        if a.retracted:
+            parts.append(f"<p style='color:{RETRACTED_COLOR};'><b>⚠ Retracted publication.</b> Read the retraction "
+                         "notice before using any of its data.</p>")
+        parts.append(f"<p><b>{self._highlight(a.title)}</b><br>{html.escape(authors)}<br>{html.escape(meta)}</p>")
+        info = " · ".join(x for x in (
+            ("Type: " + ", ".join(a.pub_types)) if a.pub_types else "", "Found in: " + ", ".join(a.sources)) if x)
+        parts.append(f"<p>{html.escape(info)}<br>{' · '.join(links)}</p>")
+        if a.abstract:
+            parts.append("<p>" + self._highlight(a.abstract).replace("\n", "<br>") + "</p>")
+        elif a.key() in self._abstract_tried:
+            parts.append("<p><i>No abstract available in Europe PMC or OpenAlex: open the article's page.</i></p>")
+        elif a.pmid or a.doi:
+            parts.append("<p><i>Loading the abstract...</i></p>")
+            self._load_abstract(a)
+        else:
+            parts.append("<p><i>No abstract available.</i></p>")
+        self.details.setHtml("".join(parts))
+
+    def _load_abstract(self, a: af.Article) -> None:
+        if any(th.article.key() == a.key() and th.isRunning() for th in self._abstract_threads):
+            return
+        th = _AbstractThread(a)
+        th.done.connect(self._abstract_done)
+        self._abstract_threads = [x for x in self._abstract_threads if x.isRunning()] + [th]
+        th.start()
+
+    def _abstract_done(self, key: str, text: str) -> None:
+        self._abstract_tried.add(key)
+        a = self._article_by_key().get(key)
+        if a is None:
+            return
+        if text:
+            a.abstract = text
+            self._store_last_search()
+        r = self.tbl.currentRow()
+        it = self.tbl.item(r, COL_USE) if r >= 0 else None
+        if it and it.data(Qt.UserRole) == key:
+            self._show_details(r)
+
     def _open_row_link(self, row: int, _col: int) -> None:
         a = self._article_by_key().get(self.tbl.item(row, COL_USE).data(Qt.UserRole))
         if a and a.landing_url():
@@ -508,9 +770,15 @@ class ArticleSearchDialog(QDialog):
             if not dbs:
                 QMessageBox.information(self, "Find Articles", "Tick at least one database.")
             return
+        queries = {db: self.ed_db_query[db].text().strip() for db in dbs}
+        if not any(queries.values()):
+            QMessageBox.information(self, "Find Articles", "The query has no search words.")
+            return
         self._save_settings()
+        self._search_filters = self._filters()
+        self._search_query = q
         self.lbl_status.setText("Searching...")
-        self._search_thread = _SearchThread(q, dbs, self.sp_limit.value(), self.ed_oa_key.text().strip())
+        self._search_thread = _SearchThread(queries, self.sp_limit.value(), self.ed_oa_key.text().strip())
         self._search_thread.progress.connect(self.lbl_status.setText)
         self._search_thread.done.connect(self._search_done)
         self._search_thread.start()
@@ -530,12 +798,18 @@ class ArticleSearchDialog(QDialog):
             else:
                 parts.append(f"{db}: {s['retrieved']} of {s['total']:,}")
         n_retrieved = sum(s["retrieved"] for s in summary.values())
-        summary_html = (f"<b>{len(arts)}</b> unique articles ({n_retrieved - len(arts)} duplicates removed) · "
-                        + " · ".join(parts))
+        n_retracted = sum(1 for a in arts if a.retracted)
+        summary_html = (f"<b>{len(arts)}</b> unique articles ({n_retrieved - len(arts)} duplicates removed"
+                        + (f"; <span style='color:{RETRACTED_COLOR};'>{n_retracted} retracted</span>" if n_retracted
+                           else "") + ") · " + " · ".join(parts)
+                        + f" · limits: {html.escape(self._search_filters.limits_text())}")
         self.lbl_summary.setText(summary_html)
+        self._abstract_tried = set()
         try:
-            log = af.write_search_records(launcher.PROJECT_DIR / "Search", self.ed_query.text().strip(), summary, arts)
-            self.lbl_status.setText(f"Search logged for PRISMA (Search/{log.name}): see PRISMA Records.")
+            log = af.write_search_records(launcher.PROJECT_DIR / "Search", self._search_query, summary, arts,
+                                          self._search_filters, f"ALDET {launcher.APP_VERSION_NUMBER}")
+            self.lbl_status.setText(f"Search strategy saved for the methods (Search/{log.name}, PRISMA-S) and "
+                                    "logged for PRISMA: see PRISMA Records.")
         except OSError as e:
             self.lbl_status.setText(f"Could not write the search log: {e}")
         self._store_last_search(summary_html)
@@ -623,6 +897,7 @@ class ArticleSearchDialog(QDialog):
         summary_html = (head + f"{n_in - added} duplicates removed; {n_open} with an open copy) · "
                         + " · ".join(parts))
         self.lbl_summary.setText(summary_html)
+        self._abstract_tried = set()
         try:
             log = li.write_import_records(launcher.PROJECT_DIR / "Search", summary, self.articles,
                                           self._import_only_included)
@@ -866,6 +1141,9 @@ class ArticleSearchDialog(QDialog):
             self._search_thread.wait(60000)
         if self._import_thread and self._import_thread.isRunning():
             self._import_thread.wait(60000)
+        for th in self._abstract_threads:
+            if th.isRunning():
+                th.wait(60000)
         self.watch_timer.stop()
         self.auto_timer.stop()
         self._save_settings()
