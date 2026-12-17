@@ -265,23 +265,23 @@ class EditorPage:
         self.bar_prompt_score.setFormat(f"Prompt Quality Score: {score}%")
 
         badge = {
-            3: ("CRITICAL", "#F87171", "#3B1219"),
-            2: ("IMPORTANT", "#FBBF24", "#3A2A0B"),
-            1: ("POLISH", "#7DD3FC", "#0C2A3E"),
+            3: ("CRITICAL", "#EB7C70", "#4D2421"),
+            2: ("IMPORTANT", "#E3B65E", "#4A3A1C"),
+            1: ("POLISH", "#B9D0F0", "#25334A"),
         }
         todo = [c for c in checks if not c["ok"]]
         done = [c for c in checks if c["ok"]]
         parts: List[str] = []
         if not raw.strip():
-            parts.append("<p style='color:#94A3B8;'>Select or write a prompt to see suggestions.</p>")
+            parts.append("<p style='color:#A6A29A;'>Select or write a prompt to see suggestions.</p>")
         elif not todo:
             parts.append(
-                "<p style='color:#34D399;font-weight:700;'>Every check passes. Next best step: run a Pilot "
+                "<p style='color:#8CC490;font-weight:700;'>Every check passes. Next best step: run a Pilot "
                 "extraction on 3–5 articles (Run Extraction step) and compare the rows with the papers.</p>"
             )
         else:
             parts.append(
-                f"<p style='color:#CBD5E1;'><b>{len(todo)} suggestion(s)</b>, most important first. "
+                f"<p style='color:#D9D6CF;'><b>{len(todo)} suggestion(s)</b>, most important first. "
                 "Each one names the problem, why it hurts extraction, and how to fix it.</p>"
             )
         for c in todo:
@@ -289,22 +289,22 @@ class EditorPage:
             block = (
                 f"<div style='margin-bottom:12px;'>"
                 f"<span style='background:{bg};color:{fg};font-weight:700;font-size:11px;'>&nbsp;{label}&nbsp;</span> "
-                f"<span style='color:#F1F5F9;font-weight:700;'>{html_escape(c['title'])}</span><br>"
-                f"<span style='color:#94A3B8;'><b>Why:</b> {html_escape(c['why'])}</span><br>"
-                f"<span style='color:#CBD5E1;'><b>Fix:</b> {html_escape(c['fix'])}</span>"
+                f"<span style='color:#ECEAE4;font-weight:700;'>{html_escape(c['title'])}</span><br>"
+                f"<span style='color:#A6A29A;'><b>Why:</b> {html_escape(c['why'])}</span><br>"
+                f"<span style='color:#D9D6CF;'><b>Fix:</b> {html_escape(c['fix'])}</span>"
             )
             if c.get("detail"):
-                block += f"<br><span style='color:#FBBF24;'><b>Where:</b> {html_escape(c['detail'])}</span>"
+                block += f"<br><span style='color:#E3B65E;'><b>Where:</b> {html_escape(c['detail'])}</span>"
             if c.get("example"):
                 block += (
-                    f"<br><span style='color:#94A3B8;'><b>Example:</b></span> "
-                    f"<span style='color:#A5F3FC;font-family:monospace;'>{html_escape(c['example'])}</span>"
+                    f"<br><span style='color:#A6A29A;'><b>Example:</b></span> "
+                    f"<span style='color:#B9D0F0;font-family:monospace;'>{html_escape(c['example'])}</span>"
                 )
             parts.append(block + "</div>")
         if done:
             parts.append(
-                "<p style='color:#64748B;margin-top:6px;'><b>Already good:</b><br>"
-                + "<br>".join(f"<span style='color:#34D399;'>✓</span> {html_escape(c['title'])}" for c in done)
+                "<p style='color:#77736B;margin-top:6px;'><b>Already good:</b><br>"
+                + "<br>".join(f"<span style='color:#8CC490;'>✓</span> {html_escape(c['title'])}" for c in done)
                 + "</p>"
             )
         self.lbl_coach_tips.setText("".join(parts))

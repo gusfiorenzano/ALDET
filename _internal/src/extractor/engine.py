@@ -27,7 +27,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import openpyxl
 
 import api_usage
-from aldet_shared import validate_http_url, weak_articles_in_report
+from aldet_shared import gemini_model_ids, validate_http_url, weak_articles_in_report
 from extractor import state
 from extractor.util import sanitize_filename_for_upload
 from extractor.console import (
@@ -41,7 +41,7 @@ from extractor.config import (
     STATE_FILE, SUPPORTED_PROVIDERS,
 )
 from extractor.control import (
-    _handle_pause_signal, _stop_new_work, _watch_pause_file, ACTIVE_FALLBACK_MODELS, describe_api_error, EXHAUSTED_MODELS, is_weaker_model,
+    _handle_pause_signal, _stop_new_work, _watch_pause_file, ACTIVE_FALLBACK_MODELS, describe_api_error, EXHAUSTED_MODELS, UNAVAILABLE_MODELS, is_weaker_model,
     is_retryable_failure, parse_schedule_time, wait_until_start_time,
 )
 from extractor.ratelimit import RateLimiter
@@ -105,6 +105,8 @@ def main():
     parser.add_argument("--plan-rpm", type=int, default=0)
     parser.add_argument("--plan-tpm", type=int, default=0)
     parser.add_argument("--plan-daily-limit", type=int, default=0)
+    parser.add_argument("--fallback-daily-limits", type=str, default="",
+                        help="Daily request cap of each backup model, 'model=N,...' (default: --daily-limit each)")
     parser.add_argument("--wait-for-quota", action="store_true",
                         help="When the daily quota runs out, wait for the reset and go on with the same model")
     parser.add_argument("--redo-weak", action="store_true",
@@ -133,7 +135,7 @@ def main():
             with open(args.state_file, "r", encoding="utf-8") as f:
                 old = json.load(f)
             if old.get("date") == datetime.date.today().isoformat():
-                kept = {k: old.get(k, 0) for k in ("date", "requests_today", "tokens_today")}
+                kept = {k: old[k] for k in ("date", "requests_today", "tokens_today", "requests_by_model") if k in old}
         except Exception:
             pass
         os.remove(args.state_file)
@@ -187,7 +189,32 @@ def main():
     used_up_today = [m for m in [args.model] + fallback_list
                      if api_usage.exhausted_today(args.provider, m, api_key)]
     EXHAUSTED_MODELS.update(used_up_today)
+    # Each model has its own daily quota: the main model's cap is --daily-limit, a backup's its own.
+    backup_caps: Dict[str, int] = {}
+    for part in (args.fallback_daily_limits or "").split(","):
+        name, _, num = part.rpartition("=")
+        if name.strip() and num.strip().isdigit():
+            backup_caps[name.strip()] = int(num)
+    rate_limiter.set_models({args.model: args.daily_limit,
+                             **{m: backup_caps.get(m, args.daily_limit) for m in fallback_list if m != args.model}},
+                            EXHAUSTED_MODELS)
     plan_model = (args.plan_model or "").strip()
+    # Models missing from the key's model list (retired, misspelled): skipped without spending a request.
+    # Listed models the key may not use (released to some users only) are skipped at their first refusal.
+    not_available: List[str] = []
+    if args.provider == "gemini":
+        key_models = gemini_model_ids(api_key)
+        if key_models:
+            not_available = [m for m in dict.fromkeys([args.model] + fallback_list + ([plan_model] if plan_model else []))
+                             if m not in key_models]
+            UNAVAILABLE_MODELS.update(not_available)
+            if plan_model in not_available:
+                plan_model = ""
+            if all(m in not_available for m in [args.model] + fallback_list):
+                print("ERROR: None of the selected models is available to this Gemini API key: "
+                      + ", ".join(not_available) + ".")
+                print("Choose another model in AI & API Key (the connection test lists the models this key can use).")
+                sys.exit(1)
     plan_limiter: Optional[RateLimiter] = None
     if plan_model and plan_model != args.model:
         # Separate daily quota per model: the record-list model gets its own counters.
@@ -195,6 +222,7 @@ def main():
                                    daily_limit=args.plan_daily_limit or args.daily_limit,
                                    state_file=str(Path(args.state_file).with_suffix("")) + ".plan_model.json",
                                    provider=args.provider, api_key=api_key)
+        plan_limiter.set_models({plan_model: args.plan_daily_limit or args.daily_limit}, EXHAUSTED_MODELS)
     else:
         plan_model = ""
 
@@ -292,6 +320,9 @@ def main():
     )
     print()
     print(f"    {_dim('AI Engine   ')} {_bold(args.provider.upper())} {_dim('→')} {_brand(args.model)}   {_dim('(Fallback: ' + (', '.join(fallback_list) if fallback_list else 'Disabled') + ')')}")
+    if not_available:
+        print(f"    {_dim('Not usable  ')} {_bold(', '.join(not_available))}  "
+              f"{_dim('(not available to this API key · skipped)')}")
     if used_up_today:
         print(f"    {_dim('Quota       ')} {_bold('used up today: ' + ', '.join(used_up_today))}  "
               f"{_dim('(skipped until the reset at ' + api_usage.next_reset(args.provider).strftime('%H:%M') + ')')}")

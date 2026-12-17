@@ -22,6 +22,7 @@ import hashlib
 import os
 import re
 import tempfile
+import time
 from html import escape as html_escape
 from typing import Any, Dict, Optional
 
@@ -41,7 +42,7 @@ import diagnostics
 import launcher
 import prompt_builder
 from gui.common import (
-    _open_local_path, ApiPingThread, AttentionNotifier, btn_text, PAGE_ARTICLES, PAGE_AUDIT,
+    _open_local_path, ApiPingThread, AttentionNotifier, btn_text, clock_12h, ClickableLabel, PAGE_ARTICLES, PAGE_AUDIT,
     PAGE_DESIGNER, PAGE_EDITOR, PAGE_EXTRACTION, PAGE_HOURS, PAGE_MANAGE, PAGE_OVERVIEW,
     PAGE_PROJECTS, PAGE_REQUIREMENTS, PAGE_SETTINGS, polish_interaction, show_structured_error,
     SIDEBAR_AUTO_HIDE_WIDTH, SIDEBAR_WIDTH, step_name, step_no, TOOL_PAGES, WORKFLOW_ORDER,
@@ -58,8 +59,11 @@ from gui.page_hours import HoursPage
 from gui.page_manage import ManagePage
 from gui.page_projects import ProjectsPage
 from gui.page_requirements import RequirementsPage
+from gui.quota_popup import QuotaDropdown
+from gui import icons
+from gui.common import PAGE_ICONS
 from gui.theme import (
-    apply_dark_palette, build_app_icon, build_sidebar_toggle_icon, COLORS, DARK_STYLESHEET,
+    apply_dark_palette, build_app_icon, COLORS, DARK_STYLESHEET,
     ICON_PNG_256, ICON_PNG_32,
 )
 
@@ -144,60 +148,56 @@ class MainWindow(
         topbar.setFixedHeight(48)
         tb_h = QHBoxLayout(topbar)
         tb_h.setContentsMargins(10, 6, 14, 6)
-        tb_h.setSpacing(10)
+        tb_h.setSpacing(6)
 
-        # Show/hide the step list: first thing in the top bar, with a text label, so it is easy to find
-        # and never moves when the list folds away.
+        # Show/hide the step list: an icon button, first in the top bar, so it never moves.
         self.btn_toggle_sidebar = QPushButton()
-        self.btn_toggle_sidebar.setObjectName("SidebarToggle")
-        self.btn_toggle_sidebar.setFixedHeight(34)
+        self.btn_toggle_sidebar.setObjectName("IconBtn")
+        self.btn_toggle_sidebar.setFixedSize(32, 32)
         self.btn_toggle_sidebar.setIconSize(QSize(18, 18))
         self.btn_toggle_sidebar.setCursor(Qt.PointingHandCursor)
         self.btn_toggle_sidebar.setAccessibleName("Show or hide the step list")
-        self.btn_toggle_sidebar.setIcon(build_sidebar_toggle_icon(False))
-        self.btn_toggle_sidebar.setText("Hide Steps")
-        self.btn_toggle_sidebar.setMinimumWidth(  # same width for both labels: the top bar never shifts
-            self.btn_toggle_sidebar.fontMetrics().horizontalAdvance("Show Steps") + 64
-        )
+        self.btn_toggle_sidebar.setIcon(icons.icon("sidebar", COLORS["text_muted"]))
         self.btn_toggle_sidebar.setToolTip("Hide the step list on the left (Ctrl+B)")
         self.btn_toggle_sidebar.clicked.connect(self.toggle_sidebar)
         self.shortcut_sidebar = QShortcut(QKeySequence("Ctrl+B"), self)
         self.shortcut_sidebar.activated.connect(self.toggle_sidebar)
         tb_h.addWidget(self.btn_toggle_sidebar)
-        tb_sep = QFrame()
-        tb_sep.setFrameShape(QFrame.VLine)
-        tb_sep.setStyleSheet(f"color: {COLORS['border_control']};")
-        tb_h.addWidget(tb_sep)
+        tb_h.addSpacing(4)
 
         if ICON_PNG_32.exists():
             logo_top = QLabel()
-            logo_top.setPixmap(QPixmap(str(ICON_PNG_32)).scaled(24, 24, Qt.KeepAspectRatio, Qt.SmoothTransformation))
-            logo_top.setFixedSize(24, 24)
+            logo_top.setPixmap(QPixmap(str(ICON_PNG_32)).scaled(20, 20, Qt.KeepAspectRatio, Qt.SmoothTransformation))
+            logo_top.setFixedSize(20, 20)
             tb_h.addWidget(logo_top)
 
-        top_brand = QLabel("<b>ALDET</b>")
-        top_brand.setTextFormat(Qt.RichText)
+        top_brand = QLabel("ALDET")
+        top_brand.setStyleSheet(f"font-weight: 600; color: {COLORS['text_strong']};")
         top_brand.setToolTip("Academic Literature Data Extractor")
         tb_h.addWidget(top_brand)
 
-        self.lbl_top_version = QLabel(f"{launcher.APP_VERSION} · {launcher.APP_RELEASE_STAGE.upper()}")
+        self.lbl_top_version = QLabel(f"{launcher.APP_VERSION} {launcher.APP_RELEASE_STAGE.lower()}")
         self.lbl_top_version.setToolTip(f"ALDET {launcher.APP_VERSION_FULL}")
-        self.lbl_top_version.setStyleSheet(
-            "background-color: #0C4A6E; color: #7DD3FC; border-radius: 6px; padding: 2px 8px; "
-            "font-size: 12px; font-weight: 700;"
-        )
+        self.lbl_top_version.setStyleSheet(f"color: {COLORS['text_disabled']}; font-size: 12px;")
         tb_h.addWidget(self.lbl_top_version)
 
+        slash = QLabel("/")
+        slash.setStyleSheet(f"color: {COLORS['text_disabled']}; font-size: 16px; padding: 0 2px;")
+        tb_h.addWidget(slash)
+
+        # Current project, like a breadcrumb: click to switch, create or manage projects.
         self.btn_top_project = QPushButton("Project")
+        self.btn_top_project.setObjectName("CrumbBtn")
+        self.btn_top_project.setIcon(icons.icon("folder", COLORS["text_muted"], 16))
         self.btn_top_project.setCursor(Qt.PointingHandCursor)
         self.btn_top_project.setFixedHeight(30)
         self.btn_top_project.setSizePolicy(QSizePolicy.Maximum, QSizePolicy.Fixed)
         self.btn_top_project.clicked.connect(lambda: self.switch_page(PAGE_PROJECTS))
-        tb_h.addSpacing(4)
         tb_h.addWidget(self.btn_top_project, 0)
 
         # The AI/usage text can be long: it may shrink (and is elided) instead of widening the window.
-        self.lbl_top_ai = QLabel("")
+        self.lbl_top_ai = ClickableLabel("")
+        self.lbl_top_ai.clicked.connect(self._show_quota_details)
         self.lbl_top_ai.setObjectName("Muted")
         self.lbl_top_ai.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
         self.lbl_top_ai.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
@@ -217,45 +217,43 @@ class MainWindow(
         self.sidebar.setObjectName("Sidebar")
         self.sidebar.setFixedWidth(SIDEBAR_WIDTH)
         sb_outer = QVBoxLayout(self.sidebar)
-        sb_outer.setContentsMargins(8, 8, 8, 12)
-        sb_outer.setSpacing(4)
-
-        self.lbl_sidebar_title = QLabel("STEPS")
-        self.lbl_sidebar_title.setObjectName("SectionLabel")
-        self.lbl_sidebar_title.setContentsMargins(4, 4, 0, 0)
-        sb_outer.addWidget(self.lbl_sidebar_title)
+        sb_outer.setContentsMargins(10, 12, 10, 12)
+        sb_outer.setSpacing(0)
 
         self.sidebar_content = QWidget()
         sb = QVBoxLayout(self.sidebar_content)
-        sb.setContentsMargins(2, 0, 2, 0)
-        sb.setSpacing(3)
+        sb.setContentsMargins(0, 0, 0, 0)
+        sb.setSpacing(2)
         sb_outer.addWidget(self.sidebar_content, 1)
         self._sidebar_expanded = True
 
         self.nav_buttons: Dict[int, QPushButton] = {}
-        self._nav_base_text: Dict[int, str] = {}
+
+        self._nav_done: set = set()
 
         def _add_nav_section(label_txt: str) -> None:
-            sb.addSpacing(10)
+            sb.addSpacing(14)
             sec = QLabel(label_txt)
-            sec.setObjectName("SectionLabel")
+            sec.setObjectName("NavSection")
             sb.addWidget(sec)
             sb.addSpacing(2)
 
         def _add_nav_btn(title_txt: str, page_idx: int) -> None:
-            btn = QPushButton(btn_text(title_txt))
+            btn = QPushButton("  " + btn_text(title_txt))  # room between the icon and the text
             btn.setObjectName("NavBtn")
+            btn.setIconSize(QSize(17, 17))
+            btn.setFixedHeight(34)
             btn.setCursor(Qt.PointingHandCursor)
             btn.clicked.connect(lambda checked=False, i=page_idx: self.switch_page(i))
             sb.addWidget(btn)
             self.nav_buttons[page_idx] = btn
-            self._nav_base_text[page_idx] = title_txt
 
         _add_nav_btn("Home", PAGE_OVERVIEW)
-        _add_nav_section("WORKFLOW")
+        _add_nav_section("Workflow")
         for pg in WORKFLOW_STEPS:
-            _add_nav_btn(f"{step_no(pg):02d}  {step_name(pg)}", pg)
-        _add_nav_section("TOOLS")
+            _add_nav_btn(step_name(pg), pg)
+            self.nav_buttons[pg].setToolTip(f"Step {step_no(pg)} of {len(WORKFLOW_STEPS)}")
+        _add_nav_section("Tools")
         for pg, name in TOOL_PAGES:
             _add_nav_btn(name, pg)
         sb.addStretch(1)
@@ -282,9 +280,9 @@ class MainWindow(
 
         footer = QFrame()
         footer.setObjectName("FooterBar")
-        footer.setFixedHeight(52)
+        footer.setFixedHeight(56)
         ft_h = QHBoxLayout(footer)
-        ft_h.setContentsMargins(20, 8, 20, 8)
+        ft_h.setContentsMargins(28, 10, 28, 10)
         ft_h.setSpacing(10)
 
         self.lbl_footer_step = QLabel("")
@@ -292,11 +290,14 @@ class MainWindow(
         self.lbl_footer_step.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         ft_h.addWidget(self.lbl_footer_step, 1)
 
-        self.btn_footer_prev = QPushButton("← Back")
+        self.btn_footer_prev = QPushButton(" Back")
+        self.btn_footer_prev.setIcon(icons.icon("arrow_left", COLORS["text"], 16))
         self.btn_footer_prev.setToolTip("Previous step (Alt+Left)")
         self.btn_footer_prev.clicked.connect(self._on_footer_prev)
-        self.btn_footer_next = QPushButton("Next →")
+        self.btn_footer_next = QPushButton("Next")
         self.btn_footer_next.setObjectName("PrimaryBtn")
+        self.btn_footer_next.setIcon(icons.icon("arrow_right", "#FFFFFF", 16))
+        self.btn_footer_next.setLayoutDirection(Qt.RightToLeft)  # the arrow after the text
         self.btn_footer_next.setMinimumWidth(170)
         self.btn_footer_next.setToolTip("Next step (Alt+Right)")
         self.btn_footer_next.clicked.connect(self._on_footer_next)
@@ -337,8 +338,6 @@ class MainWindow(
         """Shown: the full step list. Hidden: the list folds away; the top-bar button brings it back."""
         self._sidebar_expanded = visible
         self.sidebar.setVisible(visible)
-        self.btn_toggle_sidebar.setIcon(build_sidebar_toggle_icon(not visible))
-        self.btn_toggle_sidebar.setText("Hide Steps" if visible else "Show Steps")
         self.btn_toggle_sidebar.setToolTip(("Hide" if visible else "Show") + " the step list on the left (Ctrl+B)")
 
     def toggle_sidebar(self) -> None:
@@ -371,6 +370,17 @@ class MainWindow(
         self.switch_page(PAGE_MANAGE)
         self.manage_tabs.setCurrentIndex(1)
 
+    def _refresh_nav_icons(self) -> None:
+        """Each step's icon; a finished workflow step shows a green check unless it is open."""
+        cur = self.stack.currentIndex() if hasattr(self, "stack") else -1
+        for p_i, btn in self.nav_buttons.items():
+            if p_i == cur:
+                btn.setIcon(icons.icon(PAGE_ICONS.get(p_i, "home"), COLORS["text_strong"], 17))
+            elif p_i in self._nav_done:
+                btn.setIcon(icons.icon("check_circle", COLORS["success"], 17))
+            else:
+                btn.setIcon(icons.icon(PAGE_ICONS.get(p_i, "home"), COLORS["text_muted"], 17))
+
     def _update_footer_bar(self, idx: int) -> None:
         wf_pages = [p for p, _ in WORKFLOW_ORDER]
         if idx in wf_pages:
@@ -384,14 +394,17 @@ class MainWindow(
             self.btn_footer_next.setVisible(idx != PAGE_OVERVIEW)
             if pos < len(WORKFLOW_ORDER) - 1:
                 nxt = WORKFLOW_ORDER[pos + 1][0]
-                self.btn_footer_next.setText(btn_text(f"Next: {step_name(nxt)} →"))
+                self.btn_footer_next.setText(btn_text(f"Next: {step_name(nxt)}"))
+                self.btn_footer_next.setIcon(icons.icon("arrow_right", "#FFFFFF", 16))
             else:
                 self.btn_footer_next.setText("Open Results Folder")
+                self.btn_footer_next.setIcon(icons.icon("folder", "#FFFFFF", 16))
         else:
             self.lbl_footer_step.setText("Tool")
             self.btn_footer_prev.setVisible(False)
             self.btn_footer_next.setVisible(True)
             self.btn_footer_next.setText("Back to Home")
+            self.btn_footer_next.setIcon(icons.icon("home", "#FFFFFF", 16))
 
     def _on_footer_prev(self) -> None:
         cur = self.stack.currentIndex()
@@ -416,19 +429,23 @@ class MainWindow(
     def _refresh_top_ai_badge(self) -> None:
         s = launcher.load_settings()
         pname = launcher.PROVIDERS.get(s.get("provider", "gemini"), {}).get("name", s.get("provider", ""))
-        usage = launcher.get_today_api_usage_summary(s)
+        models = launcher.get_models_api_usage(s)
+        usage = next(u for u in models if u["active"])
+        main = models[0]
+        # The main model's quota is used up and a backup model carries on: show the backup's quota.
+        on_backup = usage is not main
         req_n, rpd_n, left_n = usage["requests_today"], usage["rpd_limit"], usage["left"]
         tok_n = usage["tokens_today"]
         pct = usage["pct"]
         reset_at = usage["reset_at"]
-        reset_str = reset_at.strftime("%H:%M")  # always within the next 24 hours
+        reset_str = clock_12h(reset_at)  # always within the next 24 hours
         tok_str = f"{tok_n / 1000.0:.1f}k tokens" if tok_n >= 1000 else f"{tok_n} tokens"
         if pct >= 95:
-            u_color = "#F87171"
+            u_color = "#EB7C70"
         elif pct >= 75:
-            u_color = "#FBBF24"
+            u_color = "#E3B65E"
         else:
-            u_color = "#22D3EE"
+            u_color = "#7EA6E0"
         left_txt = "quota used up" if usage["exhausted"] else f"{left_n:,} requests left"
         per_art, arts_left = usage["requests_per_article"], usage["articles_left"]
         if arts_left is not None and not usage["exhausted"]:
@@ -440,22 +457,42 @@ class MainWindow(
                        "records or a bigger prompt need more.\n")
         else:
             art_tip = "Articles: the estimate of articles left appears once ALDET has extracted an article.\n"
+        backup_html = (f" <span style='color:#A6A29A;'>(backup · {html_escape(main['model'])} used up)</span>"
+                       if on_backup else "")
         self.lbl_top_ai.setTextFormat(Qt.RichText)
         self.lbl_top_ai.setText(
-            f"{html_escape(s.get('model', ''))} &nbsp;·&nbsp; "
+            f"{html_escape(usage['model'])}{backup_html} &nbsp;·&nbsp; "
             f"<span style='color:{u_color};font-weight:700;'>{left_txt}</span> &nbsp;·&nbsp; resets {reset_str}"
         )
         limit_src = ("the limit the provider reported when the quota last ran out" if usage["limit_from_provider"]
-                     else "the requests per day (RPD) set in AI & API Key")
+                     else "the requests per day (RPD) set in AI & API Key" if not on_backup
+                     else "the plan's requests per day for this model")
+        backup_tip = (f"The daily quota of the main model {main['model']} is used up: the extraction goes on "
+                      f"with the backup model {usage['model']}.\n" if on_backup else "")
         self.lbl_top_ai.setToolTip(
-            f"Active AI: {pname} — {s.get('model', '')}\n"
+            f"Active AI: {pname} — {usage['model']}\n"
+            f"{backup_tip}"
             f"Used today: {req_n:,} of {rpd_n:,} requests ({pct:.0f}%) · {tok_str}\n"
             f"Limit: {limit_src}.\n"
             f"{art_tip}"
-            f"The quota resets at {reset_at.strftime('%d/%m %H:%M')} (your time).\n"
+            f"The quota resets at {reset_at.strftime('%d/%m')} {clock_12h(reset_at)} (your time).\n"
             "Estimate: ALDET counts only the requests it sends with this model and key. Use of the same "
-            "key elsewhere is not seen until the provider reports the quota used up."
+            "key elsewhere is not seen until the provider reports the quota used up.\n"
+            "Click to see the quota of every model the extraction uses."
         )
+
+    def _show_quota_details(self) -> None:
+        """Dropdown under the badge: the quota of every model the extraction uses, and its reset."""
+        pop = getattr(self, "_quota_dropdown", None)
+        if pop is None:
+            pop = self._quota_dropdown = QuotaDropdown(self)
+        # A click on the badge while the dropdown is open closes it (Qt closes the popup first).
+        if pop.isVisible() or time.monotonic() - pop.closed_at < 0.25:
+            pop.hide()
+            return
+        s = launcher.load_settings()
+        pop.populate(s, launcher.get_models_api_usage(s))
+        pop.show_under(self.lbl_top_ai)
 
     def _can_leave_current_page(self, target: int) -> bool:
         cur = self.stack.currentIndex()
@@ -495,6 +532,7 @@ class MainWindow(
             btn.setProperty("active", "true" if p_i == idx else "false")
             btn.style().unpolish(btn)
             btn.style().polish(btn)
+        self._refresh_nav_icons()
 
         self._update_footer_bar(idx)
         self._refresh_top_ai_badge()
@@ -637,16 +675,16 @@ def _build_launch_splash() -> QSplashScreen:
     dpr = screen.devicePixelRatio() if screen else 1.0
     pm = QPixmap(int(w * dpr), int(h * dpr))
     pm.setDevicePixelRatio(dpr)
-    pm.fill(QColor("#0B1120"))
+    pm.fill(QColor("#262624"))
 
     p = QPainter(pm)
     p.setRenderHint(QPainter.RenderHint.Antialiasing)
     p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
-    p.setPen(QPen(QColor("#1E293B"), 1))
+    p.setPen(QPen(QColor("#3A3936"), 1))
     p.drawRect(0, 0, w - 1, h - 1)
     grad = QLinearGradient(0, 0, w, 0)
-    grad.setColorAt(0.0, QColor("#0E7490"))
-    grad.setColorAt(1.0, QColor("#34D399"))
+    grad.setColorAt(0.0, QColor("#3D6DB3"))
+    grad.setColorAt(1.0, QColor("#7EA6E0"))
     p.fillRect(0, 0, w, 3, grad)
 
     logo = QPixmap(str(ICON_PNG_256))
@@ -661,14 +699,14 @@ def _build_launch_splash() -> QSplashScreen:
         p.setPen(QColor(color))
         p.drawText(rect, int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter), txt)
 
-    _text(QRect(128, 40, w - 160, 48), "#F8FAFC", 36, QFont.Weight.Bold, "ALDET")
-    _text(QRect(128, 88, w - 160, 24), "#94A3B8", 15, QFont.Weight.Normal, "Academic Literature Data Extractor")
-    _text(QRect(128, 112, w - 160, 20), "#38BDF8", 13, QFont.Weight.Bold, launcher.APP_RELEASE_LABEL)
-    _text(QRect(36, 184, w - 72, 26), "#E2E8F0", 15, QFont.Weight.Bold, "Starting ALDET\u2026")
-    p.fillRect(36, 246, w - 72, 4, QColor("#1E293B"))
+    _text(QRect(128, 40, w - 160, 48), "#FAF9F5", 36, QFont.Weight.Bold, "ALDET")
+    _text(QRect(128, 88, w - 160, 24), "#A6A29A", 15, QFont.Weight.Normal, "Academic Literature Data Extractor")
+    _text(QRect(128, 112, w - 160, 20), "#8DB4E8", 13, QFont.Weight.Bold, launcher.APP_RELEASE_LABEL)
+    _text(QRect(36, 184, w - 72, 26), "#D9D6CF", 15, QFont.Weight.Bold, "Starting ALDET\u2026")
+    p.fillRect(36, 246, w - 72, 4, QColor("#3A3936"))
     seg = QLinearGradient(36, 0, 36 + (w - 72) * 0.3, 0)
-    seg.setColorAt(0.0, QColor("#0E7490"))
-    seg.setColorAt(1.0, QColor("#34D399"))
+    seg.setColorAt(0.0, QColor("#3D6DB3"))
+    seg.setColorAt(1.0, QColor("#7EA6E0"))
     p.fillRect(36, 246, int((w - 72) * 0.3), 4, seg)
     p.end()
     return QSplashScreen(pm)

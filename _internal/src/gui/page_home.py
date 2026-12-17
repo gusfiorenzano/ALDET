@@ -10,11 +10,19 @@ import diagnostics
 import filenames
 import launcher
 from gui.common import (
-    _make_card, _wrap_vertical_scroll, btn_text, ClickableFrame, PAGE_ARTICLES, PAGE_AUDIT,
+    _make_card, _wrap_vertical_scroll, btn_text, ClickableFrame, PAGE_ARTICLES, PAGE_AUDIT, PAGE_ICONS,
     PAGE_DESIGNER, PAGE_EDITOR, PAGE_EXTRACTION, PAGE_PROJECTS, PAGE_REQUIREMENTS, PAGE_SETTINGS,
     step_label, step_name, step_no, WORKFLOW_STEPS,
 )
-from gui.theme import SPACE
+from gui import icons
+from gui.theme import COLORS, SPACE
+
+# Status pill of a Home row: text, text color, background.
+_STATE_PILL = {
+    "done": ("Done", COLORS["success"], COLORS["success_bg"]),
+    "todo": ("To do", COLORS["warning"], COLORS["warning_bg"]),
+    "optional": ("Optional", COLORS["text_muted"], COLORS["raised"]),
+}
 
 
 class HomePage:
@@ -24,12 +32,12 @@ class HomePage:
         container = QWidget()
         lay = QVBoxLayout(container)
         lay.setContentsMargins(SPACE["page_x"], SPACE["page_y"], SPACE["page_x"], SPACE["page_y"])
-        lay.setSpacing(7)
+        lay.setSpacing(8)
 
         hero = _make_card("AccentCard")
         hl = QVBoxLayout(hero)
-        hl.setContentsMargins(20, 12, 20, 12)
-        hl.setSpacing(4)
+        hl.setContentsMargins(24, 20, 24, 20)
+        hl.setSpacing(6)
         self.lbl_ov_project = QLabel("")
         self.lbl_ov_project.setTextFormat(Qt.RichText)
         self.lbl_ov_project.setWordWrap(True)
@@ -38,12 +46,14 @@ class HomePage:
         self.lbl_ov_next_desc.setWordWrap(True)
         self.lbl_ov_next_desc.setTextFormat(Qt.RichText)
         hl.addWidget(self.lbl_ov_next_desc)
-        hl.addSpacing(4)
+        hl.addSpacing(8)
         nb = QHBoxLayout()
         self._ov_next_target_page: int = PAGE_PROJECTS
         self.btn_ov_next = QPushButton("Continue")
         self.btn_ov_next.setObjectName("PrimaryBtn")
         self.btn_ov_next.setMinimumHeight(36)
+        self.btn_ov_next.setIcon(icons.icon("arrow_right", "#FFFFFF", 16))
+        self.btn_ov_next.setLayoutDirection(Qt.RightToLeft)  # the arrow after the text
         self.btn_ov_next.clicked.connect(lambda: self.switch_page(self._ov_next_target_page))
         nb.addWidget(self.btn_ov_next)
         nb.addStretch(1)
@@ -51,61 +61,70 @@ class HomePage:
         lay.addWidget(hero)
 
         how = QLabel(
-            "<b>How it works:</b> put your articles in the project → describe what you want to extract → "
-            "ALDET reads every article with the AI and fills one Excel table → you check a random sample."
+            "Put your articles in the project, describe what to extract, let the AI fill one Excel "
+            "table, then check a random sample."
         )
         how.setObjectName("Muted")
         how.setWordWrap(True)
-        how.setTextFormat(Qt.RichText)
         lay.addWidget(how)
 
-        lay.addSpacing(6)
-        sec = QLabel("YOUR PROGRESS — CLICK A STEP TO OPEN IT")
-        sec.setObjectName("SectionLabel")
+        lay.addSpacing(14)
+        sec = QLabel("Your progress")
+        sec.setObjectName("CardTitle")
         lay.addWidget(sec)
+        lay.addSpacing(2)
 
         self.ov_rows: Dict[int, Tuple[QLabel, QLabel]] = {}
         for pg in WORKFLOW_STEPS:
             row = ClickableFrame()
+            row.setToolTip(f"Open {step_label(pg)}")
             rl = QHBoxLayout(row)
-            rl.setContentsMargins(10, 5, 14, 5)
-            rl.setSpacing(12)
-            icon = QLabel("")
-            icon.setFixedWidth(26)
-            icon.setAlignment(Qt.AlignCenter)
-            title = QLabel(f"<b>{step_no(pg):02d}</b> &nbsp;{step_name(pg)}")
+            rl.setContentsMargins(12, 10, 14, 10)
+            rl.setSpacing(14)
+            tile = QLabel()
+            tile.setFixedSize(36, 36)
+            tile.setAlignment(Qt.AlignCenter)
+            tile.setPixmap(icons.pixmap(PAGE_ICONS[pg], COLORS["text"], 18))
+            tile.setStyleSheet(f"background-color: {COLORS['raised']}; border-radius: 9px;")
+            texts = QVBoxLayout()
+            texts.setSpacing(1)
+            title = QLabel(f"{step_name(pg)} <span style='color:{COLORS['text_disabled']};'>· {step_no(pg)}</span>")
             title.setTextFormat(Qt.RichText)
-            title.setMinimumWidth(150)
+            title.setStyleSheet(f"font-weight: 600; color: {COLORS['text_strong']}; background: transparent;")
             detail = QLabel("")
             detail.setObjectName("Muted")
             detail.setWordWrap(True)
             detail.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
-            arrow = QLabel("›")
-            arrow.setStyleSheet("color:#8896AB; font-size:20px; font-weight:700;")
-            rl.addWidget(icon)
-            rl.addWidget(title)
-            rl.addWidget(detail, 1)
-            rl.addWidget(arrow)
+            texts.addWidget(title)
+            texts.addWidget(detail)
+            pill = QLabel("")
+            pill.setAlignment(Qt.AlignCenter)
+            pill.setFixedHeight(22)
+            arrow = QLabel()
+            arrow.setPixmap(icons.pixmap("chevron_right", COLORS["text_disabled"], 16))
+            rl.addWidget(tile, 0, Qt.AlignVCenter)
+            rl.addLayout(texts, 1)
+            rl.addWidget(pill, 0, Qt.AlignVCenter)
+            rl.addWidget(arrow, 0, Qt.AlignVCenter)
             row.clicked.connect(lambda p=pg: self.switch_page(p))
             lay.addWidget(row)
-            self.ov_rows[pg] = (icon, detail)
+            self.ov_rows[pg] = (pill, detail)
         lay.addStretch(1)
         return _wrap_vertical_scroll(container)
 
     def _set_step_state(self, page: int, state: str, detail: str) -> None:
-        """state: 'done' (green check), 'todo' (amber), 'optional' (grey)."""
-        icon, lbl = self.ov_rows[page]
-        sym, fg, bg = {
-            "done": ("✓", "#6EE7B7", "#064E3B"),
-            "todo": ("!", "#FBBF24", "#78350F"),
-            "optional": ("–", "#94A3B8", "#1E293B"),
-        }[state]
-        icon.setText(sym)
-        icon.setStyleSheet(f"background-color:{bg}; color:{fg}; border-radius:13px; font-weight:800; min-height:26px;")
+        """state: 'done', 'todo' or 'optional' (the row's status pill and the step list's icon)."""
+        pill, lbl = self.ov_rows[page]
+        text, fg, bg = _STATE_PILL[state]
+        pill.setText(text)
+        pill.setStyleSheet(f"background-color: {bg}; color: {fg}; border-radius: 11px; padding: 0 10px;"
+                           " font-size: 12px; font-weight: 600;")
         lbl.setText(detail)
-        nav = self.nav_buttons.get(page)
-        if nav is not None:
-            nav.setText(btn_text(self._nav_base_text[page]) + ("  ✓" if state == "done" else ""))
+        if state == "done":
+            self._nav_done.add(page)
+        else:
+            self._nav_done.discard(page)
+        self._refresh_nav_icons()
 
     def refresh_overview(self) -> None:
         launcher.ensure_workspace_dirs()
@@ -177,10 +196,12 @@ class HomePage:
             next_p, next_desc = PAGE_AUDIT, "All articles are processed. Check a sample and open your Excel table."
         desc = proj_meta.get("description") or ""
         self.lbl_ov_project.setText(
-            "<span style='color:#94A3B8;font-size:12px;'>PROJECT</span><br>"
-            f"<span style='font-size:20px;font-weight:700;color:#F8FAFC;'>{html_escape(proj_meta.get('name', ''))}</span>"
-            + (f"<br><span style='color:#94A3B8;'>{html_escape(desc[:200])}</span>" if desc else "")
+            f"<span style='color:{COLORS['text_muted']};font-size:12px;'>Project</span><br>"
+            f"<span style='font-family:Georgia,\"Noto Serif\",\"DejaVu Serif\",serif;font-size:24px;"
+            f"color:{COLORS['text_strong']};'>{html_escape(proj_meta.get('name', ''))}</span>"
+            + (f"<br><span style='color:{COLORS['text_muted']};'>{html_escape(desc[:200])}</span>" if desc else "")
         )
         self._ov_next_target_page = next_p
-        self.lbl_ov_next_desc.setText(f"<b style='color:#22D3EE;'>Next:</b> {next_desc}")
-        self.btn_ov_next.setText(btn_text(f"Go to {step_label(next_p)}  →"))
+        self.lbl_ov_next_desc.setText(f"<span style='color:{COLORS['accent']};font-weight:600;'>Next</span>"
+                                      f" &nbsp;{next_desc}")
+        self.btn_ov_next.setText(btn_text(f"Go to {step_name(next_p)}"))

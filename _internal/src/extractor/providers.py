@@ -25,8 +25,8 @@ from extractor.config import (
     PROVIDER_DEFAULT_URLS, SERVER_BUSY_BACKOFF_BASE_SEC, SUPPORTED_EXTENSIONS,
 )
 from extractor.control import (
-    _daily_quota_note, _stop_new_work, describe_api_error, drop_article_for_pause, EXHAUSTED_MODELS, is_daily_quota_error, is_weaker_model,
-    sleep_unless_paused,
+    _daily_quota_note, _stop_new_work, describe_api_error, drop_article_for_pause, EXHAUSTED_MODELS, is_daily_quota_error,
+    is_model_access_error, is_no_free_quota_error, is_weaker_model, sleep_unless_paused, UNAVAILABLE_MODELS,
 )
 from extractor.ratelimit import _ALL_LIMITERS, compute_backoff_seconds, estimate_batch_tokens, RateLimiter
 from extractor.ai_json import parse_model_output
@@ -331,7 +331,7 @@ def process_batch_with_gemini(client: Any, model: str, batch: List[Tuple[Path, L
             cache_name = _get_gemini_prompt_cache_name(client, model, system_prompt)
 
         for attempt in range(max_retries):
-            if _stop_new_work() or not rate_limiter.can_make_request():
+            if _stop_new_work() or not rate_limiter.can_make_request(model):
                 return None
             rate_limiter.wait_for_slot(estimated_tokens=est_tokens)
             _log_step(
@@ -427,6 +427,24 @@ def process_batch_with_gemini(client: Any, model: str, batch: List[Tuple[Path, L
                     out_tokens = FALLBACK_OUTPUT_TOKENS
                     _log_warn(f"'{model}' rejected {MAX_OUTPUT_TOKENS:,} output tokens", f"Retrying with {out_tokens:,}.")
                     continue
+                if is_model_access_error(err_msg, model):
+                    # Restricted or unknown for this key: retrying cannot help, the next backup model takes over.
+                    UNAVAILABLE_MODELS.add(model)
+                    rate_limiter.release_refused_request(model, est_tokens)
+                    _log_warn(f"'{model}' is not available to this API key",
+                              "Skipped for the rest of the run; the next backup model takes over (if one is set).")
+                    return None
+                if is_no_free_quota_error(err_msg):
+                    # The plan has no quota for this model (e.g. a free key and a paid-only model): skipped
+                    # for the run, and shown as used up in the badge until the reset.
+                    UNAVAILABLE_MODELS.add(model)
+                    EXHAUSTED_MODELS.add(model)
+                    _TS.last_api_error = f"Model Not Available: '{model}' has no quota on this API plan."
+                    rate_limiter.note_quota_exhausted(model, err_msg, est_tokens)
+                    _log_warn(f"'{model}' has no quota on this API plan",
+                              "Your plan does not include this model (its quota is 0), so it is skipped; the next "
+                              "backup model takes over. On the free plan, use 'Best Setup for the Free API' in AI & API Key.")
+                    return None
                 if is_daily_quota_error(err_msg):
                     EXHAUSTED_MODELS.add(model)
                     rate_limiter.note_quota_exhausted(model, err_msg, est_tokens)
@@ -500,7 +518,7 @@ def process_batch_with_claude(api_key: str, model: str, batch: List[Tuple[Path, 
     use_prompt_cache = bool(system_prompt.strip())
 
     for attempt in range(max_retries):
-        if _stop_new_work() or not rate_limiter.can_make_request():
+        if _stop_new_work() or not rate_limiter.can_make_request(model):
             return None
         rate_limiter.wait_for_slot(estimated_tokens=est_tokens)
         _log_step(
@@ -580,7 +598,7 @@ def process_batch_with_openai(api_key: str, model: str, batch: List[Tuple[Path, 
     headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
 
     for attempt in range(max_retries):
-        if _stop_new_work() or not rate_limiter.can_make_request():
+        if _stop_new_work() or not rate_limiter.can_make_request(model):
             return None
         rate_limiter.wait_for_slot(estimated_tokens=est_tokens)
         _log_step(
@@ -663,6 +681,7 @@ def wait_for_quota_reset(rate_limiter: "RateLimiter", provider: str) -> bool:
             with rl._lock:
                 rl.state["date"] = datetime.date.today().isoformat()
                 rl.state["requests_today"] = 0
+                rl.state["requests_by_model"] = {}
                 rl.state["tokens_today"] = 0
                 rl.quota_exhausted = False
                 rl.save_state()
@@ -674,8 +693,14 @@ def wait_for_quota_reset(rate_limiter: "RateLimiter", provider: str) -> bool:
 def process_batch(provider: str, api_key: str, gemini_client: Any, model: str, batch: List[Tuple[Path, List[Path]]], system_prompt: str, rate_limiter: RateLimiter, base_url: str = "", timeout_sec: int = 300, fallback_models: Optional[List[str]] = None, extra_instruction: str = "") -> Optional[Dict[str, Any]]:
     models_to_try = [model] + [m for m in (fallback_models or []) if m and m != model]
     while True:
-        active_models = [m for m in models_to_try if m not in EXHAUSTED_MODELS]
-        if active_models and rate_limiter.can_make_request():
+        models_to_try = [m for m in models_to_try if m not in UNAVAILABLE_MODELS]
+        if not models_to_try:
+            _TS.last_api_error = ("Model Not Available: none of the selected models is available to this API key. "
+                                  "Choose another model in AI & API Key.")
+            return None
+        # A model whose daily cap or provider quota is used up is skipped: the next one has its own.
+        active_models = [m for m in models_to_try if m not in EXHAUSTED_MODELS and rate_limiter.can_make_request(m)]
+        if active_models:
             for idx, current_model in enumerate(active_models):
                 if _stop_new_work():
                     return None
@@ -696,7 +721,7 @@ def process_batch(provider: str, api_key: str, gemini_client: Any, model: str, b
                     return result
                 if not rate_limiter.can_make_request():
                     break
-        quota_out = all(m in EXHAUSTED_MODELS for m in models_to_try) or not rate_limiter.can_make_request()
+        quota_out = not any(m not in EXHAUSTED_MODELS and rate_limiter.can_make_request(m) for m in models_to_try)
         if not quota_out:
             return None
         if state.WAIT_FOR_QUOTA and not _stop_new_work() and wait_for_quota_reset(rate_limiter, provider):

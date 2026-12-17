@@ -175,14 +175,16 @@ def exhausted_today(provider: str, model: str, api_key: str) -> bool:
     return e.get("day") == quota_day(provider) and bool(e.get("exhausted"))
 
 
-def summary(provider: str, model: str, api_key: str, configured_rpd: int) -> Dict[str, Any]:
-    """Today's use of this model and what is left before the provider's next reset."""
+def summary(provider: str, model: str, api_key: str, configured_rpd: int, default_limit: int = 0) -> Dict[str, Any]:
+    """Today's use of this model and what is left before the provider's next reset.
+    default_limit: the daily limit to show while none was learned (a backup model's plan preset);
+    configured_rpd: the RPD in AI & API Key, which a learned limit is tied to."""
     e = _load().get(_entry_key(provider, model, api_key), {})
     today = e.get("day") == quota_day(provider)
     used = int(e.get("requests", 0)) if today else 0
     tokens = int(e.get("tokens", 0)) if today else 0
     exhausted = bool(e.get("exhausted")) if today else False
-    limit, learned = max(1, int(configured_rpd or 1)), False
+    limit, learned = max(1, int(default_limit or configured_rpd or 1)), False
     # A learned limit holds while the RPD in AI & API Key is still the one it was learned with:
     # a new plan or a new RPD there means the provider's limit may have changed too.
     if int(e.get("learned_rpd", 0) or 0) > 0 and int(e.get("learned_for_rpd", -1)) == int(configured_rpd or 0):

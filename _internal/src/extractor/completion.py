@@ -168,6 +168,10 @@ def verify_record_list(scr: Dict[str, Any], labels: List[str], db: List[Dict[str
     requests below extract them. On any failure the list is kept as it was."""
     known = list(labels) or [_record_label(r) or str(r.get("Original_Code") or r.get("Record_ID") or "") for r in db]
     known = [k for k in known if k]
+    if not known:
+        # Nothing to check against: asking "what is missing from an empty list" spends a request and
+        # tells nothing. The full extraction that follows lists the records itself.
+        return labels
     instruction = (
         "\n\n================================================================================\n"
         "COMPLETENESS CHECK FOR THIS ARTICLE (do not extract values now):\n"

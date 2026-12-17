@@ -37,6 +37,21 @@ def is_weaker_model(model: Any, than: Any, unknown_is_weaker: bool = False) -> b
 
 EXHAUSTED_MODELS: set = set()
 
+# Models this API key cannot use (not in the provider's model list, or refused with "not found" /
+# "denied access"): skipped for the rest of the run, so their requests go to the next backup model.
+UNAVAILABLE_MODELS: set = set()
+
+def is_model_access_error(err_text: str, model: str) -> bool:
+    """True when the provider says this key cannot use this model (restricted or unknown model).
+    Not for a bad API key (every model fails the same way) or a missing upload or cache."""
+    low = (err_text or "").lower()
+    if any(k in low for k in ("api_key_invalid", "api key not valid", "api key expired", "cachedcontent", "cached_content", "files/")):
+        return False
+    if any(k in low for k in ("denied access", "does not have access", "not allowlisted", "not allowed to use")):
+        return True
+    mid = (model or "").lower()
+    return bool(mid) and mid in low and any(k in low for k in ("404", "not_found", "not found", "permission_denied", "is not supported"))
+
 ACTIVE_FALLBACK_MODELS: List[str] = []
 
 _QUOTA_ID_RE = re.compile(r"quota_?id['\"]?\s*[:=]\s*['\"]?([A-Za-z0-9_\-]+)", re.I)
@@ -54,6 +69,14 @@ def is_daily_quota_error(err_text: str) -> bool:
         return any(_DAILY_WORDS_RE.search(i) for i in ids)
     return bool(_DAILY_WORDS_RE.search(err_text or ""))
 
+def is_no_free_quota_error(err_text: str) -> bool:
+    """True when a quota error says this plan's quota for the model is 0 (Gemini: the free plan does
+    not include the model). Waiting for the daily reset cannot help."""
+    low = (err_text or "").lower()
+    if not any(k in low for k in ("429", "resource_exhausted", "quota")):
+        return False
+    return "limit: 0" in low or "limit:0" in low or "0" in _QUOTA_VALUE_RE.findall(err_text or "")
+
 def _daily_quota_note(model: str, err_text: str = "") -> str:
     """What happens after a daily quota error, plus the (per-day) quota the provider names."""
     ids = _QUOTA_ID_RE.findall(err_text or "")
@@ -61,7 +84,7 @@ def _daily_quota_note(model: str, err_text: str = "") -> str:
     idx = next((i for i, q in enumerate(ids) if _DAILY_WORDS_RE.search(q)), 0)
     value = values[idx] if ids and len(values) == len(ids) else ""
     quota = f"Provider quota: {ids[idx]}" + (f" (limit {value})" if value else "") + ". " if ids else ""
-    nxt = [f for f in ACTIVE_FALLBACK_MODELS if f != model and f not in EXHAUSTED_MODELS]
+    nxt = [f for f in ACTIVE_FALLBACK_MODELS if f != model and f not in EXHAUSTED_MODELS and f not in UNAVAILABLE_MODELS]
     if nxt:
         return quota + f"Trying the backup model '{nxt[0]}'."
     return quota + ("No backup model is set, so the run stops here. Resume after the daily reset, "
@@ -135,7 +158,7 @@ def sanitize_spreadsheet_cell(val: Any) -> Any:
 def is_retryable_failure(reason: str) -> bool:
     """False for failures that waiting cannot fix (bad key, unknown model, daily quota)."""
     low = (reason or "").lower()
-    return not any(k in low for k in ("authentication", "model not found", "daily api quota"))
+    return not any(k in low for k in ("authentication", "model not found", "model not available", "daily api quota"))
 
 def _stop_new_work() -> bool:
     """True once a pause is requested, except for articles already in progress: those are

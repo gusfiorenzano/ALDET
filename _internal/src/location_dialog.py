@@ -110,7 +110,7 @@ def ask_data_dir(
             "<i>Use a folder I already have</i>. Otherwise, create a new folder."
         )
         warn.setWordWrap(True)
-        warn.setStyleSheet("background-color: #78350F; color: #FFFFFF; border-radius: 6px; padding: 8px;")
+        warn.setStyleSheet("background-color: #4A3A1C; color: #FFFFFF; border-radius: 6px; padding: 8px;")
         v.addWidget(warn)
 
     rb_new = QRadioButton("Create a new ALDET folder")

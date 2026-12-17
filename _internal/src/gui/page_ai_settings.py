@@ -1,11 +1,12 @@
 """AI & API Key step: provider, model, plan limits, API key and connection test."""
 
+from html import escape as html_escape
 from typing import Any, Dict, Optional
 
-from PySide6.QtCore import QUrl
+from PySide6.QtCore import Qt, QUrl
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
-    QFormLayout, QHBoxLayout, QLabel, QLineEdit, QPushButton, QSpinBox, QVBoxLayout, QWidget,
+    QApplication, QFormLayout, QHBoxLayout, QLabel, QLineEdit, QPushButton, QSpinBox, QVBoxLayout, QWidget,
 )
 
 import aldet_shared
@@ -67,6 +68,22 @@ class AiSettingsPage:
         self.cmb_plan = FitComboBox()
         self.cmb_plan.currentIndexChanged.connect(self._on_plan_or_model_changed)
 
+        self.free_setup_box = QWidget()
+        free_h = QHBoxLayout(self.free_setup_box)
+        free_h.setContentsMargins(0, 0, 0, 0)
+        self.btn_free_setup = QPushButton("Best Setup for the Free API")
+        self.btn_free_setup.setToolTip(
+            "Ready-made setup for extracting articles with a free Gemini API key: Gemini 3.8 Flash as the main model, "
+            "then backups with their own daily quota (3.6 Flash, 4 Hydrogen, 3.5 Flash-Lite, 3.1 Flash-Lite) and the "
+            "Free Tier limits. Gemini 4 Neon is left out: free keys have little or no quota for it. Sends no request: "
+            "during the extraction a model this key cannot use, or whose daily quota is used up, is skipped and the "
+            "next one takes over.")
+        self.btn_free_setup.clicked.connect(self.action_free_gemini_setup)
+        self.lbl_free_setup = QLabel("Main model, backups and limits optimized for extracting on the free plan.")
+        self.lbl_free_setup.setWordWrap(True)
+        free_h.addWidget(self.btn_free_setup)
+        free_h.addWidget(self.lbl_free_setup, 1)
+
         caps_h = QHBoxLayout()
         self.spn_rpm = QSpinBox()
         self.spn_rpm.setRange(1, 5000)
@@ -101,6 +118,7 @@ class AiSettingsPage:
         self.lbl_key_status.setWordWrap(True)
 
         form.addRow("AI Provider:", self.cmb_prov)
+        form.addRow("Free Gemini API:", self.free_setup_box)
         form.addRow("Primary Model:", model_box)
         form.addRow("Custom Base URL:", self.inp_baseurl)
         form.addRow("Fallback Models:", fb_h)
@@ -131,7 +149,7 @@ class AiSettingsPage:
         self.btn_toggle_key.setText("Hide" if checked else "Show")
         if checked and not self.inp_apikey.text().strip():
             self.lbl_key_status.setText(
-                "<span style='color:#FBBF24;font-weight:700;'>API key field is empty — paste your key above and click Save.</span>"
+                "<span style='color:#E3B65E;font-weight:700;'>API key field is empty — paste your key above and click Save.</span>"
             )
 
     def _current_model_id_clean(self) -> str:
@@ -157,6 +175,7 @@ class AiSettingsPage:
         self.inp_custom_model.setVisible(False)
         self.inp_custom_model.clear()
 
+        self.free_setup_box.setVisible(pkey == "gemini")
         self.inp_baseurl.setEnabled(pkey == "custom")
         self.inp_baseurl.setText(pinfo.get("base_url", ""))
 
@@ -182,11 +201,11 @@ class AiSettingsPage:
         has_k = bool(launcher.get_saved_api_key(pkey))
         if has_k:
             self.lbl_key_status.setText(
-                f"<span style='color:#34D399;font-weight:700;'>{pinfo['env_key']} is saved in .env (click 'Show' to view or paste a new key to replace it)</span>"
+                f"<span style='color:#8CC490;font-weight:700;'>{pinfo['env_key']} is saved in .env (click 'Show' to view or paste a new key to replace it)</span>"
             )
         else:
             self.lbl_key_status.setText(
-                f"<span style='color:#FBBF24;font-weight:700;'>No {pinfo['env_key']} saved in .env yet</span>"
+                f"<span style='color:#E3B65E;font-weight:700;'>No {pinfo['env_key']} saved in .env yet</span>"
             )
 
     def _on_plan_or_model_changed(self) -> None:
@@ -237,7 +256,34 @@ class AiSettingsPage:
         filtered = [m for m in chain if m != primary]
         if not filtered:
             filtered = [m for m, _ in launcher.PROVIDERS[pkey]["models"] if m != primary]
+        # Only models this key can use (some are released to a few users only).
+        key = self.inp_apikey.text().strip() or launcher.get_saved_api_key(pkey)
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            available = launcher.models_for_key(pkey, key)
+        finally:
+            QApplication.restoreOverrideCursor()
+        if available:
+            filtered = [m for m in filtered if m in available]
         self.inp_fallbacks.setText(", ".join(filtered))
+
+    def action_free_gemini_setup(self) -> None:
+        if (self.cmb_prov.currentData() or "gemini") != "gemini":
+            return
+        setup = launcher.free_gemini_setup()
+        mi = self.cmb_model.findData(setup["model"])
+        self.cmb_model.setCurrentIndex(mi if mi >= 0 else max(0, self.cmb_model.findData("__custom__")))
+        if mi < 0:
+            self.inp_custom_model.setText(setup["model"])
+        self.inp_fallbacks.setText(", ".join(setup["fallback_models"]))
+        pli = self.cmb_plan.findData(setup["plan"])
+        if pli >= 0:
+            self.cmb_plan.setCurrentIndex(pli)
+        self._on_plan_or_model_changed()
+        if self._gather_and_persist_settings():
+            self.lbl_free_setup.setText(
+                f"<span style='color:#8CC490;font-weight:700;'>Saved: main {html_escape(setup['model'])} · backups "
+                f"{html_escape(', '.join(setup['fallback_models']))} · Free Tier limits</span>")
 
     def action_open_key_url(self) -> None:
         pkey = self.cmb_prov.currentData() or "gemini"
@@ -283,14 +329,14 @@ class AiSettingsPage:
     def action_save_settings(self) -> None:
         s = self._gather_and_persist_settings()
         if s:
-            self.lbl_ping_res.setText("<span style='color:#34D399;font-weight:700;'>Settings saved successfully.</span>")
+            self.lbl_ping_res.setText("<span style='color:#8CC490;font-weight:700;'>Settings saved successfully.</span>")
 
     def action_test_connection(self) -> None:
         s = self._gather_and_persist_settings()
         if not s:
             return
         self.btn_ping.setEnabled(False)
-        self.lbl_ping_res.setText("<span style='color:#22D3EE;'>Testing live API connection...</span>")
+        self.lbl_ping_res.setText("<span style='color:#7EA6E0;'>Testing live API connection...</span>")
         self.ping_thread = ApiPingThread(s)
         self.ping_thread.finished_ping.connect(self._on_ping_done)
         self.ping_thread.start()
@@ -299,7 +345,7 @@ class AiSettingsPage:
         self.btn_ping.setEnabled(True)
         self._refresh_top_ai_badge()
         if ok:
-            self.lbl_ping_res.setText(f"<span style='color:#34D399;font-weight:700;'>Connection OK ({dt:.1f}s) — {msg}</span>")
+            self.lbl_ping_res.setText(f"<span style='color:#8CC490;font-weight:700;'>Connection OK ({dt:.1f}s) — {msg}</span>")
         else:
-            self.lbl_ping_res.setText("<span style='color:#F87171;font-weight:700;'>Connection test failed.</span>")
+            self.lbl_ping_res.setText("<span style='color:#EB7C70;font-weight:700;'>Connection test failed.</span>")
             show_structured_error(self, "API Connection Test", msg, open_logs_cb=self.open_developer_logs_tab)

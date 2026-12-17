@@ -41,7 +41,7 @@ STATUS_LABELS = {
 }
 COL_USE, COL_TITLE, COL_AUTHORS, COL_YEAR, COL_JOURNAL, COL_FOUND, COL_ACCESS, COL_STATUS = range(8)
 YEAR_ANY = 1900  # the year boxes' lowest value, shown as "any"
-RETRACTED_COLOR = "#F87171"
+RETRACTED_COLOR = "#EB7C70"
 
 
 def _settings_path() -> Path:
@@ -699,7 +699,7 @@ class ArticleSearchDialog(QDialog):
             pats.append(r"\b" + p + (r"\w*" if term.endswith("*") else r"\b"))
         if pats:
             out = re.sub("(" + "|".join(pats) + ")",
-                         r"<span style='background:#FBBF24;color:#111;'>\1</span>", out, flags=re.IGNORECASE)
+                         r"<span style='background:#E3B65E;color:#111;'>\1</span>", out, flags=re.IGNORECASE)
         return out
 
     def _show_details(self, row: int) -> None:
@@ -794,7 +794,7 @@ class ArticleSearchDialog(QDialog):
         parts = []
         for db, s in summary.items():
             if s["error"]:
-                parts.append(f"{db}: <span style='color:#F87171;'>failed ({s['error']})</span>")
+                parts.append(f"{db}: <span style='color:#EB7C70;'>failed ({s['error']})</span>")
             else:
                 parts.append(f"{db}: {s['retrieved']} of {s['total']:,}")
         n_retrieved = sum(s["retrieved"] for s in summary.values())
@@ -883,9 +883,9 @@ class ArticleSearchDialog(QDialog):
         parts = []
         for s in summary:
             if s["error"]:
-                parts.append(f"{s['file']}: <span style='color:#F87171;'>could not read ({s['error']})</span>")
+                parts.append(f"{s['file']}: <span style='color:#EB7C70;'>could not read ({s['error']})</span>")
             elif not s["records"]:
-                parts.append(f"{s['file']}: <span style='color:#F87171;'>no articles found ({s['format']})</span>")
+                parts.append(f"{s['file']}: <span style='color:#EB7C70;'>no articles found ({s['format']})</span>")
             else:
                 kept = f"{s['imported']} of {s['records']} (Rayyan included)" if (
                     self._import_only_included and s["decisions"]) else f"{s['records']}"
@@ -1010,14 +1010,14 @@ class ArticleSearchDialog(QDialog):
             nxt = "the next article opens" if self.capes_queue else "the list finishes"
             when = (f"in <b>{self._auto_left} s</b>" if self._auto_left > 0
                     else "as soon as the download in progress finishes")
-            state = (f"<span style='color:#34D399;'>✔ Saved as <b>{self.capes_main_file}</b></span>. "
+            state = (f"<span style='color:#8CC490;'>✔ Saved as <b>{self.capes_main_file}</b></span>. "
                      f"Download its supplementary files now if you want them: {nxt} {when}.")
         elif self.capes_main_file:
-            state = (f"<span style='color:#34D399;'>✔ Saved as <b>{self.capes_main_file}</b></span>. "
+            state = (f"<span style='color:#8CC490;'>✔ Saved as <b>{self.capes_main_file}</b></span>. "
                      "Download its supplementary files now if you want them (they are added automatically), "
                      "then click <b>Next Article</b>.")
         else:
-            state = ("<span style='color:#FBBF24;'>Waiting for the PDF</span> in "
+            state = ("<span style='color:#E3B65E;'>Waiting for the PDF</span> in "
                      f"<i>{self.watcher.folder if self.watcher else ''}</i> ...")
         self.lbl_capes.setText(
             f"<b>Via CAPES</b> · {left} more after this one<br><b>{a.citation()}</b><br>"

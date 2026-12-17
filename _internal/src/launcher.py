@@ -10,6 +10,7 @@ or _internal/bin/START_ALDET.sh (Linux).
 """
 
 import datetime
+import hashlib
 import json
 import os
 import re
@@ -20,7 +21,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import api_usage
 import app_paths
 import projects
-from aldet_shared import ALL_AUDIT_COLUMNS, add_audit_sheet, read_docx_xml_safely, redact_secrets
+from aldet_shared import ALL_AUDIT_COLUMNS, add_audit_sheet, gemini_model_ids, read_docx_xml_safely, redact_secrets
 
 
 def _is_within_dir(target: Path, root: Path) -> bool:
@@ -126,21 +127,21 @@ PROVIDERS: Dict[str, Dict[str, Any]] = {
         "env_key": "GEMINI_API_KEY",
         "key_url": "https://aistudio.google.com/apikey",
         "models": [
-            ("gemini-4-neon",         "Gemini 4 Neon - fast frontier intelligence for science & extraction (Recommended)"),
-            ("gemini-3.5-flash-lite", "Gemini 3.5 Flash-Lite - ultra-fast & highest Free Tier quota (Best for Free Tier)"),
+            ("gemini-4-neon",         "Gemini 4 Neon - fast frontier intelligence for science & extraction (Recommended on paid plans; little or no free quota)"),
+            ("gemini-3.5-flash-lite", "Gemini 3.5 Flash-Lite - ultra-fast (limited access: only some keys can use it)"),
             ("gemini-3.1-flash-lite", "Gemini 3.1 Flash-Lite - separate Free Tier quota (great fallback)"),
-            ("gemini-3.8-flash",      "Gemini 3.8 Flash - strongest Flash reasoning, separate daily quota"),
+            ("gemini-3.8-flash",      "Gemini 3.8 Flash - strongest Flash reasoning, separate daily quota (Best for Free Tier)"),
             ("gemini-3.6-flash",      "Gemini 3.6 Flash - previous-gen Flash, separate daily quota (great fallback)"),
             ("gemini-4-hydrogen",     "Gemini 4 Hydrogen - fast multimodal workhorse, separate daily quota"),
             ("gemini-4-carbon",       "Gemini 4 Carbon - deepest scientific reasoning for complex studies (1M context)"),
         ],
         # Strongest first (as extractor.config.MODEL_STRENGTH_ORDER): when the main model's daily quota
         # runs out, the next articles go to the best model that still has quota, not the weakest.
+        # Same order as GEMINI_FREE_EXTRACTION_SETUP (see there why).
         "free_fallback_chain": [
-            "gemini-4-neon",
-            "gemini-4-hydrogen",
             "gemini-3.8-flash",
             "gemini-3.6-flash",
+            "gemini-4-hydrogen",
             "gemini-3.5-flash-lite",
             "gemini-3.1-flash-lite",
         ],
@@ -148,7 +149,9 @@ PROVIDERS: Dict[str, Dict[str, Any]] = {
             "free": {
                 "label": "Free Tier (conservative safe caps)",
                 "rates": {
-                    "gemini-4-neon":         {"rpm": 6, "tpm": 180000, "rpd": 450},
+                    # Neon: little or no free quota (the first requests already hit it). The real limit,
+                    # when Gemini names it in the quota error, replaces this guess in the badge.
+                    "gemini-4-neon":         {"rpm": 2, "tpm": 120000, "rpd": 20},
                     "gemini-3.5-flash-lite": {"rpm": 6, "tpm": 180000, "rpd": 450},
                     "gemini-3.1-flash-lite": {"rpm": 6, "tpm": 180000, "rpd": 450},
                     "gemini-3.8-flash":      {"rpm": 6, "tpm": 180000, "rpd": 350},
@@ -334,16 +337,17 @@ def save_api_key_to_env(provider: str, api_key: str) -> None:
 
 
 def load_settings() -> Dict[str, Any]:
+    # A new installation starts with the free Gemini setup (most new users have a free key).
     default_settings = {
         "provider": "gemini",
-        "model": "gemini-4-neon",
-        "fallback_models": [],
+        "model": GEMINI_FREE_EXTRACTION_SETUP[0],
+        "fallback_models": list(GEMINI_FREE_EXTRACTION_SETUP[1:]),
         "base_url": "",
         "plan": "free",
         "plan_label": "Free Tier (conservative safe caps)",
         "rpm": 6,
         "tpm": 180000,
-        "rpd": 450,
+        "rpd": 350,
     }
     for candidate in (SETTINGS_FILE, GLOBAL_SETTINGS_FILE):
         if candidate.exists():
@@ -567,6 +571,45 @@ def get_today_api_usage_summary(settings: Optional[Dict[str, Any]] = None) -> Di
                              int(cfg.get("rpd", 450) or 450))
 
 
+def model_daily_limit(settings: Dict[str, Any], model: str) -> int:
+    """Requests per day of a model: the RPD in AI & API Key for the main model, the plan's preset
+    for a backup model (it has its own daily quota)."""
+    rpd = int(settings.get("rpd", 450) or 450)
+    if not model or model == settings.get("model"):
+        return rpd
+    plan = PROVIDERS.get(str(settings.get("provider") or ""), {}).get("plans", {}).get(settings.get("plan"))
+    rates = (plan or {}).get("rates") or {}
+    preset = rates.get(model) or rates.get("_default")
+    return int(preset["rpd"]) if preset else rpd
+
+
+def get_models_api_usage(settings: Optional[Dict[str, Any]] = None) -> List[Dict[str, Any]]:
+    """Today's API use of every model an extraction uses (main, backups, record-list model), in the
+    order the extractor tries them. "active": the model the next article goes to, the first one whose
+    daily quota is not used up (the main model when all are)."""
+    cfg = settings or load_settings()
+    provider = str(cfg.get("provider") or "gemini")
+    key = _api_key_for({**cfg, "provider": provider})
+    rpd = int(cfg.get("rpd", 450) or 450)
+    main = str(cfg.get("model") or "")
+    roles: List[Tuple[str, str]] = [(main, "main")]
+    for m in cfg.get("fallback_models", []) or []:
+        if m and m not in [r[0] for r in roles]:
+            roles.append((str(m), "backup"))
+    plan_model = str(cfg.get("plan_model") or "")
+    if plan_model and plan_model not in [r[0] for r in roles]:
+        roles.append((plan_model, "record list"))
+    out = []
+    for m, role in roles:
+        limit = int((cfg.get("plan_rates") or {}).get("rpd") or 0) if role == "record list" else model_daily_limit(cfg, m)
+        out.append({"model": m, "role": role, **api_usage.summary(provider, m, key, rpd, default_limit=limit)})
+    extraction = [u for u in out if u["role"] != "record list"]
+    active = next((u for u in extraction if not u["exhausted"]), extraction[0])
+    for u in out:
+        u["active"] = u is active
+    return out
+
+
 def _api_key_for(settings: Dict[str, Any]) -> str:
     provider, base_url = settings["provider"], settings.get("base_url", "")
     api_key = get_saved_api_key(provider)
@@ -633,6 +676,53 @@ def ask_ai(settings: Dict[str, Any], prompt: str, max_tokens: Optional[int] = No
     return text
 
 
+_KEY_MODELS: Dict[Tuple[str, str], set] = {}
+
+
+def models_for_key(provider: str, api_key: str, refresh: bool = False) -> Optional[set]:
+    """Model IDs this API key can use, from the provider's model list (Gemini only for now), or None
+    when unknown. Kept in memory per key, so the interface asks the provider once per session."""
+    if provider != "gemini" or not api_key:
+        return None
+    ck = (provider, hashlib.sha256(api_key.encode("utf-8")).hexdigest()[:16])
+    if refresh or ck not in _KEY_MODELS:
+        ids = gemini_model_ids(api_key)
+        if not ids:
+            return _KEY_MODELS.get(ck)
+        _KEY_MODELS[ck] = ids
+    return _KEY_MODELS[ck]
+
+
+# Free Gemini API: the ready-made setup for extracting articles ("Best Setup for the Free API"), best
+# model first, free-plan models only. Main model: Gemini 3.8 Flash, the strongest reader with a real
+# free daily quota; its answers finish well within the request time limit. Backups, each with its own
+# daily quota so a long run keeps going: 3.6 Flash, then Hydrogen (strong, but its free answers can run
+# past the time limit), then the Flash-Lite models (weakest readers, largest margin).
+# Left out: Gemini 4 Neon (on free keys its quota runs out at the first request: none or almost none
+# is free) and Carbon (about 50 free requests a day, too few for an extraction). Nothing is tested
+# when the setup is applied: the extraction skips a model the key cannot use, or whose plan has no
+# quota for it, at its first refusal, and a model whose daily quota is used up until the reset.
+GEMINI_FREE_EXTRACTION_SETUP = [
+    "gemini-3.8-flash",
+    "gemini-3.6-flash",
+    "gemini-4-hydrogen",
+    "gemini-3.5-flash-lite",
+    "gemini-3.1-flash-lite",
+]
+
+
+def free_gemini_setup() -> Dict[str, Any]:
+    """The ready-made settings for extracting on the free Gemini API (no request is sent)."""
+    rates = PROVIDERS["gemini"]["plans"]["free"]["rates"]
+    main = GEMINI_FREE_EXTRACTION_SETUP[0]
+    return {
+        "model": main,
+        "fallback_models": GEMINI_FREE_EXTRACTION_SETUP[1:],
+        "plan": "free",
+        "rates": dict(rates.get(main) or rates["_default"]),
+    }
+
+
 def test_api_connection(settings: Dict[str, Any]) -> bool:
     provider, model = settings["provider"], settings["model"]
     if not _api_key_for(settings):
@@ -643,10 +733,25 @@ def test_api_connection(settings: Dict[str, Any]) -> bool:
     try:
         ask_ai(settings, "OK", max_tokens=16, timeout=20)
         print(f"  [Connection OK] Successfully connected to {PROVIDERS[provider]['name']} -> {model}!")
+        _print_unavailable_models(settings)
         return True
     except Exception as e:
         print(f"  [Connection Failed] Could not reach {model}: {redact_secrets(str(e))[:220]}")
+        _print_unavailable_models(settings)
         return False
+
+
+def _print_unavailable_models(settings: Dict[str, Any]) -> None:
+    """Names the chosen models (main and backups) this key cannot use, from the provider's list."""
+    ids = models_for_key(settings["provider"], _api_key_for(settings), refresh=True)
+    if not ids:
+        return
+    chosen = [settings["model"]] + list(settings.get("fallback_models") or [])
+    missing = [m for m in dict.fromkeys(chosen) if m and m not in ids]
+    if missing:
+        print(f"  [Not available to this key] {', '.join(missing)} (the extraction skips them).")
+    else:
+        print("  [Models] Main and backup models are all available to this key.")
 
 
 def find_existing_prompts() -> List[Tuple[Path, str, str]]:

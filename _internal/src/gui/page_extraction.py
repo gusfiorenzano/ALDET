@@ -252,10 +252,10 @@ class ExtractionPage:
         st_top = QHBoxLayout()
         self.lbl_ext_action = QLabel("Ready to start extraction.")
         self.lbl_ext_action.setTextFormat(Qt.PlainText)
-        self.lbl_ext_action.setStyleSheet("font-size: 13px; font-weight: 700; color: #F8FAFC;")
+        self.lbl_ext_action.setStyleSheet("font-size: 13px; font-weight: 700; color: #FAF9F5;")
         self.lbl_ext_action.setWordWrap(True)
         self.lbl_ext_eta = QLabel("")
-        self.lbl_ext_eta.setStyleSheet("font-size: 12px; font-weight: 600; color: #22D3EE;")
+        self.lbl_ext_eta.setStyleSheet("font-size: 12px; font-weight: 600; color: #7EA6E0;")
         st_top.addWidget(self.lbl_ext_action, 1)
         st_top.addWidget(self.lbl_ext_eta)
         st_l.addLayout(st_top)
@@ -333,16 +333,16 @@ class ExtractionPage:
     def _update_extract_output_preview(self) -> None:
         p_str = self.cmb_ext_prompt.currentData()
         if not p_str:
-            self.lbl_ext_output_file.setText("<span style='color:#94A3B8;'>No protocol selected.</span>")
+            self.lbl_ext_output_file.setText("<span style='color:#A6A29A;'>No protocol selected.</span>")
             return
         p = Path(p_str)
         xlsx_n, csv_n = launcher.get_current_output_filenames(p)
         note = ""
         if (launcher.RESULTS_DIR / xlsx_n).exists():
-            note = (" <span style='color:#94A3B8;'>· resuming adds to it; a new extraction (reset, or nothing "
+            note = (" <span style='color:#A6A29A;'>· resuming adds to it; a new extraction (reset, or nothing "
                     "saved yet) goes to a new file with a _2, _3... suffix and never overwrites it</span>")
         self.lbl_ext_output_file.setText(
-            f"Results/<b>{html_escape(xlsx_n)}</b> <span style='color:#94A3B8;'>and the same table as "
+            f"Results/<b>{html_escape(xlsx_n)}</b> <span style='color:#A6A29A;'>and the same table as "
             f"{html_escape(Path(csv_n).suffix)}</span>{note}"
         )
 
@@ -350,12 +350,12 @@ class ExtractionPage:
         n_art = len(launcher._list_input_article_files(launcher.ARTICLES_DIR))
         n_read = launcher.count_reusable_article_reads()
         read_txt = (
-            f"<b>{n_read}</b> already uploaded for this project <span style='color:#94A3B8;'>(every prompt "
+            f"<b>{n_read}</b> already uploaded for this project <span style='color:#A6A29A;'>(every prompt "
             "reuses them for up to 48 h, so they are not sent again)</span> &nbsp;·&nbsp; " if n_read else ""
         )
         self.lbl_ext_articles_badge.setText(
             f"<b>{n_art}</b> file(s) in Articles/ &nbsp;·&nbsp; {read_txt}"
-            f"<a href='articles' style='color:#38BDF8;'>add or check files ({step_label(PAGE_ARTICLES)})</a>"
+            f"<a href='articles' style='color:#8DB4E8;'>add or check files ({step_label(PAGE_ARTICLES)})</a>"
         )
 
         cur_data = self.cmb_ext_prompt.currentData()
@@ -407,7 +407,7 @@ class ExtractionPage:
             self.lbl_ext_saved.setText(extra)
             return
         where = f" in <b>Results/{html_escape(self._ext_output_name)}</b>" if self._ext_output_name else ""
-        txt = f"<b style='color:#34D399;'>{self._ext_saved_n} of {self._ext_total_n} articles saved</b>{where}"
+        txt = f"<b style='color:#8CC490;'>{self._ext_saved_n} of {self._ext_total_n} articles saved</b>{where}"
         self.lbl_ext_saved.setText(txt + (f" &nbsp;·&nbsp; {extra}" if extra else ""))
 
     def _pausing_message(self, in_progress: Optional[int] = None) -> str:
@@ -596,7 +596,7 @@ class ExtractionPage:
             ts_log = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
             self._ext_log_file_path = launcher.PROJECT_LOGS_DIR / f"extraction_{prompt_path.stem}_{ts_log}.log"
             self.lbl_ext_log_path.setText(
-                f"<a href='log' style='color:#38BDF8;'>Open the full log file</a> "
+                f"<a href='log' style='color:#8DB4E8;'>Open the full log file</a> "
                 f"({html_escape(self._ext_log_file_path.name)})"
             )
             self._ext_last_eta = "calculating..."
@@ -644,6 +644,10 @@ class ExtractionPage:
                 "--tpm", str(settings["tpm"]),
                 "--daily-limit", str(settings["rpd"]),
             ]
+            backups = [m for m in settings.get("fallback_models", []) or [] if m and m != settings["model"]]
+            if backups:
+                args.extend(["--fallback-daily-limits",
+                             ",".join(f"{m}={launcher.model_daily_limit(settings, m)}" for m in backups)])
             if settings.get("base_url"):
                 args.extend(["--base-url", str(settings["base_url"])])
             args.append("--trim-references" if self.chk_trim_refs.isChecked() else "--no-trim-references")
