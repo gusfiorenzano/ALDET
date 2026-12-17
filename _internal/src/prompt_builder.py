@@ -1734,7 +1734,7 @@ def analyze_prompt_quality(raw_text: str) -> Tuple[int, List[Dict[str, Any]]]:
         "When everything is CRITICAL, nothing is: heavy capitals make models over-apply rules and ignore nuance.",
         "Keep capitals for the hard rules; write the other rules in plain sentences.",
     ))
-    est_tokens = max(1, len(txt) // 4)
+    est_tokens = max(1, len(re.sub(r"[ \t]{2,}", " ", txt)) // 4)  # aligned tables: padding is not sent
     checks.append(_check(
         400 <= est_tokens <= 15000, 1,
         f"Prompt length (~{est_tokens:,} tokens)",

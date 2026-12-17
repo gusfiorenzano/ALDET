@@ -1,6 +1,6 @@
 # ALDET — Academic Literature Data Extractor
 
-![Version](https://img.shields.io/badge/Version-v2.12.0-0891B2?style=flat-square)
+![Version](https://img.shields.io/badge/Version-v2.12.1-0891B2?style=flat-square)
 ![Release Stage](https://img.shields.io/badge/Release_Stage-Beta-38BDF8?style=flat-square)
 ![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?style=flat-square)
 ![GUI](https://img.shields.io/badge/GUI-PySide6--Essentials-41CD52?style=flat-square)
@@ -12,6 +12,12 @@
 > **Development Note:** This project was **vibe-coded** — designed iteratively through human-in-the-loop research workflows, testing, and prompt/code refinement.
 
 ---
+
+## What's New in v2.12.1 (Beta)
+
+- **Source file and supplements filled by ALDET, not the AI** — `Source_file` and `Supplements_consulted` are written by ALDET on every record (the main file and the supplements sent with it) and are no longer asked of the AI, which saves output tokens on every record. A Markdown prompt can leave them out of its COLUMNS table: the spreadsheet still gets both columns.
+- **The prompt decides what happens to values without a column** — ALDET no longer adds its own "a value without a key goes into Notes" to Markdown prompts; the prompt's own rule applies.
+- **Quality coach** — the prompt-length check no longer counts the spaces that align a Markdown table.
 
 ## What's New in v2.12.0 (Beta)
 
@@ -135,14 +141,14 @@ Download the program for your operating system (a single `.exe` on Windows, a `.
 ### Windows
 Works on Windows 10 (version 1809 or newer) and Windows 11. ALDET stays on Qt 6.12, the last Qt release that supports Windows 10.
 
-1. Download **`ALDET_v2.12.0_Beta_Windows.exe`** (you can rename it to `ALDET.exe`) and put it anywhere, e.g. your Desktop.
+1. Download **`ALDET_v2.12.1_Beta_Windows.exe`** (you can rename it to `ALDET.exe`) and put it anywhere, e.g. your Desktop.
 2. Double-click it. The first start of each session takes a few seconds while the program unpacks itself.
    - Windows SmartScreen may warn about an unrecognized app the first time: click **"More info" → "Run anyway"**.
    - Opening it again while it is running brings the existing window forward.
 3. Tip: right-click the file → **"Pin to Start"** or **"Send to → Desktop (create shortcut)"**.
 
 ### Linux (x86_64)
-1. Download **`ALDET_v2.12.0_Beta_Linux_x86_64.tar.gz`** and extract it (right-click → **"Extract Here"**, or `tar -xzf ALDET_v*_Linux_x86_64.tar.gz`). You get an **`ALDET`** folder with the program inside.
+1. Download **`ALDET_v2.12.1_Beta_Linux_x86_64.tar.gz`** and extract it (right-click → **"Extract Here"**, or `tar -xzf ALDET_v*_Linux_x86_64.tar.gz`). You get an **`ALDET`** folder with the program inside.
 2. Open the folder and double-click **`ALDET`** (or run `./ALDET/ALDET` from a terminal). On first start ALDET adds itself, with its icon, to your applications menu.
    - To update, extract the newer download in the same place: the program is replaced and your projects stay.
    - Built on Ubuntu 22.04: works on Ubuntu 22.04+, Debian 12+, Fedora 36+, Mint 21+ and similar. If the window does not open, install the Qt display library: `sudo apt install libxcb-cursor0`.

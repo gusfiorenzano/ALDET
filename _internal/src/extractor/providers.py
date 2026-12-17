@@ -73,7 +73,7 @@ MANDATORY RULES FOR COMPLETE READING WITHOUT SKIPPING ANY DOCUMENT OR RECORD:
 1. COMPLETE READING: Read ALL {total_files} attached document(s) in full (main articles + all supplements) and extract ALL {len(batch)} package(s) completely without omitting any article, supplement, or record.
 2. EXACT SOURCE FILE ATTRIBUTION:
    - In 'Screening': create rows for the Main Article and every Supplementary File of EACH package.
-   - In 'Database': on every extracted record row, set 'Source_File' to the exact Main Article filename and 'Supplements_Consulted' to its linked supplements.
+   - In 'Database': do not write 'Source_File' or 'Supplements_Consulted'; the application fills them on every record.
    - In 'Evidence': set 'Filename' to the exact filename where each value was found.
 {screening_rule}
 4. MISSING VALUES & PURE NUMBERS: Strictly use "NaN" for all unavailable values (never leave blank, null, or 0 for unreported data).{custom_rules_block}
