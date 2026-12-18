@@ -80,9 +80,9 @@ Before each commit that touches Python, `.githooks/pre-commit` compiles the stag
 
 ### Publishing a release
 Work happens on `develop`; `main` only receives merges from `develop`.
-1. On `develop`, update `APP_VERSION_NUMBER` / `APP_RELEASE_STAGE` in `_internal/src/launcher.py` and rename `## Unreleased` above to `## What's New in v<version> (<Stage>)`. `python _internal/bin/changelog.py draft` lists the commits since the last release as bullets to start from.
+1. On `develop`, update `APP_VERSION_NUMBER` / `APP_RELEASE_STAGE` in `_internal/src/launcher.py` and rename `## Unreleased` in `CHANGELOG.md` to `## What's New in v<version> (<Stage>)`. `python _internal/bin/changelog.py draft` lists the commits since the last release as bullets to start from.
 2. Open a pull request from `develop` into `main` and merge it.
-3. GitHub Actions builds the Windows `.exe` and the Linux `.tar.gz` and publishes them as release `v<version>-<stage>` (e.g. `v2.5.0-beta`), with that README section as the release text (`changelog.py notes`). If that release already exists, nothing is published, so bump the version to release again.
+3. GitHub Actions builds the Windows `.exe` and the Linux `.tar.gz` and publishes them as release `v<version>-<stage>` (e.g. `v2.5.0-beta`), with that `CHANGELOG.md` section as the release text (`changelog.py notes`). If that release already exists, nothing is published, so bump the version to release again.
 
 ---
 

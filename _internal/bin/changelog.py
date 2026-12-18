@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
 """
-Changelog helpers for ALDET, built on the README's "## Unreleased" and
+Changelog helpers for ALDET, built on CHANGELOG.md's "## Unreleased" and
 "## What's New in v<version> (...)" sections.
 
     python _internal/bin/changelog.py draft
-        Prints one README-style bullet per commit since the last version tag
+        Prints one changelog-style bullet per commit since the last version tag
         (merges left out), to paste into "## Unreleased" and polish by hand.
 
     python _internal/bin/changelog.py notes [VERSION] [--out FILE]
-        Prints the README section of VERSION (default: APP_VERSION_NUMBER in
+        Prints the CHANGELOG.md section of VERSION (default: APP_VERSION_NUMBER in
         launcher.py): "## What's New in v<VERSION>", or "## Unreleased" when that
         section does not exist yet. Exit code 1 when neither has any text.
         GitHub Actions uses it as the body of the release.
@@ -24,7 +24,7 @@ import sys
 from pathlib import Path
 
 ROOT_DIR = Path(__file__).resolve().parent.parent.parent
-README = ROOT_DIR / "README.md"
+CHANGELOG = ROOT_DIR / "CHANGELOG.md"
 LAUNCHER = ROOT_DIR / "_internal" / "src" / "launcher.py"
 
 
@@ -33,9 +33,9 @@ def app_version() -> str:
     return re.search(r'^APP_VERSION_NUMBER = "([^"]+)"', text, re.M).group(1)
 
 
-def readme_section(title_pattern: str) -> str | None:
+def changelog_section(title_pattern: str) -> str | None:
     """Body of the first "## " section whose title matches title_pattern, or None."""
-    lines = README.read_text(encoding="utf-8").splitlines()
+    lines = CHANGELOG.read_text(encoding="utf-8").splitlines()
     for start, line in enumerate(lines):
         if line.startswith("## ") and re.fullmatch(title_pattern, line[3:].strip()):
             body = []
@@ -49,8 +49,8 @@ def readme_section(title_pattern: str) -> str | None:
 
 
 def notes(version: str) -> str | None:
-    section = readme_section(rf"What's New in v{re.escape(version)}\b.*")
-    return section if section else readme_section(r"Unreleased")
+    section = changelog_section(rf"What's New in v{re.escape(version)}\b.*")
+    return section if section else changelog_section(r"Unreleased")
 
 
 def git(*args: str) -> str:
@@ -76,7 +76,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("draft", help="bullets from the commits since the last version tag")
-    notes_cmd = sub.add_parser("notes", help="README section of a version, for the release body")
+    notes_cmd = sub.add_parser("notes", help="CHANGELOG.md section of a version, for the release body")
     notes_cmd.add_argument("version", nargs="?", help="e.g. 2.6.0 (default: launcher.py's version)")
     notes_cmd.add_argument("--out", type=Path, help="write to this file instead of printing")
     args = parser.parse_args()
@@ -87,7 +87,7 @@ def main() -> int:
     version = (args.version or app_version()).lstrip("v").split("-")[0]
     text = notes(version)
     if not text:
-        print(f"[changelog] README has no 'What's New in v{version}' or 'Unreleased' text.", file=sys.stderr)
+        print(f"[changelog] CHANGELOG.md has no 'What's New in v{version}' or 'Unreleased' text.", file=sys.stderr)
         return 1
     if args.out:
         args.out.write_text(text + "\n", encoding="utf-8")

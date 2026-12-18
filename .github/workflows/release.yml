@@ -119,14 +119,14 @@ jobs:
           path: release
           merge-multiple: true
 
-      - name: Release notes from the README
+      - name: Release notes from the changelog
         if: steps.tag.outputs.publish == 'true'
         shell: bash
         run: |
-          # "## What's New in v<version>" of README.md (or "## Unreleased"); GitHub adds its PR list below.
+          # "## What's New in v<version>" of CHANGELOG.md (or "## Unreleased"); GitHub adds its PR list below.
           version="${{ steps.tag.outputs.name }}"
           python3 _internal/bin/changelog.py notes "${version}" --out RELEASE_NOTES.md \
-            || echo "_See README.md for what changed._" > RELEASE_NOTES.md
+            || echo "_See CHANGELOG.md for what changed._" > RELEASE_NOTES.md
           cat RELEASE_NOTES.md
 
       - name: Create GitHub Release
