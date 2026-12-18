@@ -19,6 +19,7 @@ from PySide6.QtWidgets import (
 import diagnostics
 import launcher
 import prompt_builder
+from gui.theme import COLORS
 
 
 def polish_interaction(root: QWidget) -> None:
@@ -105,14 +106,14 @@ def show_structured_error(
     lay.setSpacing(12)
 
     hdr = QLabel(title)
-    hdr.setStyleSheet("font-size:20px; font-weight: 700; color: #EB7C70;")
+    hdr.setObjectName("ErrorTitle")
     lay.addWidget(hdr)
 
     what_lbl = QLabel(f"<b>What happened:</b><br>{explanation}")
     what_lbl.setWordWrap(True)
     lay.addWidget(what_lbl)
 
-    fix_lbl = QLabel(f"<b>How to resolve it:</b><br><span style='color:#8DB4E8;'>{fix}</span>")
+    fix_lbl = QLabel(f"<b>How to resolve it:</b><br><span style='color:{COLORS['link']};'>{fix}</span>")
     fix_lbl.setWordWrap(True)
     lay.addWidget(fix_lbl)
 

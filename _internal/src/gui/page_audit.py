@@ -20,7 +20,7 @@ from gui.common import (
     _make_card, _open_local_path, _page_header, _wrap_vertical_scroll, FitComboBox, PAGE_AUDIT,
     PAGE_EXTRACTION, polish_interaction, show_structured_error,
 )
-from gui.theme import SPACE
+from gui.theme import COLORS, SPACE
 
 
 class AuditPage:
@@ -41,7 +41,7 @@ class AuditPage:
             "<b>Column Accuracy</b>: ALDET compares each reviewed row with the AI's original and shows which columns "
             "need a better rule; <b>Improve Prompt with AI</b> there proposes new rules from the errors and your notes, "
             "and you choose which ones go into the prompt. "
-            "<span style='color:#A6A29A;'>You can also review the Audit sheet in Excel: correct the cells, set "
+            f"<span style='color:{COLORS['text_muted']};'>You can also review the Audit sheet in Excel: correct the cells, set "
             "<i>Audit_Status</i> to VERIFIED or DIVERGENT, save and close it.</span>"
         )
         how.setTextFormat(Qt.RichText)
@@ -257,10 +257,10 @@ class AuditPage:
             f"<b>{overview['reviewed_records']}</b> reviewed record(s) · {pending} still pending · "
             f"overall cell accuracy <b>{acc if acc is not None else '—'}%</b> · "
             f"<b>{overview['columns_below_90']}</b> column(s) below 90%."
-            + (f"<br><span style='color:#E3B65E;'>{overview['unmatched']} Audit row(s) had no matching Database row "
+            + (f"<br><span style='color:{COLORS['warning']};'>{overview['unmatched']} Audit row(s) had no matching Database row "
                "and were skipped.</span>" if overview["unmatched"] else "")
             + ("<br>Saved as the <b>Column_Accuracy</b> sheet of the workbook." if saved else
-               "<br><span style='color:#E3B65E;'>The workbook is open in Excel, so the Column_Accuracy sheet was not "
+               f"<br><span style='color:{COLORS['warning']};'>The workbook is open in Excel, so the Column_Accuracy sheet was not "
                "saved. Close it and click Column Accuracy again to keep it.</span>")
             + "<br><b>Improve Prompt with AI</b> asks your AI for better rules for the weakest columns, from these "
               "errors and your review notes; you choose which ones go into the prompt, then run a new pilot."
@@ -277,7 +277,7 @@ class AuditPage:
             for c, key in enumerate(cols):
                 it = QTableWidgetItem(str(d.get(key, "")))
                 if key == "Accuracy_%" and d["Accuracy_%"] < 90:
-                    it.setForeground(QColor("#EB7C70" if d["Accuracy_%"] < 70 else "#E3B65E"))
+                    it.setForeground(QColor(COLORS["danger"] if d["Accuracy_%"] < 70 else COLORS["warning"]))
                 if key in ("Column", "Examples"):
                     it.setToolTip(str(d.get(key, "")) + (f"\n\nRule: {rules[d['Column']]}" if d["Column"] in rules else ""))
                 tbl.setItem(r, c, it)

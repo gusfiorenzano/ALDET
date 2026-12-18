@@ -24,7 +24,7 @@ def usage_color(u: Dict[str, Any]) -> str:
         return COLORS["danger"]
     if u["pct"] >= 75:
         return COLORS["warning"]
-    return COLORS["accent"]
+    return COLORS["accent_text"]
 
 
 class QuotaDropdown(QFrame):
@@ -91,7 +91,7 @@ class QuotaDropdown(QFrame):
         top.setSpacing(8)
         name = self._label(html_escape(u["model"]), 13, COLORS["text_strong"], bold=True)
         top.addWidget(name)
-        chip_bg, chip_fg = (COLORS["accent_bg"], COLORS["accent"]) if u["active"] else (COLORS["raised"], COLORS["text_muted"])
+        chip_bg, chip_fg = (COLORS["accent_bg"], COLORS["accent_text"]) if u["active"] else (COLORS["raised"], COLORS["text_muted"])
         chip = QLabel(u["role"] + (" · in use" if u["active"] else ""))
         chip.setStyleSheet(f"background-color: {chip_bg}; color: {chip_fg}; border-radius: 9px;"
                            " padding: 2px 9px; font-size: 11px; font-weight: 600;")

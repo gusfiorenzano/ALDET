@@ -16,7 +16,7 @@ import launcher
 from gui.common import (
     _make_card, _page_header, _wrap_vertical_scroll, PAGE_REQUIREMENTS, show_structured_error,
 )
-from gui.theme import SPACE
+from gui.theme import COLORS, SPACE
 
 
 class RequirementsPage:
@@ -94,7 +94,7 @@ class RequirementsPage:
             it_stat = QTableWidgetItem(item["status"])
             it_ver = QTableWidgetItem(item["version"])
             it_purp = QTableWidgetItem(item["purpose"])
-            it_stat.setForeground(QColor("#8CC490") if item["ok"] == "1" else QColor("#EB7C70"))
+            it_stat.setForeground(QColor(COLORS["success"]) if item["ok"] == "1" else QColor(COLORS["danger"]))
             f_bold = it_stat.font()
             f_bold.setBold(True)
             it_stat.setFont(f_bold)
@@ -105,12 +105,12 @@ class RequirementsPage:
 
         if all_ok:
             self.lbl_req_summary.setText(
-                f"<span style='color:#8CC490;font-weight:700;'>ALL REQUIREMENTS VERIFIED ({pname})</span> — "
+                f"<span style='color:{COLORS['success']};font-weight:700;'>ALL REQUIREMENTS VERIFIED ({pname})</span> — "
                 "Python runtime, required packages, and workspace folders are ready."
             )
         else:
             self.lbl_req_summary.setText(
-                f"<span style='color:#EB7C70;font-weight:700;'>ACTION REQUIRED ({pname})</span> — "
+                f"<span style='color:{COLORS['danger']};font-weight:700;'>ACTION REQUIRED ({pname})</span> — "
                 "One or more required packages are missing. Click 'Install Missing Packages'."
             )
 

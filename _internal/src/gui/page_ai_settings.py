@@ -15,7 +15,7 @@ from gui.common import (
     _make_card, _page_header, _wrap_vertical_scroll, ApiPingThread, FitComboBox, PAGE_SETTINGS,
     show_structured_error,
 )
-from gui.theme import SPACE
+from gui.theme import COLORS, SPACE
 
 
 class AiSettingsPage:
@@ -149,7 +149,7 @@ class AiSettingsPage:
         self.btn_toggle_key.setText("Hide" if checked else "Show")
         if checked and not self.inp_apikey.text().strip():
             self.lbl_key_status.setText(
-                "<span style='color:#E3B65E;font-weight:700;'>API key field is empty — paste your key above and click Save.</span>"
+                f"<span style='color:{COLORS['warning']};font-weight:700;'>API key field is empty — paste your key above and click Save.</span>"
             )
 
     def _current_model_id_clean(self) -> str:
@@ -201,11 +201,11 @@ class AiSettingsPage:
         has_k = bool(launcher.get_saved_api_key(pkey))
         if has_k:
             self.lbl_key_status.setText(
-                f"<span style='color:#8CC490;font-weight:700;'>{pinfo['env_key']} is saved in .env (click 'Show' to view or paste a new key to replace it)</span>"
+                f"<span style='color:{COLORS['success']};font-weight:700;'>{pinfo['env_key']} is saved in .env (click 'Show' to view or paste a new key to replace it)</span>"
             )
         else:
             self.lbl_key_status.setText(
-                f"<span style='color:#E3B65E;font-weight:700;'>No {pinfo['env_key']} saved in .env yet</span>"
+                f"<span style='color:{COLORS['warning']};font-weight:700;'>No {pinfo['env_key']} saved in .env yet</span>"
             )
 
     def _on_plan_or_model_changed(self) -> None:
@@ -282,7 +282,7 @@ class AiSettingsPage:
         self._on_plan_or_model_changed()
         if self._gather_and_persist_settings():
             self.lbl_free_setup.setText(
-                f"<span style='color:#8CC490;font-weight:700;'>Saved: main {html_escape(setup['model'])} · backups "
+                f"<span style='color:{COLORS['success']};font-weight:700;'>Saved: main {html_escape(setup['model'])} · backups "
                 f"{html_escape(', '.join(setup['fallback_models']))} · Free Tier limits</span>")
 
     def action_open_key_url(self) -> None:
@@ -329,14 +329,14 @@ class AiSettingsPage:
     def action_save_settings(self) -> None:
         s = self._gather_and_persist_settings()
         if s:
-            self.lbl_ping_res.setText("<span style='color:#8CC490;font-weight:700;'>Settings saved successfully.</span>")
+            self.lbl_ping_res.setText(f"<span style='color:{COLORS['success']};font-weight:700;'>Settings saved successfully.</span>")
 
     def action_test_connection(self) -> None:
         s = self._gather_and_persist_settings()
         if not s:
             return
         self.btn_ping.setEnabled(False)
-        self.lbl_ping_res.setText("<span style='color:#7EA6E0;'>Testing live API connection...</span>")
+        self.lbl_ping_res.setText(f"<span style='color:{COLORS['accent_text']};'>Testing live API connection...</span>")
         self.ping_thread = ApiPingThread(s)
         self.ping_thread.finished_ping.connect(self._on_ping_done)
         self.ping_thread.start()
@@ -345,7 +345,7 @@ class AiSettingsPage:
         self.btn_ping.setEnabled(True)
         self._refresh_top_ai_badge()
         if ok:
-            self.lbl_ping_res.setText(f"<span style='color:#8CC490;font-weight:700;'>Connection OK ({dt:.1f}s) — {msg}</span>")
+            self.lbl_ping_res.setText(f"<span style='color:{COLORS['success']};font-weight:700;'>Connection OK ({dt:.1f}s) — {msg}</span>")
         else:
-            self.lbl_ping_res.setText("<span style='color:#EB7C70;font-weight:700;'>Connection test failed.</span>")
+            self.lbl_ping_res.setText(f"<span style='color:{COLORS['danger']};font-weight:700;'>Connection test failed.</span>")
             show_structured_error(self, "API Connection Test", msg, open_logs_cb=self.open_developer_logs_tab)

@@ -37,7 +37,7 @@ Settings that differ per job (provider, model, columns, schema, prompt text) are
 
 | File | Page / content |
 |---|---|
-| `gui/theme.py` | Colours, fonts, sizes (design tokens), Qt stylesheet, icons, palette |
+| `gui/theme.py` | Design tokens after Apple's HIG (light and dark sets, following the system appearance; `ALDET_APPEARANCE=light\|dark` forces one), type ramp, Qt stylesheet, palette, app icon |
 | `gui/common.py` | Page numbers (`PAGE_*`), step names, cards, error dialog, small widgets, API ping thread |
 | `gui/page_projects.py` | Projects: create, open, duplicate, edit, archive |
 | `gui/page_home.py` | Home: workflow status and next step |

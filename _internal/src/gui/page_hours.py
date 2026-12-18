@@ -11,7 +11,7 @@ from gui.common import (
     _make_card, _wrap_vertical_scroll, ApiPingThread, PAGE_HOURS, show_structured_error,
     step_label,
 )
-from gui.theme import SPACE
+from gui.theme import COLORS, SPACE
 
 
 class HoursPage:
@@ -131,14 +131,14 @@ class HoursPage:
             ld = launcher._local_hour_load(h, local_tz)
             if ld == "best":
                 best_h.append(h)
-                bg, fg, tag = "#24382A", "#B5DDB7", "Best"
+                bg, fg, tag = COLORS["success_bg"], COLORS["success"], "Best"
             elif ld == "moderate":
                 mod_h.append(h)
-                bg, fg, tag = "#4A3A1C", "#E3B65E", "Moderate"
+                bg, fg, tag = COLORS["warning_bg"], COLORS["warning"], "Moderate"
             else:
                 peak_h.append(h)
-                bg, fg, tag = "#4D2421", "#EB7C70", "Peak"
-            border = "2px solid #7EA6E0" if h == cur_h else "1px solid #3A3936"
+                bg, fg, tag = COLORS["danger_bg"], COLORS["danger"], "Peak"
+            border = f"2px solid {COLORS['accent_text']}" if h == cur_h else f"1px solid {COLORS['raised']}"
             now_tag = " (NOW)" if h == cur_h else ""
             tile.setText(f"{h:02d}:00{now_tag}\n{tag}")
             tile.setStyleSheet(
@@ -146,15 +146,15 @@ class HoursPage:
             )
 
         self.lbl_hrs_legend.setText(
-            f"<span style='color:#8CC490;font-weight:700;'>Best / Off-Peak:</span> {launcher._summarize_hour_ranges(best_h)} &nbsp;&nbsp;|&nbsp;&nbsp; "
-            f"<span style='color:#E3B65E;font-weight:700;'>Moderate:</span> {launcher._summarize_hour_ranges(mod_h)} &nbsp;&nbsp;|&nbsp;&nbsp; "
-            f"<span style='color:#EB7C70;font-weight:700;'>Peak (Avoid):</span> {launcher._summarize_hour_ranges(peak_h)}"
+            f"<span style='color:{COLORS['success']};font-weight:700;'>Best / Off-Peak:</span> {launcher._summarize_hour_ranges(best_h)} &nbsp;&nbsp;|&nbsp;&nbsp; "
+            f"<span style='color:{COLORS['warning']};font-weight:700;'>Moderate:</span> {launcher._summarize_hour_ranges(mod_h)} &nbsp;&nbsp;|&nbsp;&nbsp; "
+            f"<span style='color:{COLORS['danger']};font-weight:700;'>Peak (Avoid):</span> {launcher._summarize_hour_ranges(peak_h)}"
         )
 
     def action_hours_ping(self) -> None:
         s = launcher.load_settings()
         self.btn_hrs_ping.setEnabled(False)
-        self.lbl_hrs_ping.setText("<span style='color:#7EA6E0;'>Pinging...</span>")
+        self.lbl_hrs_ping.setText(f"<span style='color:{COLORS['accent_text']};'>Pinging...</span>")
         self.ping_thread = ApiPingThread(s)
         self.ping_thread.finished_ping.connect(self._on_hours_ping_done)
         self.ping_thread.start()
@@ -162,7 +162,7 @@ class HoursPage:
     def _on_hours_ping_done(self, ok: bool, msg: str, dt: float) -> None:
         self.btn_hrs_ping.setEnabled(True)
         if ok:
-            self.lbl_hrs_ping.setText(f"<span style='color:#8CC490;font-weight:700;'>Available now ({dt:.1f}s) — {msg}</span>")
+            self.lbl_hrs_ping.setText(f"<span style='color:{COLORS['success']};font-weight:700;'>Available now ({dt:.1f}s) — {msg}</span>")
         else:
-            self.lbl_hrs_ping.setText("<span style='color:#EB7C70;font-weight:700;'>Unavailable / Error</span>")
+            self.lbl_hrs_ping.setText(f"<span style='color:{COLORS['danger']};font-weight:700;'>Unavailable / Error</span>")
             show_structured_error(self, "Live Availability Ping", msg, open_logs_cb=self.open_developer_logs_tab)

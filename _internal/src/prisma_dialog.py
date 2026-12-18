@@ -13,6 +13,7 @@ from PySide6.QtWidgets import (
 
 import launcher
 import prisma_records as pr
+from gui.theme import COLORS
 
 
 def _open(path: Path) -> None:
@@ -91,11 +92,11 @@ class PrismaRecordsDialog(QDialog):
         r = self.data["retrieval"]
         ret = QLabel(
             f"Reports sought for retrieval: <b>{r['sought']}</b> &nbsp;·&nbsp; "
-            f"Retrieved: <b>{r['retrieved']}</b> <span style='color:#A6A29A;'>(open access {r['open_access']} · "
+            f"Retrieved: <b>{r['retrieved']}</b> <span style='color:{COLORS['text_muted']};'>(open access {r['open_access']} · "
             f"via CAPES / institution {r['capes']})</span> &nbsp;·&nbsp; "
-            f"Not retrieved: <b>{r['not_retrieved_total']}</b> <span style='color:#A6A29A;'>(no open copy "
+            f"Not retrieved: <b>{r['not_retrieved_total']}</b> <span style='color:{COLORS['text_muted']};'>(no open copy "
             f"{r['not_retrieved']} · skipped in the CAPES flow {r['skipped']})</span><br>"
-            "<span style='color:#A6A29A;'>Title/abstract screening and eligibility are not recorded here: take them "
+            f"<span style='color:{COLORS['text_muted']};'>Title/abstract screening and eligibility are not recorded here: take them "
             "from your screening tool (e.g. Rayyan) and from the <b>Screening</b> sheet of the extraction "
             "spreadsheet. <b>Export List</b> in Find Articles Online gives the status of every article.</span>")
         ret.setTextFormat(Qt.RichText)

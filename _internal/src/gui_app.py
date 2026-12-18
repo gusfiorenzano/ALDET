@@ -63,7 +63,7 @@ from gui.quota_popup import QuotaDropdown
 from gui import icons
 from gui.common import PAGE_ICONS
 from gui.theme import (
-    apply_dark_palette, build_app_icon, COLORS, DARK_STYLESHEET,
+    apply_theme, build_app_icon, COLORS,
     ICON_PNG_256, ICON_PNG_32,
 )
 
@@ -172,13 +172,13 @@ class MainWindow(
             tb_h.addWidget(logo_top)
 
         top_brand = QLabel("ALDET")
-        top_brand.setStyleSheet(f"font-weight: 600; color: {COLORS['text_strong']};")
+        top_brand.setObjectName("Brand")
         top_brand.setToolTip("Academic Literature Data Extractor")
         tb_h.addWidget(top_brand)
 
         self.lbl_top_version = QLabel(f"{launcher.APP_VERSION} {launcher.APP_RELEASE_STAGE.lower()}")
         self.lbl_top_version.setToolTip(f"ALDET {launcher.APP_VERSION_FULL}")
-        self.lbl_top_version.setStyleSheet(f"color: {COLORS['text_disabled']}; font-size: 12px;")
+        self.lbl_top_version.setObjectName("Muted")
         tb_h.addWidget(self.lbl_top_version)
 
         slash = QLabel("/")
@@ -296,7 +296,7 @@ class MainWindow(
         self.btn_footer_prev.clicked.connect(self._on_footer_prev)
         self.btn_footer_next = QPushButton("Next")
         self.btn_footer_next.setObjectName("PrimaryBtn")
-        self.btn_footer_next.setIcon(icons.icon("arrow_right", "#FFFFFF", 16))
+        self.btn_footer_next.setIcon(icons.icon("arrow_right", COLORS["on_primary"], 16))
         self.btn_footer_next.setLayoutDirection(Qt.RightToLeft)  # the arrow after the text
         self.btn_footer_next.setMinimumWidth(170)
         self.btn_footer_next.setToolTip("Next step (Alt+Right)")
@@ -375,11 +375,11 @@ class MainWindow(
         cur = self.stack.currentIndex() if hasattr(self, "stack") else -1
         for p_i, btn in self.nav_buttons.items():
             if p_i == cur:
-                btn.setIcon(icons.icon(PAGE_ICONS.get(p_i, "home"), COLORS["text_strong"], 17))
+                btn.setIcon(icons.icon(PAGE_ICONS.get(p_i, "home"), COLORS["accent"], 17))
             elif p_i in self._nav_done:
                 btn.setIcon(icons.icon("check_circle", COLORS["success"], 17))
             else:
-                btn.setIcon(icons.icon(PAGE_ICONS.get(p_i, "home"), COLORS["text_muted"], 17))
+                btn.setIcon(icons.icon(PAGE_ICONS.get(p_i, "home"), COLORS["text_subtle"], 17))
 
     def _update_footer_bar(self, idx: int) -> None:
         wf_pages = [p for p, _ in WORKFLOW_ORDER]
@@ -395,16 +395,16 @@ class MainWindow(
             if pos < len(WORKFLOW_ORDER) - 1:
                 nxt = WORKFLOW_ORDER[pos + 1][0]
                 self.btn_footer_next.setText(btn_text(f"Next: {step_name(nxt)}"))
-                self.btn_footer_next.setIcon(icons.icon("arrow_right", "#FFFFFF", 16))
+                self.btn_footer_next.setIcon(icons.icon("arrow_right", COLORS["on_primary"], 16))
             else:
                 self.btn_footer_next.setText("Open Results Folder")
-                self.btn_footer_next.setIcon(icons.icon("folder", "#FFFFFF", 16))
+                self.btn_footer_next.setIcon(icons.icon("folder", COLORS["on_primary"], 16))
         else:
             self.lbl_footer_step.setText("Tool")
             self.btn_footer_prev.setVisible(False)
             self.btn_footer_next.setVisible(True)
             self.btn_footer_next.setText("Back to Home")
-            self.btn_footer_next.setIcon(icons.icon("home", "#FFFFFF", 16))
+            self.btn_footer_next.setIcon(icons.icon("home", COLORS["on_primary"], 16))
 
     def _on_footer_prev(self) -> None:
         cur = self.stack.currentIndex()
@@ -441,11 +441,11 @@ class MainWindow(
         reset_str = clock_12h(reset_at)  # always within the next 24 hours
         tok_str = f"{tok_n / 1000.0:.1f}k tokens" if tok_n >= 1000 else f"{tok_n} tokens"
         if pct >= 95:
-            u_color = "#EB7C70"
+            u_color = COLORS["danger"]
         elif pct >= 75:
-            u_color = "#E3B65E"
+            u_color = COLORS["warning"]
         else:
-            u_color = "#7EA6E0"
+            u_color = COLORS["accent_text"]
         left_txt = "quota used up" if usage["exhausted"] else f"{left_n:,} requests left"
         per_art, arts_left = usage["requests_per_article"], usage["articles_left"]
         if arts_left is not None and not usage["exhausted"]:
@@ -457,7 +457,7 @@ class MainWindow(
                        "records or a bigger prompt need more.\n")
         else:
             art_tip = "Articles: the estimate of articles left appears once ALDET has extracted an article.\n"
-        backup_html = (f" <span style='color:#A6A29A;'>(backup · {html_escape(main['model'])} used up)</span>"
+        backup_html = (f" <span style='color:{COLORS['text_muted']};'>(backup · {html_escape(main['model'])} used up)</span>"
                        if on_backup else "")
         self.lbl_top_ai.setTextFormat(Qt.RichText)
         self.lbl_top_ai.setText(
@@ -675,16 +675,16 @@ def _build_launch_splash() -> QSplashScreen:
     dpr = screen.devicePixelRatio() if screen else 1.0
     pm = QPixmap(int(w * dpr), int(h * dpr))
     pm.setDevicePixelRatio(dpr)
-    pm.fill(QColor("#262624"))
+    pm.fill(QColor(COLORS["bg"]))
 
     p = QPainter(pm)
     p.setRenderHint(QPainter.RenderHint.Antialiasing)
     p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
-    p.setPen(QPen(QColor("#3A3936"), 1))
+    p.setPen(QPen(QColor(COLORS["raised"]), 1))
     p.drawRect(0, 0, w - 1, h - 1)
     grad = QLinearGradient(0, 0, w, 0)
-    grad.setColorAt(0.0, QColor("#3D6DB3"))
-    grad.setColorAt(1.0, QColor("#7EA6E0"))
+    grad.setColorAt(0.0, QColor(COLORS["primary"]))
+    grad.setColorAt(1.0, QColor(COLORS["accent_text"]))
     p.fillRect(0, 0, w, 3, grad)
 
     logo = QPixmap(str(ICON_PNG_256))
@@ -699,14 +699,14 @@ def _build_launch_splash() -> QSplashScreen:
         p.setPen(QColor(color))
         p.drawText(rect, int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter), txt)
 
-    _text(QRect(128, 40, w - 160, 48), "#FAF9F5", 36, QFont.Weight.Bold, "ALDET")
-    _text(QRect(128, 88, w - 160, 24), "#A6A29A", 15, QFont.Weight.Normal, "Academic Literature Data Extractor")
-    _text(QRect(128, 112, w - 160, 20), "#8DB4E8", 13, QFont.Weight.Bold, launcher.APP_RELEASE_LABEL)
-    _text(QRect(36, 184, w - 72, 26), "#D9D6CF", 15, QFont.Weight.Bold, "Starting ALDET\u2026")
-    p.fillRect(36, 246, w - 72, 4, QColor("#3A3936"))
+    _text(QRect(128, 40, w - 160, 48), COLORS["text_strong"], 36, QFont.Weight.Bold, "ALDET")
+    _text(QRect(128, 88, w - 160, 24), COLORS["text_muted"], 15, QFont.Weight.Normal, "Academic Literature Data Extractor")
+    _text(QRect(128, 112, w - 160, 20), COLORS["link"], 13, QFont.Weight.Bold, launcher.APP_RELEASE_LABEL)
+    _text(QRect(36, 184, w - 72, 26), COLORS["text"], 15, QFont.Weight.Bold, "Starting ALDET\u2026")
+    p.fillRect(36, 246, w - 72, 4, QColor(COLORS["raised"]))
     seg = QLinearGradient(36, 0, 36 + (w - 72) * 0.3, 0)
-    seg.setColorAt(0.0, QColor("#3D6DB3"))
-    seg.setColorAt(1.0, QColor("#7EA6E0"))
+    seg.setColorAt(0.0, QColor(COLORS["primary"]))
+    seg.setColorAt(1.0, QColor(COLORS["accent_text"]))
     p.fillRect(36, 246, int((w - 72) * 0.3), 4, seg)
     p.end()
     return QSplashScreen(pm)
@@ -721,8 +721,7 @@ def main() -> None:
     app.setApplicationName("aldet")
     app.setApplicationDisplayName("ALDET — Academic Literature Data Extractor")
     QGuiApplication.setDesktopFileName("aldet")
-    apply_dark_palette(app)
-    app.setStyleSheet(DARK_STYLESHEET)
+    apply_theme(app)  # light or dark, as the system is set: before any window is built
 
     instance_server = _claim_single_instance(app)
     if instance_server is None:

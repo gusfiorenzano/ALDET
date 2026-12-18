@@ -19,7 +19,7 @@ from gui.common import (
     _make_card, _open_local_path, _page_header, PAGE_OVERVIEW, PAGE_PROJECTS, polish_interaction,
     show_structured_error,
 )
-from gui.theme import SPACE
+from gui.theme import COLORS, SPACE
 
 
 class ProjectsPage:
@@ -127,9 +127,9 @@ class ProjectsPage:
         stats = launcher.projects.project_stats(cur)
         desc = html_escape(meta.get("description") or "")
         self.lbl_proj_current.setText(
-            f"<span style='font-size:20px;font-weight:700;color:#FAF9F5;'>{html_escape(meta.get('name', cur.name))}</span>"
-            + (f"<br><span style='color:#A6A29A;'>{desc}</span>" if desc else "")
-            + f"<br><span style='color:#A6A29A;'>{stats['articles']} article file(s) · {stats['processed']} processed · "
+            f"<span style='font-size:20px;font-weight:700;color:{COLORS['text_strong']};'>{html_escape(meta.get('name', cur.name))}</span>"
+            + (f"<br><span style='color:{COLORS['text_muted']};'>{desc}</span>" if desc else "")
+            + f"<br><span style='color:{COLORS['text_muted']};'>{stats['articles']} article file(s) · {stats['processed']} processed · "
             f"{stats['prompts']} prompt(s) · {stats['results']} workbook(s) · created "
             f"{self._fmt_project_date(meta.get('created'))}</span>"
         )
@@ -167,9 +167,9 @@ class ProjectsPage:
                         f = it.font()
                         f.setBold(True)
                         it.setFont(f)
-                        it.setForeground(QColor("#7EA6E0"))
+                        it.setForeground(QColor(COLORS["accent_text"]))
                 if m.get("archived"):
-                    it.setForeground(QColor("#A19D94"))
+                    it.setForeground(QColor(COLORS["text_subtle"]))
                 self.tbl_projects.setItem(row, col, it)
         if items:
             self.tbl_projects.selectRow(select_row)
@@ -222,7 +222,7 @@ class ProjectsPage:
         if show_copy_articles:
             v.addWidget(chk_articles)
         err = QLabel("")
-        err.setStyleSheet("color:#EB7C70;")
+        err.setObjectName("ErrorText")
         v.addWidget(err)
         btns = QHBoxLayout()
         btns.addStretch(1)

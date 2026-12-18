@@ -19,9 +19,9 @@ from gui.theme import COLORS, SPACE
 
 # Status pill of a Home row: text, text color, background.
 _STATE_PILL = {
-    "done": ("Done", COLORS["success"], COLORS["success_bg"]),
-    "todo": ("To do", COLORS["warning"], COLORS["warning_bg"]),
-    "optional": ("Optional", COLORS["text_muted"], COLORS["raised"]),
+    "done": ("Done", "success", "success_bg"),
+    "todo": ("To do", "warning", "warning_bg"),
+    "optional": ("Optional", "text_muted", "raised"),
 }
 
 
@@ -52,7 +52,7 @@ class HomePage:
         self.btn_ov_next = QPushButton("Continue")
         self.btn_ov_next.setObjectName("PrimaryBtn")
         self.btn_ov_next.setMinimumHeight(36)
-        self.btn_ov_next.setIcon(icons.icon("arrow_right", "#FFFFFF", 16))
+        self.btn_ov_next.setIcon(icons.icon("arrow_right", COLORS["on_primary"], 16))
         self.btn_ov_next.setLayoutDirection(Qt.RightToLeft)  # the arrow after the text
         self.btn_ov_next.clicked.connect(lambda: self.switch_page(self._ov_next_target_page))
         nb.addWidget(self.btn_ov_next)
@@ -116,6 +116,7 @@ class HomePage:
         """state: 'done', 'todo' or 'optional' (the row's status pill and the step list's icon)."""
         pill, lbl = self.ov_rows[page]
         text, fg, bg = _STATE_PILL[state]
+        fg, bg = COLORS[fg], COLORS[bg]
         pill.setText(text)
         pill.setStyleSheet(f"background-color: {bg}; color: {fg}; border-radius: 11px; padding: 0 10px;"
                            " font-size: 12px; font-weight: 600;")
@@ -197,11 +198,11 @@ class HomePage:
         desc = proj_meta.get("description") or ""
         self.lbl_ov_project.setText(
             f"<span style='color:{COLORS['text_muted']};font-size:12px;'>Project</span><br>"
-            f"<span style='font-family:Georgia,\"Noto Serif\",\"DejaVu Serif\",serif;font-size:24px;"
+            f"<span style='font-size:22px;font-weight:700;"
             f"color:{COLORS['text_strong']};'>{html_escape(proj_meta.get('name', ''))}</span>"
             + (f"<br><span style='color:{COLORS['text_muted']};'>{html_escape(desc[:200])}</span>" if desc else "")
         )
         self._ov_next_target_page = next_p
-        self.lbl_ov_next_desc.setText(f"<span style='color:{COLORS['accent']};font-weight:600;'>Next</span>"
+        self.lbl_ov_next_desc.setText(f"<span style='color:{COLORS['accent_text']};font-weight:600;'>Next</span>"
                                       f" &nbsp;{next_desc}")
         self.btn_ov_next.setText(btn_text(f"Go to {step_name(next_p)}"))

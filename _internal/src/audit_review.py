@@ -23,12 +23,14 @@ from PySide6.QtWidgets import (
 import aldet_shared
 from audit_session import STATUS_DIVERGENT, STATUS_PENDING, STATUS_VERIFIED, AuditRow, AuditSession
 from pdf_viewer import DocumentViewer
+from gui.theme import COLORS
 
 STATUS_ICON = {STATUS_VERIFIED: "✓", STATUS_DIVERGENT: "≠", STATUS_PENDING: "○"}
-STATUS_COLOR = {STATUS_VERIFIED: "#8CC490", STATUS_DIVERGENT: "#E3B65E", STATUS_PENDING: "#A6A29A"}
+# Colour token per review status (looked up when drawn: the appearance is chosen at start-up).
+STATUS_COLOR = {STATUS_VERIFIED: "success", STATUS_DIVERGENT: "warning", STATUS_PENDING: "text_muted"}
 CHANGED_BG = QColor(251, 191, 36, 60)
-SUPPLEMENT_COLOR = QColor("#C4A7E7")   # "Found in" a supplement: stands out from the main article
-ARTICLE_COLOR = QColor("#9DB8E0")
+SUPPLEMENT_COLOR = "purple"   # "Found in" a supplement: stands out from the main article
+ARTICLE_COLOR = "link"
 FILTERS = ("All rows", "Still to audit", "Audited")
 COL_NAME, COL_VALUE, COL_WHERE, COL_NOTE = range(4)
 # Saving rewrites the whole workbook, which competes with the article viewer for the CPU, so it
@@ -291,7 +293,7 @@ class AuditReviewDialog(QDialog):
         for r in self._visible_rows():
             it = QListWidgetItem(self._row_label(r))
             it.setData(Qt.UserRole, r.sheet_row)
-            it.setForeground(QColor(STATUS_COLOR.get(r.status, "#A6A29A")))
+            it.setForeground(QColor(COLORS[STATUS_COLOR.get(r.status, "text_muted")]))
             self.lst_rows.addItem(it)
         self.lst_rows.blockSignals(False)
         if cur is not None:
@@ -313,14 +315,14 @@ class AuditReviewDialog(QDialog):
             it = self.lst_rows.item(i)
             if it.data(Qt.UserRole) == r.sheet_row:
                 it.setText(self._row_label(r))
-                it.setForeground(QColor(STATUS_COLOR.get(r.status, "#A6A29A")))
+                it.setForeground(QColor(COLORS[STATUS_COLOR.get(r.status, "text_muted")]))
         self._update_progress()
 
     def _update_progress(self) -> None:
         done, total = self.session.progress()
         div = sum(1 for r in self.session.rows if r.status == STATUS_DIVERGENT)
         self.lbl_progress.setText(f"<b>{done} of {total}</b> audited · {div} with corrections "
-                                  "<span style='color:#A6A29A;'>ⓘ</span>")
+                                  f"<span style='color:{COLORS['text_muted']};'>ⓘ</span>")
 
     def _on_row_selected(self, item: Optional[QListWidgetItem], _prev=None) -> None:
         if item is None:
@@ -411,7 +413,7 @@ class AuditReviewDialog(QDialog):
             where.setToolTip(tip)
             where.setData(Qt.UserRole, idx)
             if label:
-                where.setForeground(ARTICLE_COLOR if label.startswith("Article") else SUPPLEMENT_COLOR)
+                where.setForeground(QColor(COLORS[ARTICLE_COLOR if label.startswith("Article") else SUPPLEMENT_COLOR]))
             note = QTableWidgetItem(r.notes.get(c, ""))
             self.tbl.setItem(i, COL_NAME, name)
             self.tbl.setItem(i, COL_VALUE, val)
@@ -523,7 +525,7 @@ class AuditReviewDialog(QDialog):
         if sum(1 for r in self.session.rows if r.dirty) >= SAVE_AFTER_ROWS:
             self._request_save()
             return
-        self.lbl_saved.setText("<span style='color:#A6A29A;'>● Saving when you pause…</span>")
+        self.lbl_saved.setText(f"<span style='color:{COLORS['text_muted']};'>● Saving when you pause…</span>")
         self._idle_timer.start()
 
     def _request_save(self) -> None:
@@ -535,7 +537,7 @@ class AuditReviewDialog(QDialog):
         changes = self.session.take_changes()
         if not changes:
             return
-        self.lbl_saved.setText("<span style='color:#A6A29A;'>Saving…</span>")
+        self.lbl_saved.setText(f"<span style='color:{COLORS['text_muted']};'>Saving…</span>")
         t = _SaveThread(self.session, changes)
         t.finished.connect(lambda t=t: self._on_saved(t))
         self._save_thread = t
@@ -543,11 +545,11 @@ class AuditReviewDialog(QDialog):
 
     def _on_saved(self, t: _SaveThread) -> None:
         if t.error is None:
-            self.lbl_saved.setText("<span style='color:#8CC490;'>✓ Saved</span>")
+            self.lbl_saved.setText(f"<span style='color:{COLORS['success']};'>✓ Saved</span>")
             self._save_warned = False
         else:
             self.session.restore_changes(t.changes)
-            self.lbl_saved.setText("<span style='color:#EB7C70;font-weight:700;'>Not saved</span>")
+            self.lbl_saved.setText(f"<span style='color:{COLORS['danger']};font-weight:700;'>Not saved</span>")
             if not self._save_warned:  # one warning, not one per row
                 self._save_warned = True
                 self._warn_save_failed(t.error)

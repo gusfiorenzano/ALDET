@@ -32,6 +32,7 @@ from PySide6.QtWidgets import (
     QComboBox, QHBoxLayout, QLabel, QLineEdit, QMenu, QScrollArea, QSpinBox, QStackedWidget, QTextBrowser,
     QToolButton, QVBoxLayout, QWidget,
 )
+from gui.theme import COLORS
 
 try:
     import pypdfium2 as pdfium
@@ -176,7 +177,7 @@ class _PdfPages(QWidget):
         v = self.viewer
         p = QPainter(self)
         area = QRectF(event.rect())
-        p.fillRect(event.rect(), QColor("#3A3936"))
+        p.fillRect(event.rect(), QColor(COLORS["raised"]))
         if v.doc is None:
             p.end()
             return
@@ -442,7 +443,7 @@ class DocumentViewer(QWidget):
     def _start_conversion(self, src: Path, target: Path) -> None:
         """Converts an office file to PDF with LibreOffice in its own process (once; then cached)."""
         self._show_message(f"Preparing <b>{html.escape(src.name)}</b> with its original layout…<br>"
-                           "<span style='color:#A6A29A;'>Only the first time this file is opened.</span>")
+                           f"<span style='color:{COLORS['text_muted']};'>Only the first time this file is opened.</span>")
         self.cache_dir.mkdir(parents=True, exist_ok=True)
         work = Path(tempfile.mkdtemp(prefix="aldet_conv_"))
         shutil.copy2(src, work / ("input" + src.suffix.lower()))
