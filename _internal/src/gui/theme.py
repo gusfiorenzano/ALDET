@@ -147,13 +147,17 @@ QPlainTextEdit:focus, QTextEdit:focus { border: 1px solid $accent; }
 QLineEdit:disabled, QComboBox:disabled, QSpinBox:disabled, QDoubleSpinBox:disabled {
     color: $text_disabled; border-color: $border;
 }
-QComboBox { padding-right: 28px; }
+/* combobox-popup: 0 opens a plain list below the box. Fusion's default menu-style popup is drawn
+   over the current item, and on Windows with display scaling (125%, 150%) its height comes out
+   too short, cutting entries off behind a scroll arrow. */
+QComboBox { padding-right: 28px; combobox-popup: 0; }
 QComboBox::drop-down { subcontrol-origin: padding; subcontrol-position: center right; width: 26px; border: none; }
 QComboBox::down-arrow { image: url("$chevron_down"); width: 12px; height: 12px; }
 QComboBox QAbstractItemView {
     background-color: $surface_alt; color: $text_strong; border: 1px solid $border_control;
     selection-background-color: $accent_bg; selection-color: #FFFFFF; outline: 0;
 }
+QComboBox QAbstractItemView::item { min-height: 24px; padding: 2px 8px; }
 QSpinBox, QDoubleSpinBox, QDateTimeEdit { padding-right: 24px; }
 QSpinBox::up-button, QDoubleSpinBox::up-button, QDateTimeEdit::up-button {
     subcontrol-origin: border; subcontrol-position: top right; width: 22px; border: none;
