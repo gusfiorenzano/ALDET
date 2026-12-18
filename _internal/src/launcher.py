@@ -10,6 +10,7 @@ or _internal/bin/START_ALDET.sh (Linux).
 """
 
 import datetime
+import hashlib
 import json
 import os
 import re
@@ -17,9 +18,10 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+import api_usage
 import app_paths
 import projects
-from aldet_shared import ALL_AUDIT_COLUMNS, add_audit_sheet, read_docx_xml_safely, redact_secrets
+from aldet_shared import ALL_AUDIT_COLUMNS, add_audit_sheet, gemini_model_ids, read_docx_xml_safely, redact_secrets
 
 
 def _is_within_dir(target: Path, root: Path) -> bool:
@@ -37,7 +39,7 @@ BASE_DIR = app_paths.BASE_DIR          # ALDET data folder: Projects/, .env
 # App-wide files (shared by every project)
 GLOBAL_STATE_DIR = INTERNAL_DIR / "state"
 GLOBAL_SETTINGS_FILE = GLOBAL_STATE_DIR / "extractor_settings.json"  # defaults for new projects
-DEFAULT_STATE_FILE = GLOBAL_STATE_DIR / "extraction_state.json"      # auxiliary API usage counter
+DEFAULT_STATE_FILE = GLOBAL_STATE_DIR / "extraction_state.json"      # resume count when no prompt is given
 ENV_FILE = BASE_DIR / ".env"
 
 # Active-project folders. They are only placeholders until set_active_project() /
@@ -108,7 +110,7 @@ GLOBAL_STATE_DIR.mkdir(parents=True, exist_ok=True)
 # Update APP_VERSION_NUMBER and APP_RELEASE_STAGE as ALDET evolves.
 # Standard stages: "Alpha" | "Beta" | "RC" | "Stable"
 # ==============================================================================
-APP_VERSION_NUMBER = "2.11.1"
+APP_VERSION_NUMBER = "2.13.2"
 APP_RELEASE_STAGE = "Beta"
 APP_VERSION = f"v{APP_VERSION_NUMBER}"
 APP_RELEASE_LABEL = f"v{APP_VERSION_NUMBER} · {APP_RELEASE_STAGE}"
@@ -125,27 +127,31 @@ PROVIDERS: Dict[str, Dict[str, Any]] = {
         "env_key": "GEMINI_API_KEY",
         "key_url": "https://aistudio.google.com/apikey",
         "models": [
-            ("gemini-4-neon",         "Gemini 4 Neon - fast frontier intelligence for science & extraction (Recommended)"),
-            ("gemini-3.5-flash-lite", "Gemini 3.5 Flash-Lite - ultra-fast & highest Free Tier quota (Best for Free Tier)"),
+            ("gemini-4-neon",         "Gemini 4 Neon - fast frontier intelligence for science & extraction (Recommended on paid plans; little or no free quota)"),
+            ("gemini-3.5-flash-lite", "Gemini 3.5 Flash-Lite - ultra-fast (limited access: only some keys can use it)"),
             ("gemini-3.1-flash-lite", "Gemini 3.1 Flash-Lite - separate Free Tier quota (great fallback)"),
-            ("gemini-3.8-flash",      "Gemini 3.8 Flash - strongest Flash reasoning, separate daily quota"),
+            ("gemini-3.8-flash",      "Gemini 3.8 Flash - strongest Flash reasoning, separate daily quota (Best for Free Tier)"),
             ("gemini-3.6-flash",      "Gemini 3.6 Flash - previous-gen Flash, separate daily quota (great fallback)"),
             ("gemini-4-hydrogen",     "Gemini 4 Hydrogen - fast multimodal workhorse, separate daily quota"),
             ("gemini-4-carbon",       "Gemini 4 Carbon - deepest scientific reasoning for complex studies (1M context)"),
         ],
+        # Strongest first (as extractor.config.MODEL_STRENGTH_ORDER): when the main model's daily quota
+        # runs out, the next articles go to the best model that still has quota, not the weakest.
+        # Same order as GEMINI_FREE_EXTRACTION_SETUP (see there why).
         "free_fallback_chain": [
-            "gemini-3.5-flash-lite",
-            "gemini-3.1-flash-lite",
             "gemini-3.8-flash",
             "gemini-3.6-flash",
             "gemini-4-hydrogen",
-            "gemini-4-neon",
+            "gemini-3.5-flash-lite",
+            "gemini-3.1-flash-lite",
         ],
         "plans": {
             "free": {
                 "label": "Free Tier (conservative safe caps)",
                 "rates": {
-                    "gemini-4-neon":         {"rpm": 6, "tpm": 180000, "rpd": 450},
+                    # Neon: little or no free quota (the first requests already hit it). The real limit,
+                    # when Gemini names it in the quota error, replaces this guess in the badge.
+                    "gemini-4-neon":         {"rpm": 2, "tpm": 120000, "rpd": 20},
                     "gemini-3.5-flash-lite": {"rpm": 6, "tpm": 180000, "rpd": 450},
                     "gemini-3.1-flash-lite": {"rpm": 6, "tpm": 180000, "rpd": 450},
                     "gemini-3.8-flash":      {"rpm": 6, "tpm": 180000, "rpd": 350},
@@ -331,16 +337,17 @@ def save_api_key_to_env(provider: str, api_key: str) -> None:
 
 
 def load_settings() -> Dict[str, Any]:
+    # A new installation starts with the free Gemini setup (most new users have a free key).
     default_settings = {
         "provider": "gemini",
-        "model": "gemini-4-neon",
-        "fallback_models": [],
+        "model": GEMINI_FREE_EXTRACTION_SETUP[0],
+        "fallback_models": list(GEMINI_FREE_EXTRACTION_SETUP[1:]),
         "base_url": "",
         "plan": "free",
         "plan_label": "Free Tier (conservative safe caps)",
         "rpm": 6,
         "tpm": 180000,
-        "rpd": 450,
+        "rpd": 350,
     }
     for candidate in (SETTINGS_FILE, GLOBAL_SETTINGS_FILE):
         if candidate.exists():
@@ -420,101 +427,6 @@ def count_cached_article_extractions() -> int:
     """Articles whose AI extraction this project keeps (any prompt, any spreadsheet)."""
     d = STATE_DIR / ".article_cache"
     return sum(1 for f in d.glob("*.json") if f.is_file()) if d.is_dir() else 0
-
-
-# Requests the extractor makes per article (see extractor/engine.py): record list, completeness
-# check, records RECORDS_PER_CALL at a time, Evidence EVIDENCE_PER_CALL records at a time, and
-# about one schema correction every few articles.
-EST_RECORDS_PER_CALL = 8
-EST_EVIDENCE_PER_CALL = 5
-EST_DEFAULT_RECORDS = 10
-EST_TOKENS_PER_ARTICLE = 25000  # article + supplements + prompt sent with each request (typical)
-
-
-def plan_rates(provider: str, plan: str, model: str) -> Dict[str, int]:
-    """RPM/TPM/RPD of a model on a plan (the plan's default when the model has no own entry)."""
-    plans = PROVIDERS.get(provider, {}).get("plans", {})
-    rates = plans.get(plan, {}).get("rates") or {}
-    r = rates.get(model) or rates.get("_default") or {"rpm": 6, "tpm": 180000, "rpd": 450}
-    return {"rpm": int(r["rpm"]), "tpm": int(r["tpm"]), "rpd": int(r["rpd"])}
-
-
-def average_records_per_article() -> Tuple[float, int]:
-    """(average records per included article, articles counted) from this project's spreadsheets in
-    Results/, or (EST_DEFAULT_RECORDS, 0) when nothing was extracted yet."""
-    total, n = 0, 0
-    try:
-        import openpyxl
-        for x in sorted(RESULTS_DIR.glob("*.xlsx"))[-5:]:
-            try:
-                wb = openpyxl.load_workbook(x, read_only=True)
-            except Exception:
-                continue
-            try:
-                if "Screening" not in wb.sheetnames:
-                    continue
-                rows = wb["Screening"].iter_rows(values_only=True)
-                hdr = list(next(rows, []) or [])
-                if "Records_Extracted" not in hdr:
-                    continue
-                ri = hdr.index("Records_Extracted")
-                ti = hdr.index("Document_Type") if "Document_Type" in hdr else None
-                ci = hdr.index("Screening_Category") if "Screening_Category" in hdr else None
-                for r in rows:
-                    if ti is not None and "supplementary" in str(r[ti] or "").lower():
-                        continue
-                    if ci is not None and str(r[ci] or "").strip().lower() != "included":
-                        continue
-                    try:
-                        total += int(float(r[ri]))
-                        n += 1
-                    except (TypeError, ValueError):
-                        continue
-            finally:
-                wb.close()
-    except ImportError:
-        pass
-    return ((total / n) if n else float(EST_DEFAULT_RECORDS)), n
-
-
-EST_PLAN_REQUESTS = 2  # record list + completeness check (the requests a --plan-model answers)
-
-
-def _days_for(requests: int, rpd: int, left_today: int) -> int:
-    import math
-    if requests <= 0:
-        return 0
-    return 1 if requests <= left_today else 1 + math.ceil((requests - left_today) / max(1, rpd))
-
-
-def estimate_extraction_cost(provider: str, plan: str, models: List[str], articles: int,
-                             avg_records: float, used_today: int = 0, plan_model: str = "") -> List[Dict[str, Any]]:
-    """Requests, tokens and time an extraction needs with each model (estimates, shown before a run).
-    With plan_model, that model answers the record list and completeness check of every article
-    (its own daily quota) and each listed model the rest; days are those of the slower of the two."""
-    import math
-    r = max(1.0, float(avg_records))
-    per_article = 2 + math.ceil(r / EST_RECORDS_PER_CALL) + math.ceil(r / EST_EVIDENCE_PER_CALL) + 0.3
-    n = max(0, articles)
-    requests = int(math.ceil(per_article * n))
-    tokens = requests * EST_TOKENS_PER_ARTICLE
-    out = []
-    for m in models:
-        rt = plan_rates(provider, plan, m)
-        left_today = max(0, rt["rpd"] - int(used_today))
-        split = bool(plan_model) and plan_model != m
-        plan_req = EST_PLAN_REQUESTS * n if split else 0
-        main_req = requests - plan_req
-        days = _days_for(main_req, rt["rpd"], left_today)
-        minutes = max(main_req / max(1, rt["rpm"]), main_req * EST_TOKENS_PER_ARTICLE / max(1, rt["tpm"]))
-        if split:
-            pr = plan_rates(provider, plan, plan_model)
-            days = max(days, _days_for(plan_req, pr["rpd"], pr["rpd"]))
-            minutes = max(minutes, plan_req / max(1, pr["rpm"]))
-        out.append({"model": m, "requests": requests, "tokens": tokens, "per_article": round(per_article, 1),
-                    "rpd": rt["rpd"], "rpm": rt["rpm"], "days": max(1, days), "minutes": int(math.ceil(minutes)),
-                    "rates": rt, "plan_requests": plan_req, "main_requests": main_req})
-    return out
 
 
 def articles_in_output(xlsx_path: Path) -> Dict[str, str]:
@@ -650,51 +562,52 @@ def get_failed_count(failed_path: Path) -> int:
         return 0
 
 
-def record_auxiliary_api_usage(tokens_est: int = 4) -> None:
-    """Tracks lightweight auxiliary API calls (such as connection pings) in today's usage counter."""
-    today_str = datetime.date.today().isoformat()
-    GLOBAL_STATE_DIR.mkdir(parents=True, exist_ok=True)
-    data: Dict[str, Any] = {"date": today_str, "requests_today": 0, "tokens_today": 0, "processed_files": {}}
-    if DEFAULT_STATE_FILE.exists():
-        try:
-            loaded = json.loads(DEFAULT_STATE_FILE.read_text(encoding="utf-8"))
-            if loaded.get("date") == today_str:
-                data.update(loaded)
-        except Exception:
-            pass
-    data["requests_today"] = int(data.get("requests_today", 0)) + 1
-    data["tokens_today"] = int(data.get("tokens_today", 0)) + max(0, int(tokens_est))
-    projects._write_json(DEFAULT_STATE_FILE, data)
-
-
 def get_today_api_usage_summary(settings: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-    """Aggregates today's API requests and tokens across ALDET state files of ALL projects
-    (provider quotas belong to the API key, not to a project)."""
+    """Today's API use of the current provider, model and key, and what is left until the provider's
+    daily reset (api_usage: ALDET's own count, with the limit the provider names once the quota runs out)."""
     cfg = settings or load_settings()
-    rpd_limit = max(1, int(cfg.get("rpd", 450) or 450))
-    today_str = datetime.date.today().isoformat()
-    req_today = 0
-    tok_today = 0
-    state_files: List[Path] = [DEFAULT_STATE_FILE] if DEFAULT_STATE_FILE.exists() else []
-    for st_dir in [GLOBAL_STATE_DIR, *projects.all_state_dirs()]:
-        if st_dir.exists():
-            state_files.extend(st_dir.glob("state_*.json"))
-    if state_files:
-        for st_file in state_files:
-            try:
-                data = json.loads(st_file.read_text(encoding="utf-8"))
-                if data.get("date") == today_str:
-                    req_today += int(data.get("requests_today", 0) or 0)
-                    tok_today += int(data.get("tokens_today", 0) or 0)
-            except Exception:
-                continue
-    pct = min(100.0, (req_today / float(rpd_limit)) * 100.0)
-    return {
-        "requests_today": req_today,
-        "rpd_limit": rpd_limit,
-        "tokens_today": tok_today,
-        "pct": pct,
-    }
+    provider = str(cfg.get("provider") or "gemini")
+    return api_usage.summary(provider, str(cfg.get("model") or ""), _api_key_for({**cfg, "provider": provider}),
+                             int(cfg.get("rpd", 450) or 450))
+
+
+def model_daily_limit(settings: Dict[str, Any], model: str) -> int:
+    """Requests per day of a model: the RPD in AI & API Key for the main model, the plan's preset
+    for a backup model (it has its own daily quota)."""
+    rpd = int(settings.get("rpd", 450) or 450)
+    if not model or model == settings.get("model"):
+        return rpd
+    plan = PROVIDERS.get(str(settings.get("provider") or ""), {}).get("plans", {}).get(settings.get("plan"))
+    rates = (plan or {}).get("rates") or {}
+    preset = rates.get(model) or rates.get("_default")
+    return int(preset["rpd"]) if preset else rpd
+
+
+def get_models_api_usage(settings: Optional[Dict[str, Any]] = None) -> List[Dict[str, Any]]:
+    """Today's API use of every model an extraction uses (main, backups, record-list model), in the
+    order the extractor tries them. "active": the model the next article goes to, the first one whose
+    daily quota is not used up (the main model when all are)."""
+    cfg = settings or load_settings()
+    provider = str(cfg.get("provider") or "gemini")
+    key = _api_key_for({**cfg, "provider": provider})
+    rpd = int(cfg.get("rpd", 450) or 450)
+    main = str(cfg.get("model") or "")
+    roles: List[Tuple[str, str]] = [(main, "main")]
+    for m in cfg.get("fallback_models", []) or []:
+        if m and m not in [r[0] for r in roles]:
+            roles.append((str(m), "backup"))
+    plan_model = str(cfg.get("plan_model") or "")
+    if plan_model and plan_model not in [r[0] for r in roles]:
+        roles.append((plan_model, "record list"))
+    out = []
+    for m, role in roles:
+        limit = int((cfg.get("plan_rates") or {}).get("rpd") or 0) if role == "record list" else model_daily_limit(cfg, m)
+        out.append({"model": m, "role": role, **api_usage.summary(provider, m, key, rpd, default_limit=limit)})
+    extraction = [u for u in out if u["role"] != "record list"]
+    active = next((u for u in extraction if not u["exhausted"]), extraction[0])
+    for u in out:
+        u["active"] = u is active
+    return out
 
 
 def _api_key_for(settings: Dict[str, Any]) -> str:
@@ -757,10 +670,57 @@ def ask_ai(settings: Dict[str, Any], prompt: str, max_tokens: Optional[int] = No
         r.raise_for_status()
         choices = r.json().get("choices") or [{}]
         text = (choices[0].get("message") or {}).get("content") or ""
-    record_auxiliary_api_usage(tokens_est=max(4, len(prompt) // 4 + len(text) // 4))
+    api_usage.record(provider, model, api_key, 1, max(4, len(prompt) // 4 + len(text) // 4))
     if not text.strip():
         raise RuntimeError(f"{PROVIDERS[provider]['name']} ({model}) returned an empty answer.")
     return text
+
+
+_KEY_MODELS: Dict[Tuple[str, str], set] = {}
+
+
+def models_for_key(provider: str, api_key: str, refresh: bool = False) -> Optional[set]:
+    """Model IDs this API key can use, from the provider's model list (Gemini only for now), or None
+    when unknown. Kept in memory per key, so the interface asks the provider once per session."""
+    if provider != "gemini" or not api_key:
+        return None
+    ck = (provider, hashlib.sha256(api_key.encode("utf-8")).hexdigest()[:16])
+    if refresh or ck not in _KEY_MODELS:
+        ids = gemini_model_ids(api_key)
+        if not ids:
+            return _KEY_MODELS.get(ck)
+        _KEY_MODELS[ck] = ids
+    return _KEY_MODELS[ck]
+
+
+# Free Gemini API: the ready-made setup for extracting articles ("Best Setup for the Free API"), best
+# model first, free-plan models only. Main model: Gemini 3.8 Flash, the strongest reader with a real
+# free daily quota; its answers finish well within the request time limit. Backups, each with its own
+# daily quota so a long run keeps going: 3.6 Flash, then Hydrogen (strong, but its free answers can run
+# past the time limit), then the Flash-Lite models (weakest readers, largest margin).
+# Left out: Gemini 4 Neon (on free keys its quota runs out at the first request: none or almost none
+# is free) and Carbon (about 50 free requests a day, too few for an extraction). Nothing is tested
+# when the setup is applied: the extraction skips a model the key cannot use, or whose plan has no
+# quota for it, at its first refusal, and a model whose daily quota is used up until the reset.
+GEMINI_FREE_EXTRACTION_SETUP = [
+    "gemini-3.8-flash",
+    "gemini-3.6-flash",
+    "gemini-4-hydrogen",
+    "gemini-3.5-flash-lite",
+    "gemini-3.1-flash-lite",
+]
+
+
+def free_gemini_setup() -> Dict[str, Any]:
+    """The ready-made settings for extracting on the free Gemini API (no request is sent)."""
+    rates = PROVIDERS["gemini"]["plans"]["free"]["rates"]
+    main = GEMINI_FREE_EXTRACTION_SETUP[0]
+    return {
+        "model": main,
+        "fallback_models": GEMINI_FREE_EXTRACTION_SETUP[1:],
+        "plan": "free",
+        "rates": dict(rates.get(main) or rates["_default"]),
+    }
 
 
 def test_api_connection(settings: Dict[str, Any]) -> bool:
@@ -773,10 +733,25 @@ def test_api_connection(settings: Dict[str, Any]) -> bool:
     try:
         ask_ai(settings, "OK", max_tokens=16, timeout=20)
         print(f"  [Connection OK] Successfully connected to {PROVIDERS[provider]['name']} -> {model}!")
+        _print_unavailable_models(settings)
         return True
     except Exception as e:
         print(f"  [Connection Failed] Could not reach {model}: {redact_secrets(str(e))[:220]}")
+        _print_unavailable_models(settings)
         return False
+
+
+def _print_unavailable_models(settings: Dict[str, Any]) -> None:
+    """Names the chosen models (main and backups) this key cannot use, from the provider's list."""
+    ids = models_for_key(settings["provider"], _api_key_for(settings), refresh=True)
+    if not ids:
+        return
+    chosen = [settings["model"]] + list(settings.get("fallback_models") or [])
+    missing = [m for m in dict.fromkeys(chosen) if m and m not in ids]
+    if missing:
+        print(f"  [Not available to this key] {', '.join(missing)} (the extraction skips them).")
+    else:
+        print("  [Models] Main and backup models are all available to this key.")
 
 
 def find_existing_prompts() -> List[Tuple[Path, str, str]]:

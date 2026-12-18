@@ -158,12 +158,12 @@ class DesignerPage:
         cl.setSpacing(8)
 
         badge = (
-            " &nbsp;<span style='font-size:12px; color:#34D399; font-weight:600;'>OPTIONAL — the defaults work; "
+            f" &nbsp;<span style='font-size:12px; color:{COLORS['success']}; font-weight:600;'>OPTIONAL — the defaults work; "
             "skip it with Next Step if you are unsure</span>" if optional else ""
         )
         hdr = QLabel(f"{step_num}. {html_escape(title)}{badge}")
         hdr.setTextFormat(Qt.RichText)
-        hdr.setStyleSheet("font-size: 15px; font-weight: 700; color: #22D3EE;")
+        hdr.setObjectName("SectionHeader")
         hdr.setWordWrap(True)
         d_lbl = QLabel(desc)
         d_lbl.setTextFormat(Qt.RichText)
@@ -227,7 +227,7 @@ class DesignerPage:
             2, "What information do you want from each article?",
             "Each line below becomes <b>one column of your Excel table</b>. Write the column name (with the unit in "
             "parentheses) and, in plain words, what the AI should write there. The AI fills only these columns. "
-            "<span style='color:#94A3B8;'>Title, authors, year, DOI and IDs are added automatically: no need to list them.</span>",
+            f"<span style='color:{COLORS['text_muted']};'>Title, authors, year, DOI and IDs are added automatically: no need to list them.</span>",
             ["Temperature (°C)  →  The temperature of the test, as a single number.",
              "Country  →  The country where the data were collected, exactly as written in the article."],
         )
@@ -375,6 +375,10 @@ class DesignerPage:
             "no outside knowledge)."
         )
         self.inp_confusable = self._lines_box("Measurement A vs. measurement B (e.g. baseline value vs. follow-up value)")
+        self.inp_locations = self._lines_box(
+            "One line per group of columns, e.g. Results: droplet size tables, microscopy figures and vial photos. "
+            "Sample: Methods, section 'Materials'."
+        )
         self.inp_domain_rules = self._lines_box(
             "e.g. Treatment failure = relapse or death within 12 months; loss to follow-up is not failure."
         )
@@ -407,6 +411,7 @@ class DesignerPage:
         for label, box in (
             ("Never assume (e.g. 'room temperature' does not mean 25 °C):", self.inp_assumptions),
             ("Measurements that must never be mixed up:", self.inp_confusable),
+            ("Where the article usually reports each group of columns:", self.inp_locations),
             ("Definitions of your field (e.g. what counts as a failure):", self.inp_domain_rules),
             ("Other common mistakes to avoid:", self.inp_pitfalls),
         ):
@@ -417,7 +422,8 @@ class DesignerPage:
         ml.addWidget(self.tbl_derived)
         ml.addWidget(QLabel("A worked example (a tricky sentence and the values you expect):"))
         ml.addWidget(self.inp_fewshot)
-        for box in (self.inp_assumptions, self.inp_confusable, self.inp_domain_rules, self.inp_pitfalls, self.inp_fewshot):
+        for box in (self.inp_assumptions, self.inp_confusable, self.inp_locations, self.inp_domain_rules,
+                    self.inp_pitfalls, self.inp_fewshot):
             box.setMinimumHeight(74)
             box.setMaximumHeight(120)
         self.tbl_derived.setMinimumHeight(110)
@@ -488,14 +494,14 @@ class DesignerPage:
         f2.addRow("When the article contradicts itself:", self.cmb_conflict)
         al.addLayout(f2)
         nxt = QLabel(
-            "<b style='color:#FBBF24;'>After saving — the best way to get good results:</b><br>"
+            f"<b style='color:{COLORS['warning']};'>After saving — the best way to get good results:</b><br>"
             "<b>1.</b> Run a small test (pilot) on 5–10 articles first.<br>"
             "<b>2.</b> Check the results in step 08 (Audit sheet and <b>Column Accuracy</b>).<br>"
             "<b>3.</b> Come back here, make the instructions of the weakest columns clearer, and save again."
         )
         nxt.setTextFormat(Qt.RichText)
         nxt.setWordWrap(True)
-        nxt.setStyleSheet("background-color: #1E293B; border: 1px solid #334155; border-radius: 8px; padding: 10px;")
+        nxt.setObjectName("NoteBox")
         l.addWidget(nxt)
         l.addStretch(1)
         self.wiz_stack.addWidget(_wrap_vertical_scroll(w))
@@ -643,11 +649,11 @@ class DesignerPage:
         self.btn_rem_cols.setText(f"Remove Checked ({n})" if n else "Remove Checked")
         if hasattr(self, "lbl_cols_count"):
             txt = (f"{total} column(s) · click a cell and type to edit" if total else
-                   "<span style='color:#FBBF24;'>No columns yet.</span> Click <b>+ Add Column</b> and write your "
+                   f"<span style='color:{COLORS['warning']};'>No columns yet.</span> Click <b>+ Add Column</b> and write your "
                    "first one, like the examples above.")
             adv = self._cols_with_advanced_settings()
             if adv and hasattr(self, "chk_cols_advanced") and not self.chk_cols_advanced.isChecked():
-                txt += f" · <span style='color:#FBBF24;'>{adv} with advanced settings (hidden)</span>"
+                txt += f" · <span style='color:{COLORS['warning']};'>{adv} with advanced settings (hidden)</span>"
             self.lbl_cols_count.setText(txt)
 
     def _on_col_item_changed(self, item: QTableWidgetItem) -> None:
@@ -703,7 +709,7 @@ class DesignerPage:
         self.btn_wiz_prev.setEnabled(idx > 0)
         self.btn_wiz_next.setEnabled(idx < last)  # saving lives only in the top bar
         if idx == last:
-            self.lbl_wiz_pos.setText("<b style='color:#FBBF24;'>Last step.</b> Click <b>Save Prompt</b> to finish.")
+            self.lbl_wiz_pos.setText(f"<b style='color:{COLORS['warning']};'>Last step.</b> Click <b>Save Prompt</b> to finish.")
         else:
             self.lbl_wiz_pos.setText(f"Step {idx + 1} of {len(self.WIZ_STEPS)} · {self.WIZ_STEPS[idx].split(' ', 1)[1]}")
         self.btn_wiz_save.setProperty("attention", "true" if idx == last else "false")
@@ -748,10 +754,10 @@ class DesignerPage:
 
     def _refresh_wizard_save_status(self) -> None:
         if self._wizard_is_dirty():
-            self.lbl_wiz_saved.setText("<span style='color:#FBBF24;font-weight:700;'>● Unsaved changes</span>")
+            self.lbl_wiz_saved.setText(f"<span style='color:{COLORS['warning']};font-weight:700;'>● Unsaved changes</span>")
             self.lbl_wiz_saved.setToolTip("Your answers are not saved yet. Click Save Prompt.")
         elif self._wiz_saved_name:
-            self.lbl_wiz_saved.setText("<span style='color:#34D399;font-weight:700;'>✓ Saved</span>")
+            self.lbl_wiz_saved.setText(f"<span style='color:{COLORS['success']};font-weight:700;'>✓ Saved</span>")
             self.lbl_wiz_saved.setToolTip(f"Saved as Prompts/{self._wiz_saved_name}")
         else:
             self.lbl_wiz_saved.setText("")
@@ -876,6 +882,7 @@ class DesignerPage:
         self._sync_col_checks()
 
         self.inp_confusable.setPlainText(self._as_lines(cfg.get("confusable_measurements", [])))
+        self.inp_locations.setPlainText(self._as_lines(cfg.get("value_locations", [])))
         self.inp_domain_rules.setPlainText(self._as_lines(cfg.get("domain_rules", [])))
 
         self.tbl_derived.setRowCount(0)
@@ -926,6 +933,7 @@ class DesignerPage:
         cfg["custom_columns"] = cols
 
         cfg["confusable_measurements"] = self._from_lines(self.inp_confusable)
+        cfg["value_locations"] = self._from_lines(self.inp_locations)
         cfg["domain_rules"] = self._from_lines(self.inp_domain_rules)
         # Answers without a widget any more (closed schema) keep a loaded prompt's values.
         for k in ("excluded_columns", "data_focus", "classify_variable_roles"):

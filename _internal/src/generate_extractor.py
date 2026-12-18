@@ -276,11 +276,12 @@ def parse_prompt_metadata(
     mandatory_front = ["Article_ID", "Record_ID", "Original_Code", "Article_Title", "Authors", "Year", "DOI"]
     mandatory_back = ["Source_File", "Supplements_Consulted", "Verification_Status", "Pending_Issues", "Notes"]
     if schema_mode:
-        # A closed schema defines every column itself; only the record key is required.
+        # A closed schema defines every column itself; only the record key is required, plus the columns
+        # ALDET fills itself (ALDET_FILLED_COLUMNS: never asked of the AI, so a prompt can leave them out).
         # Case variants (Source_file vs Source_File) are matched, never duplicated.
         present = {c.lower() for c in columns}
         mandatory_front = [c for c in ("Record_ID",) if c.lower() not in present]
-        mandatory_back = []
+        mandatory_back = [c for c in ("Source_file", "Supplements_consulted") if c.lower() not in present]
 
     for col in reversed(mandatory_front):
         if col not in col_descriptions:
@@ -344,6 +345,10 @@ ARTICLE_LEVEL_COLUMN_KEYS = {
     "article_title", "authors", "year", "doi", "article_summary", "journal", "publication_year",
 }
 
+# Written by ALDET on every record (extractor/workbook.py: the main file and the supplements sent with it),
+# so the AI is never asked for them.
+ALDET_FILLED_COLUMNS = {"source_file", "supplements_consulted"}
+
 UNIT_IN_NAME_RE = re.compile(r"\(([^()]*)\)\s*$")
 
 
@@ -394,6 +399,8 @@ def build_json_schema_instruction(meta: Dict[str, Any]) -> str:
 
     if schema_mode:
         for col in meta["columns"]:
+            if col.lower() in ALDET_FILLED_COLUMNS:
+                continue
             key = header_to_key.get(col, col)
             ctype = meta["col_types"].get(col, "text")
             allowed = meta["col_allowed"].get(col)
@@ -406,6 +413,8 @@ def build_json_schema_instruction(meta: Dict[str, Any]) -> str:
             db_fields_lines.append(f'      {json.dumps(key)}: {json.dumps(spec)}')
 
     for col in ([] if schema_mode else meta["columns"]):
+        if col.lower() in ALDET_FILLED_COLUMNS:
+            continue
         desc = meta["col_descriptions"].get(col, "")
         short_desc = desc[:130].rstrip(".") + ("..." if len(desc) > 130 else "") if desc else ""
         jtype = infer_column_json_type(col, desc)
@@ -441,7 +450,7 @@ def build_json_schema_instruction(meta: Dict[str, Any]) -> str:
     if schema_mode:
         missing_rule = (
             "CLOSED SCHEMA: inside each Database record use ONLY the keys listed above (exactly as written). Never add, rename or split keys;\n"
-            "a reported value without a key goes briefly into \"Notes\". Keys with listed values accept only those exact values.\n"
+            "a reported value without a key follows the protocol's rule for such values. Keys with listed values accept only those exact values.\n"
             "Essential rule: for missing or unverifiable values use null (or omit the key); never use 0, \"\" or \"Not reported\" for missing data.\n"
             "In Evidence, \"Column_Name\" is the record key (e.g., one of the keys above)."
         )

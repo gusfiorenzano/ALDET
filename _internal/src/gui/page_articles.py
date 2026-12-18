@@ -18,7 +18,7 @@ from gui.common import (
     _make_card, _open_local_path, _page_header, FileDropFrame, FitComboBox, PAGE_ARTICLES,
     PAGE_EXTRACTION, PAGE_OVERVIEW, polish_interaction, show_structured_error,
 )
-from gui.theme import SPACE
+from gui.theme import COLORS, SPACE
 
 
 class ArticlesPage:
@@ -41,7 +41,7 @@ class ArticlesPage:
         dl.setContentsMargins(18, 14, 18, 14)
         dl.setSpacing(12)
         d_txt = QLabel(
-            "<b>1 · Add your files</b><br><span style='color:#94A3B8;'>Drag files here from your file manager, "
+            f"<b>1 · Add your files</b><br><span style='color:{COLORS['text_muted']};'>Drag files here from your file manager, "
             "or click Add Files. Files are copied (the originals are not changed) and get safe names.</span>"
         )
         d_txt.setTextFormat(Qt.RichText)
@@ -157,12 +157,12 @@ class ArticlesPage:
         r = d["retrieval"]
         if d["entries"] or r["sought"]:
             self.lbl_prisma_status.setText(
-                f"<b>4 · PRISMA records</b><br><span style='color:#94A3B8;'>{n_s} database search(es) and {n_i} "
+                f"<b>4 · PRISMA records</b><br><span style='color:{COLORS['text_muted']};'>{n_s} database search(es) and {n_i} "
                 f"imported file(s) logged · {r['retrieved']} of {r['sought']} full texts retrieved. ALDET records "
                 "them for the PRISMA flow diagram in the project's <b>Search</b> folder.</span>")
         else:
             self.lbl_prisma_status.setText(
-                "<b>4 · PRISMA records</b><br><span style='color:#94A3B8;'>Searches and imported lists made in "
+                f"<b>4 · PRISMA records</b><br><span style='color:{COLORS['text_muted']};'>Searches and imported lists made in "
                 "<b>Find Articles Online</b> are logged automatically, with the records per database and the full "
                 "texts retrieved, for the PRISMA flow diagram.</span>")
 
@@ -180,7 +180,7 @@ class ArticlesPage:
             it.setData(Qt.UserRole, str(p))
             it.setToolTip(p.name + ("\n\nThis name should be cleaned (step 2 above)." if p.name in unsafe else ""))
             if p.name in unsafe:
-                it.setForeground(QColor("#FBBF24"))
+                it.setForeground(QColor(COLORS["warning"]))
             try:
                 kb = p.stat().st_size / 1024.0
             except OSError:
@@ -195,7 +195,7 @@ class ArticlesPage:
                     "No article name matches this supplement, so it will be skipped. "
                     "Select it and use 'Mark as Supplement of...' to link it."
                 )
-                role.setForeground(QColor("#7DD3FC" if main else "#FBBF24"))
+                role.setForeground(QColor(COLORS["accent_text"] if main else COLORS["warning"]))
             else:
                 role = QTableWidgetItem("Article")
             self.tbl_articles.setItem(r, 1, role)
@@ -209,8 +209,8 @@ class ArticlesPage:
         )
         marker_help = (
             "<b>3 · Supplementary files</b>"
-            + (f" &nbsp;<span style='color:#FBBF24;font-weight:700;'>{len(orphans)} not linked to an article</span>" if orphans else "")
-            + "<br><span style='color:#94A3B8;'>A file is read as a <b>supplement</b> when its name carries a marker: "
+            + (f" &nbsp;<span style='color:{COLORS['warning']};font-weight:700;'>{len(orphans)} not linked to an article</span>" if orphans else "")
+            + f"<br><span style='color:{COLORS['text_muted']};'>A file is read as a <b>supplement</b> when its name carries a marker: "
             "<b>_supplement</b> at the end (recommended), or <i>SI</i>, <i>ESM</i>, <i>supplementary</i>, "
             "<i>supporting information</i>, <i>MOESM</i>, <i>mmc1</i>. Example: <b>Smith2020.pdf</b> + "
             "<b>Smith2020_supplement.xlsx</b>. Select files below and click <i>Mark as Supplement of...</i> "
@@ -221,14 +221,14 @@ class ArticlesPage:
         self.btn_unmark_supp.setEnabled(n_supp > 0)
         if not files:
             self.lbl_names_status.setText(
-                "<b>2 · Clean file names</b><br><span style='color:#94A3B8;'>Nothing to check yet — add files first.</span>"
+                f"<b>2 · Clean file names</b><br><span style='color:{COLORS['text_muted']};'>Nothing to check yet — add files first.</span>"
             )
             self.btn_normalize.setEnabled(False)
             self.btn_normalize.setObjectName("")
         elif unsafe:
             self.lbl_names_status.setText(
-                f"<b>2 · Clean file names</b> &nbsp;<span style='color:#FBBF24;font-weight:700;'>{len(unsafe)} to fix</span><br>"
-                "<span style='color:#94A3B8;'>Some names have line breaks, spaces, accents or symbols that can break on "
+                f"<b>2 · Clean file names</b> &nbsp;<span style='color:{COLORS['warning']};font-weight:700;'>{len(unsafe)} to fix</span><br>"
+                f"<span style='color:{COLORS['text_muted']};'>Some names have line breaks, spaces, accents or symbols that can break on "
                 "Windows, cloud folders or the AI upload. You will see the new names before anything is renamed; "
                 "progress already saved is kept.</span>"
             )
@@ -236,7 +236,7 @@ class ArticlesPage:
             self.btn_normalize.setObjectName("PrimaryBtn")
         else:
             self.lbl_names_status.setText(
-                "<b>2 · Clean file names</b> &nbsp;<span style='color:#6EE7B7;font-weight:700;'>✓ all names are safe</span>"
+                f"<b>2 · Clean file names</b> &nbsp;<span style='color:{COLORS['success']};font-weight:700;'>✓ all names are safe</span>"
             )
             self.btn_normalize.setEnabled(False)
             self.btn_normalize.setObjectName("")

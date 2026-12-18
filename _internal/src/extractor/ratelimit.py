@@ -12,6 +12,7 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+import api_usage
 from extractor.console import _dim, _TS, print
 from extractor.config import FREE_TIER_DAILY_LIMIT, FREE_TIER_RPM, FREE_TIER_TPM, STATE_FILE
 
@@ -57,7 +58,11 @@ _ALL_LIMITERS: List[Any] = []
 
 class RateLimiter:
     """Integrated RPM, 60s sliding-window TPM, and RPD rate controller."""
-    def __init__(self, rpm: int = FREE_TIER_RPM, tpm: int = FREE_TIER_TPM, daily_limit: int = FREE_TIER_DAILY_LIMIT, state_file: str = STATE_FILE):
+    def __init__(self, rpm: int = FREE_TIER_RPM, tpm: int = FREE_TIER_TPM, daily_limit: int = FREE_TIER_DAILY_LIMIT, state_file: str = STATE_FILE,
+                 provider: str = "", api_key: str = ""):
+        # provider/api_key: today's use per model also goes to api_usage (the interface's quota badge).
+        self.provider = provider
+        self.api_key = api_key
         self.rpm = max(1, int(rpm))
         self.interval = 60.0 / float(self.rpm)
         self.tpm_limit = tpm
@@ -66,6 +71,11 @@ class RateLimiter:
         # Set when the provider answers that the daily quota is used up. Kept in memory only:
         # the request count saved for the day stays the real one.
         self.quota_exhausted = False
+        # Each model has its own daily quota: its own cap (model_limits) and its own count for the day
+        # (state["requests_by_model"]). exhausted_models: models the provider refused today (the run's
+        # shared set). With no model set, the cap is daily_limit over all requests.
+        self.model_limits: Dict[str, int] = {}
+        self.exhausted_models: set = set()
         self.last_call_start = 0.0
         self.last_request_duration = 0.0
         self.last_call_tokens = 0
@@ -92,6 +102,7 @@ class RateLimiter:
                     data["date"] = today_str
                     data["requests_today"] = 0
                     data["tokens_today"] = 0
+                    data["requests_by_model"] = {}
                     return data
             except Exception:
                 pass
@@ -112,27 +123,61 @@ class RateLimiter:
             self.state["last_completed_article"] = filename
             self.save_state()
 
-    def can_make_request(self) -> bool:
+    def set_models(self, limits: Dict[str, int], exhausted_models: Optional[set] = None) -> None:
+        """The models this limiter serves, in the order they are tried, with each one's daily cap."""
+        with self._lock:
+            self.model_limits = {m: max(1, int(n or self.daily_limit)) for m, n in limits.items() if m}
+            if exhausted_models is not None:
+                self.exhausted_models = exhausted_models
+            if self.model_limits and "requests_by_model" not in self.state:
+                # State saved earlier today by a version that counted all models together: the
+                # requests so far are taken as the first model's.
+                first = next(iter(self.model_limits))
+                self.state["requests_by_model"] = {first: int(self.state.get("requests_today", 0))}
+
+    def _model_open(self, model: str) -> bool:
+        if model in self.exhausted_models:
+            return False
+        if not self.model_limits:
+            return self.state["requests_today"] < self.daily_limit
+        used = int(self.state.get("requests_by_model", {}).get(model, 0))
+        return used < self.model_limits.get(model, self.daily_limit)
+
+    def can_make_request(self, model: str = "") -> bool:
+        """True if a request can be sent today: with this model, or with no model named, with any
+        model of the run (a backup model has its own daily quota)."""
         with self._lock:
             today_str = datetime.date.today().isoformat()
             if self.state.get("date") != today_str:
                 self.state["date"] = today_str
                 self.state["requests_today"] = 0
                 self.state["tokens_today"] = 0
+                self.state["requests_by_model"] = {}
                 self.save_state()
-            return not self.quota_exhausted and self.state["requests_today"] < self.daily_limit
+            if self.quota_exhausted:
+                return False
+            models = [model] if model else (list(self.model_limits) or [""])
+            return any(self._model_open(m) for m in models)
 
-    def record_request(self, estimated_tokens: int = 0):
+    def _count_model(self, model: str, n: int) -> None:
+        by_model = self.state.setdefault("requests_by_model", {})
+        by_model[model] = max(0, int(by_model.get(model, 0)) + n)
+
+    def record_request(self, estimated_tokens: int = 0, model: str = ""):
+        api_usage.record(self.provider, model, self.api_key, 1, max(0, int(estimated_tokens or 0)), extraction=True)
         with self._lock:
             self.state["requests_today"] = int(self.state.get("requests_today", 0)) + 1
+            self._count_model(model, 1)
             if estimated_tokens > 0:
                 self.state["tokens_today"] = int(self.state.get("tokens_today", 0)) + int(estimated_tokens)
                 self.token_history.append((time.monotonic(), estimated_tokens))
             self.last_call_tokens = estimated_tokens
             self.save_state()
 
-    def update_actual_tokens(self, actual_tokens: int, estimated_tokens: int):
+    def update_actual_tokens(self, actual_tokens: int, estimated_tokens: int, model: str = ""):
         _TS.tok_count += max(0, int(actual_tokens or 0))
+        if actual_tokens and actual_tokens > 0:
+            api_usage.record(self.provider, model, self.api_key, 0, int(actual_tokens) - int(estimated_tokens))
         with self._lock:
             effective_tok = max(actual_tokens, estimated_tokens)
             self.last_call_tokens = effective_tok
@@ -145,6 +190,30 @@ class RateLimiter:
                 return
             last_ts, _ = self.token_history[-1]
             self.token_history[-1] = (last_ts, effective_tok)
+
+    def note_quota_exhausted(self, model: str, err_text: str = "", estimated_tokens: int = 0) -> None:
+        """The provider said this model's daily quota is used up (and maybe named its real limit).
+        The refused request did no work: it gives back its RPM slot and its count for the day,
+        so the backup model starts at once and the badge keeps the real number of requests."""
+        api_usage.mark_exhausted(self.provider, model, self.api_key, err_text, self.daily_limit)
+        self.release_refused_request(model, estimated_tokens)
+
+    def release_refused_request(self, model: str, estimated_tokens: int = 0) -> None:
+        """A request the provider refused without doing any work (quota used up, model not available
+        to the key): it gives back its RPM slot and its count for the day."""
+        api_usage.record(self.provider, model, self.api_key, -1, -max(0, int(estimated_tokens or 0)), extraction=True)
+        with self._lock:
+            self.state["requests_today"] = max(0, int(self.state.get("requests_today", 0)) - 1)
+            self._count_model(model, -1)
+            if estimated_tokens > 0:
+                self.state["tokens_today"] = max(0, int(self.state.get("tokens_today", 0)) - int(estimated_tokens))
+                if self.token_history:
+                    self.token_history.pop()
+            if self.request_timestamps:
+                self.request_timestamps.pop()
+            self.last_call_start = self.request_timestamps[-1] if self.request_timestamps else 0.0
+            self.last_call_tokens = 0
+            self.save_state()
 
     def _prune_token_window(self, now: float):
         self.token_history = [(ts, tok) for ts, tok in self.token_history if now - ts < 62.0]

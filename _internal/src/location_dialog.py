@@ -27,6 +27,7 @@ from PySide6.QtWidgets import (
 )
 
 import app_paths
+from gui.theme import COLORS
 
 TITLE = "ALDET Data Folder"
 
@@ -95,7 +96,7 @@ def ask_data_dir(
     v.setSpacing(12)
 
     title = QLabel("Welcome to ALDET" if first_start else "Change the ALDET data folder")
-    title.setStyleSheet("font-size: 18px; font-weight: 700;")
+    title.setObjectName("DialogTitle")
     v.addWidget(title)
     intro = QLabel(
         "ALDET keeps everything you create — your projects (articles, prompts, results), "
@@ -110,7 +111,7 @@ def ask_data_dir(
             "<i>Use a folder I already have</i>. Otherwise, create a new folder."
         )
         warn.setWordWrap(True)
-        warn.setStyleSheet("background-color: #78350F; color: #FFFFFF; border-radius: 6px; padding: 8px;")
+        warn.setObjectName("WarningNote")
         v.addWidget(warn)
 
     rb_new = QRadioButton("Create a new ALDET folder")

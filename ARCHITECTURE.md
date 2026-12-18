@@ -37,7 +37,7 @@ Settings that differ per job (provider, model, columns, schema, prompt text) are
 
 | File | Page / content |
 |---|---|
-| `gui/theme.py` | Colours, fonts, sizes (design tokens), Qt stylesheet, icons, palette |
+| `gui/theme.py` | Design tokens after Apple's HIG (light and dark sets, following the system appearance; `ALDET_APPEARANCE=light\|dark` forces one), type ramp, Qt stylesheet, palette, app icon |
 | `gui/common.py` | Page numbers (`PAGE_*`), step names, cards, error dialog, small widgets, API ping thread |
 | `gui/page_projects.py` | Projects: create, open, duplicate, edit, archive |
 | `gui/page_home.py` | Home: workflow status and next step |
@@ -61,11 +61,12 @@ Dialogs/windows opened from those pages: `location_dialog.py` (data folder), `ar
 |---|---|
 | `app_paths.py` | Folder layout (source vs packaged), data folder |
 | `projects.py` | One folder per study: `Projects/<name>/` layout, create/copy/archive |
-| `launcher.py` | Settings, API keys, providers/models list, prompt discovery, usage counters, script generation call, `ask_ai()` |
+| `launcher.py` | Settings, API keys, providers/models list, prompt discovery, usage summary, script generation call, `ask_ai()` |
 | `diagnostics.py` | Error log (`_internal/logs/aldet_error.log`), requirement checks, diagnostic report |
 | `prompt_builder.py` | Builds the prompt (.md, or legacy .docx + .txt) from the Designer answers; prompt quality checks |
 | `generate_extractor.py` | Prompt parsing → the generated job script |
 | `prompt_improver.py` | Proposes better column rules from audit results |
+| `api_usage.py` | Daily API use per provider, model and key (`_internal/state/api_usage.json`), daily limit learned from quota errors, reset times (top-right badge) |
 | `aldet_shared.py` | Rules shared by the interface and the engine (audit sheet, supplement names, secret redaction, URL checks) |
 | `audit_session.py` | Data behind the Review Audit screen (the workbook stays the source of truth) |
 | `article_finder.py`, `list_import.py` | Online search (query translated per database, limits, abstracts, PRISMA-S strategy report) and importing article lists |
@@ -88,7 +89,7 @@ Imports go only downward in this list (no cycles).
 | `ratelimit.py` | Token estimates, back-off, RPM/TPM/RPD `RateLimiter` |
 | `inputs.py` | Article inventory (main files vs supplements) and batching |
 | `ai_json.py` | Parsing/repairing the AI's JSON; splitting a batch answer per article |
-| `documents.py` | PDF text (cleaned, references trimmed), Word/Excel/legacy files, figures, LibreOffice; cached in `_internal/state/.pdf_cache` |
+| `documents.py` | PDF text (cleaned, references trimmed), table pages as aligned text, Word/Excel/legacy files, figures, LibreOffice; cached in `_internal/state/.pdf_cache` |
 | `article_cache.py` | Complete AI extractions cached per article + prompt |
 | `uploads.py` | Gemini Files API uploads, reused across runs |
 | `providers.py` | Requests to Gemini / Claude / OpenAI-compatible APIs, context caches, daily-quota wait; `process_batch()` |

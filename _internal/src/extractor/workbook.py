@@ -26,7 +26,7 @@ from extractor.config import (
     SCHEMA_MODE, SHEET_THEMES,
 )
 from extractor.fields import _as_float, _record_label, is_missing_val, normalize_evidence_entry
-from extractor.control import sanitize_spreadsheet_cell
+from extractor.control import is_weaker_model, model_id, sanitize_spreadsheet_cell
 from extractor.inputs import normalize_doi, normalize_text_for_matching
 from extractor.schema import apply_schema_keys, header_for, sanitize_record
 from extractor.evidence import ArticleTexts
@@ -338,6 +338,8 @@ def rebuild_review_flags(wb: openpyxl.Workbook) -> None:
       SCHEMA_REMOVED   value outside the allowed vocabulary/type, removed and noted by ALDET
       EVIDENCE_ISSUE   the Evidence entry reports a conflict or does not support the value
       INCOMPLETE       article marked PARTIAL (fewer records extracted than identified)
+      WEAKER_MODEL     article extracted by a model weaker than the run's (a backup model after the
+                       main model's daily quota ran out)
     The Reviewer_Decision column is kept for flags that are still present."""
     if "Database" not in wb.sheetnames:
         return
@@ -432,6 +434,21 @@ def rebuild_review_flags(wb: openpyxl.Workbook) -> None:
                     pend = sr[sh.index("Pending_Issues")] if "Pending_Issues" in sh else ""
                     flags.append([sr[sh.index("Article_ID")], "NaN", "NaN", "NaN", "INCOMPLETE",
                                   str(pend or "Fewer records extracted than identified")[:300]])
+
+    main_model = state.MAIN_MODEL or DEFAULT_MODEL
+    em_i = hdr.index("Extraction_Model") if "Extraction_Model" in hdr else None
+    if em_i is not None and main_model:
+        weak_seen: set = set()
+        for r in rows:
+            label = str(r[em_i] or "")
+            rid = str(r[rid_i]).strip()
+            aid = str(r[aid_i]).strip() if aid_i is not None else (rid.split("_")[0] if "_" in rid else rid)
+            if aid in weak_seen or not is_weaker_model(label, main_model):
+                continue
+            weak_seen.add(aid)
+            flags.append([aid or "NaN", "NaN", "NaN", "NaN", "WEAKER_MODEL",
+                          f"Extracted by {model_id(label)}, weaker than {model_id(main_model)}: check it more "
+                          f"carefully, or extract it again with {model_id(main_model)}"])
 
     decisions: Dict[Tuple[str, str, str, str], Any] = {}
     if "Review_Flags" in wb.sheetnames:

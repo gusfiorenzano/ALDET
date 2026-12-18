@@ -19,6 +19,7 @@ from PySide6.QtWidgets import (
 import diagnostics
 import launcher
 import prompt_builder
+from gui.theme import COLORS
 
 
 def polish_interaction(root: QWidget) -> None:
@@ -58,12 +59,25 @@ def _make_card(style_name: str = "Card") -> QFrame:
 
 
 
+# Readable line length: on a wide window the page content stays this wide, centered.
+CONTENT_MAX_WIDTH = 1080
+
+
 def _wrap_vertical_scroll(inner: QWidget) -> QScrollArea:
-    """Wraps any page in a vertical-only scroll area so horizontal scrolling never occurs at any resolution."""
+    """Wraps any page in a vertical-only scroll area so horizontal scrolling never occurs at any
+    resolution, with the content centered at a readable width."""
+    holder = QWidget()
+    h = QHBoxLayout(holder)
+    h.setContentsMargins(0, 0, 0, 0)
+    h.setSpacing(0)
+    inner.setMaximumWidth(CONTENT_MAX_WIDTH)
+    h.addStretch(1)
+    h.addWidget(inner, 1000)  # takes the width up to its maximum; the margins share the rest
+    h.addStretch(1)
     scroll = QScrollArea()
     scroll.setWidgetResizable(True)
     scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-    scroll.setWidget(inner)
+    scroll.setWidget(holder)
     return scroll
 
 
@@ -92,14 +106,14 @@ def show_structured_error(
     lay.setSpacing(12)
 
     hdr = QLabel(title)
-    hdr.setStyleSheet("font-size:20px; font-weight: 700; color: #F87171;")
+    hdr.setObjectName("ErrorTitle")
     lay.addWidget(hdr)
 
     what_lbl = QLabel(f"<b>What happened:</b><br>{explanation}")
     what_lbl.setWordWrap(True)
     lay.addWidget(what_lbl)
 
-    fix_lbl = QLabel(f"<b>How to resolve it:</b><br><span style='color:#38BDF8;'>{fix}</span>")
+    fix_lbl = QLabel(f"<b>How to resolve it:</b><br><span style='color:{COLORS['link']};'>{fix}</span>")
     fix_lbl.setWordWrap(True)
     lay.addWidget(fix_lbl)
 
@@ -209,7 +223,14 @@ WORKFLOW_STEPS = [p for p, _ in WORKFLOW_ORDER if p != PAGE_OVERVIEW]
 
 SIDEBAR_AUTO_HIDE_WIDTH = 1100
 
-SIDEBAR_WIDTH = 220
+SIDEBAR_WIDTH = 228
+
+# Line icon of each page (gui/icons.py), in the step list and on the Home rows.
+PAGE_ICONS = {
+    PAGE_OVERVIEW: "home", PAGE_PROJECTS: "folder", PAGE_REQUIREMENTS: "system", PAGE_SETTINGS: "key",
+    PAGE_ARTICLES: "files", PAGE_DESIGNER: "wand", PAGE_EDITOR: "pen", PAGE_EXTRACTION: "play",
+    PAGE_AUDIT: "audit", PAGE_HOURS: "clock", PAGE_MANAGE: "logs",
+}
 
 
 
@@ -238,7 +259,12 @@ def btn_text(text: str) -> str:
 
 
 def _page_header(lay: QVBoxLayout, page: int, subtitle: str) -> QLabel:
-    t = QLabel(step_label(page))
+    """Small "Step 4 of 8" line, the page name as title, then the subtitle."""
+    if page in WORKFLOW_STEPS:
+        eyebrow = QLabel(f"Step {step_no(page)} of {len(WORKFLOW_STEPS)}")
+        eyebrow.setObjectName("Eyebrow")
+        lay.addWidget(eyebrow)
+    t = QLabel(step_name(page))
     t.setObjectName("PageTitle")
     s = QLabel(subtitle)
     s.setObjectName("PageSubtitle")
@@ -246,6 +272,7 @@ def _page_header(lay: QVBoxLayout, page: int, subtitle: str) -> QLabel:
     s.setTextFormat(Qt.RichText)
     lay.addWidget(t)
     lay.addWidget(s)
+    lay.addSpacing(6)
     return s
 
 
@@ -323,6 +350,26 @@ class FitComboBox(QComboBox):
         if missing > 0:
             container.resize(container.width(), container.height() + missing)
 
+
+
+def clock_12h(dt: Any) -> str:
+    """A time with AM/PM, e.g. "5:00 AM" (the same in every locale)."""
+    return f"{dt.hour % 12 or 12}:{dt.minute:02d} {'AM' if dt.hour < 12 else 'PM'}"
+
+
+class ClickableLabel(QLabel):
+    """A label that can be clicked (the top-bar quota badge)."""
+
+    clicked = Signal()
+
+    def __init__(self, text: str = "") -> None:
+        super().__init__(text)
+        self.setCursor(Qt.PointingHandCursor)
+
+    def mouseReleaseEvent(self, event: Any) -> None:
+        if event.button() == Qt.LeftButton and self.rect().contains(event.position().toPoint()):
+            self.clicked.emit()
+        super().mouseReleaseEvent(event)
 
 
 class ClickableFrame(QFrame):

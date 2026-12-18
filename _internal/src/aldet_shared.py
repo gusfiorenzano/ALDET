@@ -430,3 +430,41 @@ def weak_articles_in_report(xlsx_path: Path) -> Dict[str, str]:
     finally:
         wb.close()
     return out
+
+
+# ------------------------------------------------------------------ Gemini models of an API key
+
+GEMINI_MODELS_URL = "https://generativelanguage.googleapis.com/v1beta/models"
+
+
+def gemini_model_ids(api_key: str, timeout: float = 15.0) -> Optional[set]:
+    """IDs of the models this Gemini API key can generate text with, as the API lists them
+    (models.list), e.g. {'gemini-3.8-flash', ...}; None when the list could not be read.
+
+    It catches retired or misspelled model IDs. A model released only to some users can still be
+    listed: the extraction skips it at its first "denied access" answer (control.is_model_access_error).
+    Reading the list does not count as a request."""
+    import json
+    import urllib.request
+    if not api_key:
+        return None
+    ids: set = set()
+    page = ""
+    try:
+        for _ in range(20):
+            url = GEMINI_MODELS_URL + "?pageSize=1000" + (f"&pageToken={page}" if page else "")
+            req = urllib.request.Request(url, headers={"x-goog-api-key": api_key})
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            for m in data.get("models") or []:
+                methods = m.get("supportedGenerationMethods") or []
+                name = str(m.get("name") or "")
+                if name and (not methods or "generateContent" in methods):
+                    ids.add(name.split("/", 1)[-1])
+            page = data.get("nextPageToken") or ""
+            if not page:
+                break
+    except Exception:
+        return None
+    return ids or None
+

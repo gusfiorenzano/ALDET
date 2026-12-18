@@ -18,7 +18,7 @@ from gui.common import (
     _make_card, _open_local_path, _page_header, FitComboBox, MAX_PROMPT_EDIT_BYTES, PAGE_EDITOR,
     show_structured_error,
 )
-from gui.theme import SPACE
+from gui.theme import COLORS, SPACE
 
 
 class EditorPage:
@@ -265,23 +265,23 @@ class EditorPage:
         self.bar_prompt_score.setFormat(f"Prompt Quality Score: {score}%")
 
         badge = {
-            3: ("CRITICAL", "#F87171", "#3B1219"),
-            2: ("IMPORTANT", "#FBBF24", "#3A2A0B"),
-            1: ("POLISH", "#7DD3FC", "#0C2A3E"),
+            3: ("CRITICAL", COLORS["danger"], COLORS["danger_bg"]),
+            2: ("IMPORTANT", COLORS["warning"], COLORS["warning_bg"]),
+            1: ("POLISH", COLORS["accent_text"], COLORS["accent_bg"]),
         }
         todo = [c for c in checks if not c["ok"]]
         done = [c for c in checks if c["ok"]]
         parts: List[str] = []
         if not raw.strip():
-            parts.append("<p style='color:#94A3B8;'>Select or write a prompt to see suggestions.</p>")
+            parts.append(f"<p style='color:{COLORS['text_muted']};'>Select or write a prompt to see suggestions.</p>")
         elif not todo:
             parts.append(
-                "<p style='color:#34D399;font-weight:700;'>Every check passes. Next best step: run a Pilot "
+                f"<p style='color:{COLORS['success']};font-weight:700;'>Every check passes. Next best step: run a Pilot "
                 "extraction on 3–5 articles (Run Extraction step) and compare the rows with the papers.</p>"
             )
         else:
             parts.append(
-                f"<p style='color:#CBD5E1;'><b>{len(todo)} suggestion(s)</b>, most important first. "
+                f"<p style='color:{COLORS['text']};'><b>{len(todo)} suggestion(s)</b>, most important first. "
                 "Each one names the problem, why it hurts extraction, and how to fix it.</p>"
             )
         for c in todo:
@@ -289,22 +289,22 @@ class EditorPage:
             block = (
                 f"<div style='margin-bottom:12px;'>"
                 f"<span style='background:{bg};color:{fg};font-weight:700;font-size:11px;'>&nbsp;{label}&nbsp;</span> "
-                f"<span style='color:#F1F5F9;font-weight:700;'>{html_escape(c['title'])}</span><br>"
-                f"<span style='color:#94A3B8;'><b>Why:</b> {html_escape(c['why'])}</span><br>"
-                f"<span style='color:#CBD5E1;'><b>Fix:</b> {html_escape(c['fix'])}</span>"
+                f"<span style='color:{COLORS['text']};font-weight:700;'>{html_escape(c['title'])}</span><br>"
+                f"<span style='color:{COLORS['text_muted']};'><b>Why:</b> {html_escape(c['why'])}</span><br>"
+                f"<span style='color:{COLORS['text']};'><b>Fix:</b> {html_escape(c['fix'])}</span>"
             )
             if c.get("detail"):
-                block += f"<br><span style='color:#FBBF24;'><b>Where:</b> {html_escape(c['detail'])}</span>"
+                block += f"<br><span style='color:{COLORS['warning']};'><b>Where:</b> {html_escape(c['detail'])}</span>"
             if c.get("example"):
                 block += (
-                    f"<br><span style='color:#94A3B8;'><b>Example:</b></span> "
-                    f"<span style='color:#A5F3FC;font-family:monospace;'>{html_escape(c['example'])}</span>"
+                    f"<br><span style='color:{COLORS['text_muted']};'><b>Example:</b></span> "
+                    f"<span style='color:{COLORS['accent_text']};font-family:monospace;'>{html_escape(c['example'])}</span>"
                 )
             parts.append(block + "</div>")
         if done:
             parts.append(
-                "<p style='color:#64748B;margin-top:6px;'><b>Already good:</b><br>"
-                + "<br>".join(f"<span style='color:#34D399;'>✓</span> {html_escape(c['title'])}" for c in done)
+                f"<p style='color:{COLORS['text_disabled']};margin-top:6px;'><b>Already good:</b><br>"
+                + "<br>".join(f"<span style='color:{COLORS['success']};'>✓</span> {html_escape(c['title'])}" for c in done)
                 + "</p>"
             )
         self.lbl_coach_tips.setText("".join(parts))

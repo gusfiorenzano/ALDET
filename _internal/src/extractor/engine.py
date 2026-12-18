@@ -26,7 +26,8 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import openpyxl
 
-from aldet_shared import validate_http_url, weak_articles_in_report
+import api_usage
+from aldet_shared import gemini_model_ids, validate_http_url, weak_articles_in_report
 from extractor import state
 from extractor.util import sanitize_filename_for_upload
 from extractor.console import (
@@ -40,7 +41,7 @@ from extractor.config import (
     STATE_FILE, SUPPORTED_PROVIDERS,
 )
 from extractor.control import (
-    _handle_pause_signal, _stop_new_work, _watch_pause_file, ACTIVE_FALLBACK_MODELS, describe_api_error,
+    _handle_pause_signal, _stop_new_work, _watch_pause_file, ACTIVE_FALLBACK_MODELS, describe_api_error, EXHAUSTED_MODELS, UNAVAILABLE_MODELS, is_weaker_model,
     is_retryable_failure, parse_schedule_time, wait_until_start_time,
 )
 from extractor.ratelimit import RateLimiter
@@ -95,6 +96,8 @@ def main():
                         help="Ask the AI again even for articles this project has already read with this prompt")
     parser.add_argument("--no-ai-evidence", dest="ai_evidence", action="store_false", default=True,
                         help="No extra AI request for Evidence ALDET cannot locate in the article text")
+    parser.add_argument("--tables-as-text", dest="tables_as_text", action="store_true",
+                        help="Also send the table pages of each PDF as aligned text (more tokens, same number of requests)")
     parser.add_argument("--no-screening", dest="skip_screening", action="store_true",
                         help="Extract every article without judging its eligibility (all written as Included)")
     parser.add_argument("--plan-model", type=str, default="",
@@ -102,6 +105,8 @@ def main():
     parser.add_argument("--plan-rpm", type=int, default=0)
     parser.add_argument("--plan-tpm", type=int, default=0)
     parser.add_argument("--plan-daily-limit", type=int, default=0)
+    parser.add_argument("--fallback-daily-limits", type=str, default="",
+                        help="Daily request cap of each backup model, 'model=N,...' (default: --daily-limit each)")
     parser.add_argument("--wait-for-quota", action="store_true",
                         help="When the daily quota runs out, wait for the reset and go on with the same model")
     parser.add_argument("--redo-weak", action="store_true",
@@ -115,6 +120,8 @@ def main():
     state.USE_ARTICLE_CACHE = bool(args.article_cache)
     state.AI_EVIDENCE = bool(args.ai_evidence)
     state.SKIP_SCREENING = bool(args.skip_screening)
+    state.MAIN_MODEL = args.model
+    state.TABLES_AS_TEXT = bool(args.tables_as_text)
 
     if args.audit_sample:
         sample_human_verification(excel_path=args.output, seed=args.audit_seed, percent=args.audit_percent)
@@ -128,7 +135,7 @@ def main():
             with open(args.state_file, "r", encoding="utf-8") as f:
                 old = json.load(f)
             if old.get("date") == datetime.date.today().isoformat():
-                kept = {k: old.get(k, 0) for k in ("date", "requests_today", "tokens_today")}
+                kept = {k: old[k] for k in ("date", "requests_today", "tokens_today", "requests_by_model") if k in old}
         except Exception:
             pass
         os.remove(args.state_file)
@@ -169,20 +176,53 @@ def main():
             sys.exit(1)
         gemini_client = state.genai.Client(api_key=api_key, http_options=state.types.HttpOptions(timeout=max(60, args.timeout_sec) * 1000))
 
-    rate_limiter = RateLimiter(rpm=args.rpm, tpm=args.tpm, daily_limit=args.daily_limit, state_file=args.state_file)
+    rate_limiter = RateLimiter(rpm=args.rpm, tpm=args.tpm, daily_limit=args.daily_limit, state_file=args.state_file,
+                               provider=args.provider, api_key=api_key)
     excel_manager = ExcelManager(args.output)
     system_prompt = EMBEDDED_OPERATIONAL_PROMPT + (NO_SCREENING_INSTRUCTION if state.SKIP_SCREENING else "")
     fallback_list = [m.strip() for m in (args.fallback_models or "").split(",") if m.strip()]
     if state.WAIT_FOR_QUOTA:
         fallback_list = []  # same model every day: no backup model
     ACTIVE_FALLBACK_MODELS[:] = fallback_list
+    # Models whose daily quota the provider already refused today: skip them instead of
+    # spending a request (and an RPM slot) to hear it again.
+    used_up_today = [m for m in [args.model] + fallback_list
+                     if api_usage.exhausted_today(args.provider, m, api_key)]
+    EXHAUSTED_MODELS.update(used_up_today)
+    # Each model has its own daily quota: the main model's cap is --daily-limit, a backup's its own.
+    backup_caps: Dict[str, int] = {}
+    for part in (args.fallback_daily_limits or "").split(","):
+        name, _, num = part.rpartition("=")
+        if name.strip() and num.strip().isdigit():
+            backup_caps[name.strip()] = int(num)
+    rate_limiter.set_models({args.model: args.daily_limit,
+                             **{m: backup_caps.get(m, args.daily_limit) for m in fallback_list if m != args.model}},
+                            EXHAUSTED_MODELS)
     plan_model = (args.plan_model or "").strip()
+    # Models missing from the key's model list (retired, misspelled): skipped without spending a request.
+    # Listed models the key may not use (released to some users only) are skipped at their first refusal.
+    not_available: List[str] = []
+    if args.provider == "gemini":
+        key_models = gemini_model_ids(api_key)
+        if key_models:
+            not_available = [m for m in dict.fromkeys([args.model] + fallback_list + ([plan_model] if plan_model else []))
+                             if m not in key_models]
+            UNAVAILABLE_MODELS.update(not_available)
+            if plan_model in not_available:
+                plan_model = ""
+            if all(m in not_available for m in [args.model] + fallback_list):
+                print("ERROR: None of the selected models is available to this Gemini API key: "
+                      + ", ".join(not_available) + ".")
+                print("Choose another model in AI & API Key (the connection test lists the models this key can use).")
+                sys.exit(1)
     plan_limiter: Optional[RateLimiter] = None
     if plan_model and plan_model != args.model:
         # Separate daily quota per model: the record-list model gets its own counters.
         plan_limiter = RateLimiter(rpm=args.plan_rpm or args.rpm, tpm=args.plan_tpm or args.tpm,
                                    daily_limit=args.plan_daily_limit or args.daily_limit,
-                                   state_file=str(Path(args.state_file).with_suffix("")) + ".plan_model.json")
+                                   state_file=str(Path(args.state_file).with_suffix("")) + ".plan_model.json",
+                                   provider=args.provider, api_key=api_key)
+        plan_limiter.set_models({plan_model: args.plan_daily_limit or args.daily_limit}, EXHAUSTED_MODELS)
     else:
         plan_model = ""
 
@@ -253,12 +293,18 @@ def main():
 
     # Articles this project already read with this same prompt (in any earlier run, for any
     # spreadsheet) come from the article cache: no AI request, no tokens.
+    # A reading by a weaker model (or another model of unknown strength) is not reused: the article is
+    # extracted again with this run's model.
     cached_hits: List[Tuple[Path, List[Path], Dict[str, Any], str]] = []
+    cache_weaker: List[str] = []
     if state.USE_ARTICLE_CACHE:
         still_pending = []
         for mp in pending_papers:
             supps_mp = list(main_to_supps.get(mp.name, []))
             hit = load_cached_article(mp, supps_mp, system_prompt)
+            if hit and is_weaker_model(hit[1], args.model, unknown_is_weaker=True):
+                cache_weaker.append(hit[1])
+                hit = None
             if hit:
                 cached_hits.append((mp, supps_mp, hit[0], hit[1]))
             else:
@@ -274,8 +320,16 @@ def main():
     )
     print()
     print(f"    {_dim('AI Engine   ')} {_bold(args.provider.upper())} {_dim('→')} {_brand(args.model)}   {_dim('(Fallback: ' + (', '.join(fallback_list) if fallback_list else 'Disabled') + ')')}")
+    if not_available:
+        print(f"    {_dim('Not usable  ')} {_bold(', '.join(not_available))}  "
+              f"{_dim('(not available to this API key · skipped)')}")
+    if used_up_today:
+        print(f"    {_dim('Quota       ')} {_bold('used up today: ' + ', '.join(used_up_today))}  "
+              f"{_dim('(skipped until the reset at ' + api_usage.next_reset(args.provider).strftime('%H:%M') + ')')}")
     if plan_model:
         print(f"    {_dim('Record list ')} {_brand(plan_model)}  {_dim('(record list and completeness check; ' + args.model + ' fills the values and Evidence)')}")
+    if state.TABLES_AS_TEXT:
+        print(f"    {_dim('Tables      ')} {_bold('table pages also sent as text')}  {_dim('(more tokens per article, same requests)')}")
     if state.SKIP_SCREENING:
         print(f"    {_dim('Screening   ')} {_bold('skipped')}  {_dim('(every article is extracted and written as Included)')}")
     if state.WAIT_FOR_QUOTA:
@@ -313,6 +367,9 @@ def main():
             clear_failed_file(args.failed_file, mp.name)
             already_done += 1
         _log_ok(f"{len(cached_hits)} article(s) written from the cache · {already_done}/{target_total} articles saved")
+    if cache_weaker:
+        _log_step("Article cache", f"{len(cache_weaker)} article(s) in the cache were read by another model "
+                                   f"({', '.join(sorted(set(cache_weaker)))}): extracting them again with {args.model}")
         print(_divider())
 
     def _overall_progress_line(done_batches: int) -> str:
@@ -365,6 +422,7 @@ def main():
         _TS.last_api_error = ""
         _TS.last_used_model = ""
         _TS.finishing = not state.PAUSE_REQUESTED
+        _TS.dropped = False
         _TS.req_count, _TS.tok_count = 0, 0
         _TS.plan_model_used = ""
         try:
@@ -383,8 +441,12 @@ def main():
                     continue
                 done_pdata = complete_missing_records(pdata, main_path, _ai_for(main_path, supps), _plan_ai_for(main_path, supps),
                                                       supplement_paths=supps)
+                if _TS.dropped:
+                    break  # dropped by a pause: this and the next articles are redone next run
                 done_pdata["_cost"] = {"requests": _TS.req_count, "tokens": _TS.tok_count}
                 papers.append((main_path, supps, done_pdata))
+            if not papers and _TS.dropped:
+                return None, "Paused", ""
             return papers, "", _model_label()
         finally:
             release_uploads(gemini_client, [fp for m, sp in batch for fp in [m] + list(sp)])
@@ -479,6 +541,7 @@ def main():
                     rate_limiter.mark_processed(fn)
                     clear_failed_file(args.failed_file, fn)
                     processed_count += 1
+                    api_usage.record_article_saved()
                     n_rec = len(pdata.get("Database", []))
                     _log_ok(f"Saved '{sanitize_filename_for_upload(fn)}' — {_bold(f'{n_rec} record(s)')} written · {already_done + processed_count}/{target_total} articles saved  {took}")
                 batches_completed += 1
@@ -493,6 +556,7 @@ def main():
         t0 = time.time()
         _TS.last_api_error = ""
         _TS.finishing = True
+        _TS.dropped = False
         try:
             try:
                 _TS.req_count, _TS.tok_count = 0, 0
@@ -509,13 +573,14 @@ def main():
             cat, detail = describe_api_error(e)
             _TS.last_api_error = f"{cat}: {detail}"
             single_ext = None
-        if not single_ext:
+        if not single_ext or _TS.dropped:
             return False
         _log_step("Step 3/3 · Saving", f"Writing '{sanitize_filename_for_upload(fn)}' to Excel & CSV...")
         save_cached_article(main_path, supps, system_prompt, json.loads(json.dumps(single_ext, default=str)), _model_label())
         excel_manager.append_data(single_ext, main_path, supps, model_used=_model_label())
         rate_limiter.mark_processed(fn)
         clear_failed_file(args.failed_file, fn)
+        api_usage.record_article_saved()
         n_rec = len(single_ext.get("Database", []))
         _log_ok(f"Recovered '{sanitize_filename_for_upload(fn)}' — {_bold(f'{n_rec} record(s)')} saved · {already_done + processed_count + 1}/{target_total} articles saved  {_dim(f'· took {format_duration(time.time() - t0)}')}")
         return True
@@ -575,6 +640,10 @@ def main():
             if _extract_one_again(main_path, supps):
                 processed_count += 1
                 continue
+            if _TS.dropped or state.PAUSE_REQUESTED:
+                stop_reason = "paused"
+                still_failing.extend(retry_queue[idx:])
+                break
             reason = _TS.last_api_error or "The AI returned no data"
             record_failed_file(args.failed_file, fn, reason)
             if is_retryable_failure(reason):

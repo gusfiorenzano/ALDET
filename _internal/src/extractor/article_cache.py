@@ -29,6 +29,8 @@ def _article_cache_key(main_path: Path, supps: List[Path], system_prompt: str) -
     try:
         h = hashlib.sha256(ARTICLE_CACHE_VERSION.encode())
         h.update(hashlib.sha256(system_prompt.encode("utf-8", errors="ignore")).digest())
+        if state.TABLES_AS_TEXT:
+            h.update(b"|tables-as-text")  # turning the option on reads the articles again
         h.update(_file_hash(main_path).encode())
         for s in sorted(supps, key=lambda p: p.name):
             h.update(b"|" + _file_hash(s).encode())
