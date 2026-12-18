@@ -22,6 +22,7 @@ import hashlib
 import os
 import re
 import tempfile
+import threading
 from html import escape as html_escape
 from typing import Any, Dict, Optional
 
@@ -656,6 +657,17 @@ def _build_launch_splash() -> QSplashScreen:
 
 
 
+def _preload_slow_modules() -> None:
+    """Imports openpyxl in a background thread once the window is up: its first import takes a
+    second or more on Windows and would otherwise freeze the first visit to Audit & Results."""
+    def _load() -> None:
+        try:
+            import openpyxl  # noqa: F401
+        except Exception:
+            pass  # a missing package is reported by System Check; the pages import it again when needed
+    threading.Thread(target=_load, name="aldet-preload", daemon=True).start()
+
+
 def main() -> None:
     _set_windows_app_identity()
     app = QApplication.instance() or QApplication(sys.argv)  # aldet_app may have created it
@@ -695,6 +707,7 @@ def main() -> None:
     win.show()
     splash.finish(win)
     QTimer.singleShot(250, win.prompt_project_name_if_needed)
+    QTimer.singleShot(1500, _preload_slow_modules)
     sys.exit(app.exec())
 
 
