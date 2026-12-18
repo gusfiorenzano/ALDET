@@ -101,15 +101,25 @@ class AuditPage:
         return _wrap_vertical_scroll(container)
 
     def refresh_audit_page(self) -> None:
-        self.cmb_audit_xlsx.clear()
+        previous = self.cmb_audit_xlsx.currentData()
         xlsx_files = sorted(
             [p for p in launcher.RESULTS_DIR.glob("*.xlsx") if not p.name.startswith(".") and not p.name.startswith("~$") and not p.name.endswith(".tmp.xlsx")],
             key=lambda p: p.stat().st_mtime,
             reverse=True,
         )
-        for p in xlsx_files:
-            kb = p.stat().st_size / 1024.0
-            self.cmb_audit_xlsx.addItem(f"{p.name}  ({kb:.1f} KB)", str(p))
+        # Signals stay blocked while the list is rebuilt, so the workbook is read once (below),
+        # not once more for the selection change that adding the first entry causes.
+        self.cmb_audit_xlsx.blockSignals(True)
+        try:
+            self.cmb_audit_xlsx.clear()
+            for p in xlsx_files:
+                kb = p.stat().st_size / 1024.0
+                self.cmb_audit_xlsx.addItem(f"{p.name}  ({kb:.1f} KB)", str(p))
+            kept = self.cmb_audit_xlsx.findData(previous) if previous else -1
+            if kept >= 0:
+                self.cmb_audit_xlsx.setCurrentIndex(kept)
+        finally:
+            self.cmb_audit_xlsx.blockSignals(False)
         self._preview_selected_workbook_summary()
 
     def _preview_selected_workbook_summary(self) -> None:

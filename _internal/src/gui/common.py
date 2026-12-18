@@ -336,6 +336,20 @@ class FitComboBox(QComboBox):
         self.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
         self.setMinimumContentsLength(10)
 
+    def showPopup(self) -> None:  # noqa: N802 - Qt override
+        super().showPopup()
+        # Guard against a popup that comes out shorter than its rows (seen on Windows with display
+        # scaling): grow it to show every entry, up to maxVisibleItems, without a scroll arrow.
+        view = self.view()
+        container = view.parentWidget()
+        rows = min(self.count(), self.maxVisibleItems())
+        if container is None or rows <= 0:
+            return
+        needed = sum(view.sizeHintForRow(i) for i in range(rows)) + 2 * view.frameWidth()
+        missing = needed - view.height()
+        if missing > 0:
+            container.resize(container.width(), container.height() + missing)
+
 
 
 def clock_12h(dt: Any) -> str:

@@ -114,7 +114,7 @@ Imports go only downward in this list (no cycles).
 
 `Projects/` (user studies, ignored by git), `<project>/_internal/generated_scripts/` (generated, settings only),
 `_internal/state/`, `_internal/logs/`, `_internal/templates/` (starter prompt), `_internal/assets/` (icons),
-`__pycache__/`. `README.md` is the user guide and changelog.
+`__pycache__/`. `README.md` is the user guide; `CHANGELOG.md` holds the release notes.
 
 ## Checks
 
