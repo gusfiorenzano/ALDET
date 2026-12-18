@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="1024" height="1024"><defs>
+<linearGradient id="g8b" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#2C2C2E"/><stop offset="1" stop-color="#0E0E10"/></linearGradient>
+<linearGradient id="g8p" x1="0" y1="0" x2="0.6" y2="1"><stop offset="0" stop-color="#64D2FF"/><stop offset="1" stop-color="#0A84FF"/></linearGradient></defs>
+<rect width="256" height="256" fill="url(#g8b)"/><rect x="38" y="142" width="166" height="70" rx="14" fill="url(#g8p)"/>
+<rect x="52" y="184" width="152" height="20" rx="4" fill="#545458"/>
+<g fill="#161618" opacity=".6"><rect x="58" y="190" width="146" height="3"/><rect x="58" y="197" width="146" height="3"/></g>
+<rect x="56" y="142" width="6" height="42" fill="#161618" opacity=".5"/><g transform="translate(96 118) rotate(-135)">
+<rect x="-9" y="-6" width="18" height="120" rx="9" fill="#545458" stroke="#161618" stroke-width="6" paint-order="stroke"/>
+<path d="M-66 24 Q0 -58 66 24 Q0 0 -66 24 Z" fill="url(#g8p)" stroke="#161618" stroke-width="7" stroke-linejoin="round" paint-order="stroke"/>
+<rect x="-12" y="-14" width="24" height="22" rx="6" fill="#545458" stroke="#161618" stroke-width="4"/></g><g transform="translate(192 96)"><path d="M-22 -8 L-12 -20 H12 L22 -8 L0 20 Z" fill="url(#g8p)" stroke="#161618" stroke-width="4" stroke-linejoin="round"/>
+<path d="M-22 -8 H22 M-8 -8 L0 20 L8 -8 M-12 -20 L-8 -8 M12 -20 L8 -8" fill="none" stroke="#161618" stroke-width="3" opacity=".55"/></g><path transform="translate(220 62) scale(0.6)" d="M0 -16 C1.5 -6 6 -1.5 16 0 C6 1.5 1.5 6 0 16 C-1.5 6 -6 1.5 -16 0 C-6 -1.5 -1.5 -6 0 -16z" fill="#64D2FF"/></svg>
