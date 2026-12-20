@@ -1,8 +1,0 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="1024" height="1024"><defs>
-<linearGradient id="g6b" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#2A2A2C"/><stop offset="1" stop-color="#050505"/></linearGradient>
-<linearGradient id="g6p" x1="0" y1="0" x2="0.6" y2="1"><stop offset="0" stop-color="#F2F2F7"/><stop offset="1" stop-color="#C7C7CC"/></linearGradient></defs>
-<rect width="256" height="256" fill="url(#g6b)"/><path d="M124 118 C100 104 72 102 40 106 V204 C72 200 100 202 124 214 Z" fill="#636366"/>
-<path d="M132 118 C156 104 184 102 216 106 V204 C184 200 156 202 132 214 Z" fill="url(#g6p)"/><rect x="58" y="130" width="48" height="8" rx="4" fill="#141414" opacity=".7"/><rect x="58" y="148" width="48" height="8" rx="4" fill="#141414" opacity=".7"/><rect x="58" y="166" width="48" height="8" rx="4" fill="#141414" opacity=".7"/><g transform="translate(96 118) rotate(-135)">
-<rect x="-9" y="-6" width="18" height="120" rx="9" fill="#636366" stroke="#141414" stroke-width="6" paint-order="stroke"/>
-<path d="M-66 24 Q0 -58 66 24 Q0 0 -66 24 Z" fill="url(#g6p)" stroke="#141414" stroke-width="7" stroke-linejoin="round" paint-order="stroke"/>
-<rect x="-12" y="-14" width="24" height="22" rx="6" fill="#636366" stroke="#141414" stroke-width="4"/></g><rect x="-9" y="-9" width="18" height="18" rx="5" transform="translate(192 82) rotate(18)" fill="url(#g6p)"/><rect x="-9" y="-9" width="18" height="18" rx="5" transform="translate(214 110) rotate(-12)" fill="#636366"/><rect x="-9" y="-9" width="18" height="18" rx="5" transform="translate(176 66) rotate(40)" fill="#636366"/></svg>
